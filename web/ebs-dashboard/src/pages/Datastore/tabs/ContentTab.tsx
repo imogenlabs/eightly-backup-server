@@ -1,0 +1,72 @@
+import { useEffect, useState } from 'react';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { SkeletonTable } from '@/components/ui/skeletons';
+import { formatBytes, formatDate } from '@/lib/utils';
+
+interface BackupGroup {
+  backup_type: string;
+  backup_id: string;
+  last_backup: string;
+  size: number;
+  count: number;
+  owner: string;
+}
+
+export default function ContentTab({ name }: { name: string }) {
+  const [content, setContent] = useState<BackupGroup[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    setLoading(true);
+    fetch(`/api/datastores/${name}/content`, { credentials: 'include' })
+      .then((r) => r.json())
+      .then((d) => { if (d.success) setContent(d.data ?? []); })
+      .catch((e) => setError(e.message))
+      .finally(() => setLoading(false));
+  }, [name]);
+
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="text-sm">Backup Content</CardTitle>
+      </CardHeader>
+      <CardContent>
+        {error && <p className="text-sm text-destructive mb-2">{error}</p>}
+        {loading ? <SkeletonTable cols={5} /> : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-border text-left">
+                <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Backup Group</th>
+                <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Last Backup</th>
+                <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Size</th>
+                <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Count</th>
+                <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Owner</th>
+              </tr>
+            </thead>
+            <tbody>
+              {content.map((item) => (
+                <tr key={`${item.backup_type}/${item.backup_id}`} className="border-b border-border/50 hover:bg-accent/30">
+                  <td className="py-2 px-3 text-foreground font-mono">{item.backup_type}/{item.backup_id}</td>
+                  <td className="py-2 px-3 text-xs text-muted-foreground">{formatDate(item.last_backup)}</td>
+                  <td className="py-2 px-3 text-xs text-muted-foreground">{formatBytes(item.size)}</td>
+                  <td className="py-2 px-3 text-xs text-muted-foreground">{item.count}</td>
+                  <td className="py-2 px-3 text-xs text-muted-foreground">{item.owner}</td>
+                </tr>
+              ))}
+              {content.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="py-8 text-center text-sm text-muted-foreground">
+                    No backups in this datastore yet.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}

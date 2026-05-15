@@ -1,0 +1,19 @@
+[Unit]
+Description=Eight.ly Backup Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/eightly-backup
+WorkingDirectory=/usr/share/eightly-backup
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+Environment=EBS_PORT=8007
+Environment=EBS_USERS_PATH=/etc/eightly-backup/users.json
+Environment=EBS_AUTH_SECRET_PATH=/etc/eightly-backup/auth-secret
+
+[Install]
+WantedBy=multi-user.target

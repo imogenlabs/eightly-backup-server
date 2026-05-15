@@ -1,0 +1,130 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"strings"
+
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	cfgstore "github.com/imogenlabs/eightly-backup-server/internal/config"
+	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/internal/platform"
+	"github.com/imogenlabs/eightly-backup-server/internal/shell"
+	pkgacl "github.com/imogenlabs/eightly-backup-server/pkg/api/acl"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
+	pkgbackup "github.com/imogenlabs/eightly-backup-server/pkg/api/backup"
+	pkgcfg "github.com/imogenlabs/eightly-backup-server/pkg/api/config"
+	pkgds "github.com/imogenlabs/eightly-backup-server/pkg/api/datastore"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/health"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/node"
+	pkgreader "github.com/imogenlabs/eightly-backup-server/pkg/api/reader"
+)
+
+var buildVersion = "dev"
+
+func main() {
+	platform.BuildVersion = buildVersion
+
+	authService, err := auth.NewService(
+		os.Getenv("EBS_USERS_PATH"),
+		os.Getenv("EBS_AUTH_SECRET_PATH"),
+	)
+	if err != nil {
+		log.Fatalf("auth service init failed: %v", err)
+	}
+
+	healthHandler := health.NewHandler()
+	healthHandler.RegisterRoutes(http.DefaultServeMux)
+
+	dsMgr, err := ds.NewManager()
+	if err != nil {
+		log.Fatalf("datastore manager init failed: %v", err)
+	}
+
+	nodeHandler := node.NewHandler(dsMgr)
+	nodeHandler.RegisterRoutes(http.DefaultServeMux)
+
+	cfgMgr, err := cfgstore.NewManager()
+	if err != nil {
+		log.Fatalf("config manager init failed: %v", err)
+	}
+	dsHandler := pkgds.NewHandler(dsMgr, cfgMgr)
+	dsHandler.RegisterRoutes(http.DefaultServeMux)
+
+	cfgHandler := pkgcfg.NewHandler(cfgMgr)
+	cfgHandler.RegisterRoutes(http.DefaultServeMux)
+
+	aclHandler := pkgacl.NewHandler(cfgMgr)
+	aclHandler.RegisterRoutes(http.DefaultServeMux)
+
+	sessionMgr := bkp.NewSessionManager(dsMgr)
+	backupHandler := pkgbackup.NewHandler(sessionMgr, dsMgr)
+	backupHandler.RegisterRoutes(http.DefaultServeMux)
+
+	readerHandler := pkgreader.NewHandler(dsMgr)
+	readerHandler.RegisterRoutes(http.DefaultServeMux)
+
+	shellHandler := shell.NewHandler(authService)
+	shellHandler.RegisterRoutes(http.DefaultServeMux)
+
+	authService.RegisterRoutes(http.DefaultServeMux)
+
+	registerAPIRoutes()
+
+	http.HandleFunc("/api/system/version", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"version": buildVersion,
+		})
+	})
+
+	staticDir := http.Dir("./web/static/")
+	fileServer := http.FileServer(staticDir)
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			requested := strings.TrimPrefix(r.URL.Path, "/")
+			if requested != "" {
+				if f, err := staticDir.Open(requested); err != nil {
+					r.URL.Path = "/"
+				} else {
+					f.Close()
+				}
+			}
+		}
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		} else if strings.HasPrefix(r.URL.Path, "/assets/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
+		fileServer.ServeHTTP(w, r)
+	})
+
+	if authService.Disabled {
+		log.Println("[auth] DISABLED via EBS_AUTH_DISABLED=1")
+	} else if authService.Store.Count() == 0 {
+		log.Println("[auth] no users configured — first-boot setup screen will be shown")
+	} else {
+		log.Printf("[auth] enforcing (%d user(s) configured)", authService.Store.Count())
+	}
+
+	log.Printf("[datastores] %d datastore(s) configured", len(dsMgr.List()))
+
+	port := ":8007"
+	if p := os.Getenv("EBS_PORT"); p != "" {
+		if p[0] != ':' {
+			p = ":" + p
+		}
+		port = p
+	}
+	fmt.Printf("Eight.ly Backup Server %s starting on port %s\n", buildVersion, port)
+
+	handler := authService.Middleware(http.DefaultServeMux)
+	log.Fatal(http.ListenAndServe(port, handler))
+}

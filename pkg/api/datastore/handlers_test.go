@@ -1,0 +1,438 @@
+package datastore
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
+	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+)
+
+type apiResp struct {
+	Success bool            `json:"success"`
+	Data    json.RawMessage `json:"data"`
+	Error   string          `json:"error"`
+}
+
+func decode(t *testing.T, rec *httptest.ResponseRecorder) apiResp {
+	t.Helper()
+	var resp apiResp
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	return resp
+}
+
+func setup(t *testing.T) (*Handler, *http.ServeMux, string) {
+	t.Helper()
+	dir := t.TempDir()
+	cfgDir := t.TempDir()
+	configFile := filepath.Join(dir, "datastores.json")
+	dsMgr := ds.NewTestManagerWithPath(configFile)
+	cfgMgr := cfg.NewTestManager(cfgDir)
+	h := NewHandler(dsMgr, cfgMgr)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+	return h, mux, dir
+}
+
+func setupWithStore(t *testing.T, storeName, storePath string) (*Handler, *http.ServeMux) {
+	t.Helper()
+	dir := t.TempDir()
+	cfgDir := t.TempDir()
+	configFile := filepath.Join(dir, "datastores.json")
+	c := ds.TestConfig(storeName, storePath)
+	dsMgr := ds.NewTestManagerWithPath(configFile, c)
+	cfgMgr := cfg.NewTestManager(cfgDir)
+	h := NewHandler(dsMgr, cfgMgr)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+	return h, mux
+}
+
+func TestDatastores_EmptyList(t *testing.T) {
+	_, mux, _ := setup(t)
+	req := httptest.NewRequest(http.MethodGet, "/api/datastores", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	resp := decode(t, rec)
+	if !resp.Success {
+		t.Fatal("expected success=true")
+	}
+	var list []ds.Config
+	json.Unmarshal(resp.Data, &list)
+	if len(list) != 0 {
+		t.Fatalf("expected empty list, got %d", len(list))
+	}
+}
+
+func TestDatastores_Create(t *testing.T) {
+	_, mux, dir := setup(t)
+	dsPath := filepath.Join(dir, "newstore")
+
+	body, _ := json.Marshal(map[string]string{
+		"name":    "backups",
+		"path":    dsPath,
+		"comment": "test store",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/datastores", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	resp := decode(t, rec)
+	if !resp.Success {
+		t.Fatalf("expected success: %s", resp.Error)
+	}
+
+	// Verify the directory was created
+	if _, err := os.Stat(dsPath); os.IsNotExist(err) {
+		t.Fatal("expected datastore directory to be created")
+	}
+}
+
+func TestDatastores_GetByName(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "store1")
+	os.MkdirAll(storePath, 0755)
+	_, mux := setupWithStore(t, "store1", storePath)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/datastores/store1", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	resp := decode(t, rec)
+	if !resp.Success {
+		t.Fatal("expected success=true")
+	}
+	var c ds.Config
+	json.Unmarshal(resp.Data, &c)
+	if c.Name != "store1" {
+		t.Fatalf("expected store1, got %s", c.Name)
+	}
+}
+
+func TestDatastores_Delete(t *testing.T) {
+	_, mux, dir := setup(t)
+	dsPath := filepath.Join(dir, "todel")
+
+	body, _ := json.Marshal(map[string]string{"name": "todel", "path": dsPath})
+	req := httptest.NewRequest(http.MethodPost, "/api/datastores", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create failed: %d: %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodDelete, "/api/datastores/todel", nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete failed: %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Verify gone from list
+	req = httptest.NewRequest(http.MethodGet, "/api/datastores", nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	resp := decode(t, rec)
+	var list []ds.Config
+	json.Unmarshal(resp.Data, &list)
+	if len(list) != 0 {
+		t.Fatalf("expected 0 after delete, got %d", len(list))
+	}
+}
+
+func TestDatastores_Status(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "statusstore")
+	os.MkdirAll(storePath, 0755)
+	_, mux := setupWithStore(t, "statusstore", storePath)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/datastores/statusstore/status", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	resp := decode(t, rec)
+	if !resp.Success {
+		t.Fatalf("expected success: %s", resp.Error)
+	}
+	var status ds.Status
+	json.Unmarshal(resp.Data, &status)
+	if status.Total == 0 {
+		t.Fatal("expected non-zero total filesystem size")
+	}
+}
+
+func TestDatastores_Content_Empty(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "contentstore")
+	os.MkdirAll(storePath, 0755)
+	_, mux := setupWithStore(t, "contentstore", storePath)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/datastores/contentstore/content", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	resp := decode(t, rec)
+	if !resp.Success {
+		t.Fatalf("expected success: %s", resp.Error)
+	}
+	var groups []ds.BackupGroup
+	json.Unmarshal(resp.Data, &groups)
+	if len(groups) != 0 {
+		t.Fatalf("expected empty content, got %d groups", len(groups))
+	}
+}
+
+func TestDatastores_GC(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "gcstore")
+	os.MkdirAll(storePath, 0755)
+	// Create .chunks directory so IsInitialized returns true
+	os.MkdirAll(filepath.Join(storePath, ".chunks"), 0755)
+	_, mux := setupWithStore(t, "gcstore", storePath)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/datastores/gcstore/gc", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	resp := decode(t, rec)
+	if !resp.Success {
+		t.Fatalf("expected success: %s", resp.Error)
+	}
+}
+
+func TestDatastores_Verify(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "verifystore")
+	os.MkdirAll(storePath, 0755)
+	os.MkdirAll(filepath.Join(storePath, ".chunks"), 0755)
+	_, mux := setupWithStore(t, "verifystore", storePath)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/datastores/verifystore/verify", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	resp := decode(t, rec)
+	if !resp.Success {
+		t.Fatalf("expected success: %s", resp.Error)
+	}
+}
+
+func TestDatastores_Options_GetAndPut(t *testing.T) {
+	_, mux, dir := setup(t)
+	dsPath := filepath.Join(dir, "optstore")
+
+	body, _ := json.Marshal(map[string]string{"name": "optstore", "path": dsPath, "comment": "initial"})
+	req := httptest.NewRequest(http.MethodPost, "/api/datastores", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create failed: %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// GET options
+	req = httptest.NewRequest(http.MethodGet, "/api/datastores/optstore/options", nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get options failed: %d", rec.Code)
+	}
+	resp := decode(t, rec)
+	var c ds.Config
+	json.Unmarshal(resp.Data, &c)
+	if c.Comment != "initial" {
+		t.Fatalf("expected comment 'initial', got '%s'", c.Comment)
+	}
+
+	// PUT update comment
+	updateBody, _ := json.Marshal(map[string]string{"comment": "updated"})
+	req = httptest.NewRequest(http.MethodPut, "/api/datastores/optstore/options", bytes.NewReader(updateBody))
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put options failed: %d: %s", rec.Code, rec.Body.String())
+	}
+	resp = decode(t, rec)
+	json.Unmarshal(resp.Data, &c)
+	if c.Comment != "updated" {
+		t.Fatalf("expected comment 'updated', got '%s'", c.Comment)
+	}
+}
+
+func TestDatastores_NotFound(t *testing.T) {
+	_, mux, _ := setup(t)
+
+	paths := []string{
+		"/api/datastores/nonexistent",
+		"/api/datastores/nonexistent/status",
+		"/api/datastores/nonexistent/content",
+		"/api/datastores/nonexistent/options",
+		"/api/datastores/nonexistent/permissions",
+	}
+
+	for _, path := range paths {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for %s, got %d", path, rec.Code)
+		}
+	}
+
+	// POST endpoints that require existing datastore
+	postPaths := []string{
+		"/api/datastores/nonexistent/gc",
+		"/api/datastores/nonexistent/verify",
+	}
+	for _, path := range postPaths {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for %s, got %d", path, rec.Code)
+		}
+	}
+}
+
+func TestDatastores_PruneGC_CRUD(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "jobstore")
+	os.MkdirAll(storePath, 0755)
+
+	// Create the job files in a writable location. The handler uses
+	// NewJobManager which reads from /var/lib/eightly-backup/<name>-prune-gc.json.
+	// We need to create the datastore with a name that maps to writable paths.
+	// Since NewJobManager uses hardcoded paths, we write the files there if possible,
+	// or skip this test when not writable.
+	jobDir := "/var/lib/eightly-backup/"
+	if _, err := os.Stat(jobDir); os.IsNotExist(err) {
+		// Try to create it for testing
+		if err := os.MkdirAll(jobDir, 0755); err != nil {
+			t.Skip("cannot create /var/lib/eightly-backup/ for job tests (need root)")
+		}
+	}
+	// Use a unique name to avoid collision
+	dsName := "testjobds"
+	jobFile := filepath.Join(jobDir, dsName+"-prune-gc.json")
+	// Clean up after test
+	t.Cleanup(func() {
+		os.Remove(jobFile)
+		os.Remove(jobFile + ".bak")
+		os.Remove(jobFile + ".tmp")
+		os.Remove(filepath.Join(jobDir, dsName+"-sync-jobs.json"))
+		os.Remove(filepath.Join(jobDir, dsName+"-sync-jobs.json.bak"))
+		os.Remove(filepath.Join(jobDir, dsName+"-sync-jobs.json.tmp"))
+		os.Remove(filepath.Join(jobDir, dsName+"-verify-jobs.json"))
+		os.Remove(filepath.Join(jobDir, dsName+"-verify-jobs.json.bak"))
+		os.Remove(filepath.Join(jobDir, dsName+"-verify-jobs.json.tmp"))
+	})
+
+	cfgDir := t.TempDir()
+	configFile := filepath.Join(dir, "datastores.json")
+	c := ds.TestConfig(dsName, storePath)
+	dsMgr := ds.NewTestManagerWithPath(configFile, c)
+	cfgMgr := cfg.NewTestManager(cfgDir)
+	h := NewHandler(dsMgr, cfgMgr)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	// GET empty list
+	req := httptest.NewRequest(http.MethodGet, "/api/datastores/"+dsName+"/prune-gc", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	resp := decode(t, rec)
+	if !resp.Success {
+		t.Fatalf("expected success: %s", resp.Error)
+	}
+
+	// POST create job
+	jobBody, _ := json.Marshal(map[string]interface{}{
+		"name":       "daily-prune",
+		"schedule":   "0 2 * * *",
+		"keep_last":  3,
+		"keep_daily": 7,
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/datastores/"+dsName+"/prune-gc", bytes.NewReader(jobBody))
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create job failed: %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// GET list should have 1
+	req = httptest.NewRequest(http.MethodGet, "/api/datastores/"+dsName+"/prune-gc", nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	resp = decode(t, rec)
+	var jobs []ds.PruneGCJob
+	json.Unmarshal(resp.Data, &jobs)
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 job, got %d", len(jobs))
+	}
+	if jobs[0].Name != "daily-prune" {
+		t.Fatalf("expected daily-prune, got %s", jobs[0].Name)
+	}
+
+	// DELETE
+	req = httptest.NewRequest(http.MethodDelete, "/api/datastores/"+dsName+"/prune-gc/daily-prune", nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete job failed: %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Verify empty
+	req = httptest.NewRequest(http.MethodGet, "/api/datastores/"+dsName+"/prune-gc", nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	resp = decode(t, rec)
+	json.Unmarshal(resp.Data, &jobs)
+	if len(jobs) != 0 {
+		t.Fatalf("expected 0 after delete, got %d", len(jobs))
+	}
+}
+
+func TestDatastores_UnknownResource(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "unkstore")
+	os.MkdirAll(storePath, 0755)
+	_, mux := setupWithStore(t, "unkstore", storePath)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/datastores/unkstore/bogus", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rec.Code)
+	}
+}

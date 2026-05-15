@@ -1,0 +1,159 @@
+name: Deploy EBS
+
+on:
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Deploy target'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - prod
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: web/ebs-dashboard/package-lock.json
+
+      - name: Build Go binary
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -ldflags "-X main.buildVersion=${{ github.sha }}" \
+            -o eightly-backup ./cmd/eightly-backup/
+
+      - name: Build frontend
+        run: |
+          cd web/ebs-dashboard
+          npm ci
+          npm run build
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ebs-build
+          path: |
+            eightly-backup
+            web/static/
+            deploy/
+
+  deploy-dev:
+    name: Deploy to Dev
+    needs: build
+    if: github.ref == 'refs/heads/dev' || (github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'dev')
+    runs-on: ubuntu-latest
+    environment: dev
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ebs-build
+
+      - name: Install cloudflared
+        run: |
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
+          sudo dpkg -i cloudflared.deb
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          cat >> ~/.ssh/config << 'EOF'
+          Host ebs-dev
+            HostName ssh-backup-dev.eight.ly
+            User ${{ secrets.DEPLOY_USER }}
+            IdentityFile ~/.ssh/deploy_key
+            StrictHostKeyChecking no
+            ProxyCommand cloudflared access ssh --hostname %h
+          EOF
+
+      - name: Deploy
+        run: |
+          chmod +x eightly-backup
+          ssh -F ~/.ssh/config ebs-dev "rm -rf /tmp/ebs-static && mkdir -p /tmp/ebs-static"
+          scp -F ~/.ssh/config eightly-backup ebs-dev:/tmp/eightly-backup-new
+          scp -F ~/.ssh/config -r web/static/* ebs-dev:/tmp/ebs-static/
+          ssh -F ~/.ssh/config ebs-dev "sudo systemctl stop eightly-backup && \
+            sudo cp /tmp/eightly-backup-new /usr/bin/eightly-backup && \
+            sudo chmod +x /usr/bin/eightly-backup && \
+            sudo rm -rf /usr/share/eightly-backup/web/static/* && \
+            sudo cp -r /tmp/ebs-static/* /usr/share/eightly-backup/web/static/ && \
+            sudo systemctl start eightly-backup"
+
+      - name: Health check
+        run: |
+          sleep 3
+          ssh -F ~/.ssh/config ebs-dev "curl -sf http://localhost:8007/api/health"
+
+  deploy-prod:
+    name: Deploy to Prod
+    needs: build
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'prod')
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ebs-build
+
+      - name: Install cloudflared
+        run: |
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
+          sudo dpkg -i cloudflared.deb
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          cat >> ~/.ssh/config << 'EOF'
+          Host ebs-prod
+            HostName ssh-backup.eight.ly
+            User ${{ secrets.DEPLOY_USER }}
+            IdentityFile ~/.ssh/deploy_key
+            StrictHostKeyChecking no
+            ProxyCommand cloudflared access ssh --hostname %h
+          EOF
+
+      - name: Deploy
+        run: |
+          chmod +x eightly-backup
+          ssh -F ~/.ssh/config ebs-prod "sudo mkdir -p /usr/share/eightly-backup/web/static /etc/eightly-backup /var/lib/eightly-backup"
+          ssh -F ~/.ssh/config ebs-prod "rm -rf /tmp/ebs-static && mkdir -p /tmp/ebs-static"
+          scp -F ~/.ssh/config eightly-backup ebs-prod:/tmp/eightly-backup-new
+          scp -F ~/.ssh/config -r web/static/* ebs-prod:/tmp/ebs-static/
+          scp -F ~/.ssh/config deploy/eightly-backup.service ebs-prod:/tmp/eightly-backup.service
+          ssh -F ~/.ssh/config ebs-prod "sudo systemctl stop eightly-backup || true && \
+            sudo cp /tmp/eightly-backup-new /usr/bin/eightly-backup && \
+            sudo chmod +x /usr/bin/eightly-backup && \
+            sudo rm -rf /usr/share/eightly-backup/web/static/* && \
+            sudo cp -r /tmp/ebs-static/* /usr/share/eightly-backup/web/static/ && \
+            sudo cp /tmp/eightly-backup.service /etc/systemd/system/eightly-backup.service && \
+            sudo systemctl daemon-reload && \
+            sudo systemctl enable eightly-backup && \
+            sudo systemctl restart eightly-backup"
+
+      - name: Health check
+        run: |
+          sleep 3
+          ssh -F ~/.ssh/config ebs-prod "curl -sf http://localhost:8007/api/health"

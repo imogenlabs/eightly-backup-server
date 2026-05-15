@@ -1,0 +1,388 @@
+package backup
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+)
+
+type Handler struct {
+	sessions *bkp.SessionManager
+	stores   *ds.Manager
+}
+
+func NewHandler(sessions *bkp.SessionManager, stores *ds.Manager) *Handler {
+	return &Handler{sessions: sessions, stores: stores}
+}
+
+func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/api/backup", h.handleCreate)
+	mux.HandleFunc("/api/backup/known-chunks/", h.handleKnownChunks)
+	mux.HandleFunc("/api/backup/", h.handleRouter)
+}
+
+func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Store      string `json:"store"`
+		BackupType string `json:"backup_type"`
+		BackupID   string `json:"backup_id"`
+		BackupTime string `json:"backup_time"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+
+	bt, err := time.Parse(time.RFC3339, req.BackupTime)
+	if err != nil {
+		bt = time.Now().UTC()
+	}
+
+	session, err := h.sessions.Create(req.Store, req.BackupType, req.BackupID, bt)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(w, session)
+}
+
+func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/backup/")
+	parts := strings.SplitN(rest, "/", 2)
+	sessionID := parts[0]
+	action := ""
+	if len(parts) == 2 {
+		action = parts[1]
+	}
+
+	if sessionID == "" {
+		writeErr(w, http.StatusBadRequest, "session ID required")
+		return
+	}
+
+	if r.Method == http.MethodDelete && action == "" {
+		h.handleCancel(w, r, sessionID)
+		return
+	}
+
+	session := h.sessions.Get(sessionID)
+	if session == nil {
+		writeErr(w, http.StatusNotFound, "session not found or expired")
+		return
+	}
+
+	switch action {
+	case "chunk":
+		h.handleUploadChunk(w, r, session)
+	case "blob":
+		h.handleUploadBlob(w, r, session)
+	case "fixed-index":
+		h.handleUploadFile(w, r, session, ".fidx")
+	case "dynamic-index":
+		h.handleUploadFile(w, r, session, ".didx")
+	case "check-chunks":
+		h.handleCheckChunks(w, r, session)
+	case "finish":
+		h.handleFinish(w, r, sessionID)
+	default:
+		writeErr(w, http.StatusNotFound, "unknown action: "+action)
+	}
+}
+
+func (h *Handler) handleUploadChunk(w http.ResponseWriter, r *http.Request, session *bkp.BackupSession) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	digest := bkp.NormalizeDigest(r.Header.Get("X-Chunk-Digest"))
+	if digest == "" {
+		digest = bkp.NormalizeDigest(r.URL.Query().Get("digest"))
+	}
+	if digest == "" {
+		writeErr(w, http.StatusBadRequest, "X-Chunk-Digest header or digest query param required")
+		return
+	}
+
+	limited := http.MaxBytesReader(w, r.Body, 4*1024*1024)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		writeErr(w, http.StatusRequestEntityTooLarge, "chunk too large (max 4MB)")
+		return
+	}
+
+	cfg := h.stores.Get(session.Store)
+	if cfg == nil {
+		writeErr(w, http.StatusInternalServerError, "datastore not found")
+		return
+	}
+
+	cs := bkp.NewChunkStore(cfg.Path)
+	dup, err := cs.PutChunk(digest, data)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	session.IncrChunks()
+	writeOK(w, map[string]interface{}{
+		"digest":    digest,
+		"size":      len(data),
+		"duplicate": dup,
+	})
+}
+
+func (h *Handler) handleUploadBlob(w http.ResponseWriter, r *http.Request, session *bkp.BackupSession) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	filename := r.URL.Query().Get("filename")
+	if !validFilename(filename, ".blob") {
+		writeErr(w, http.StatusBadRequest, "invalid blob filename")
+		return
+	}
+	h.saveFile(w, r, session, filename, 128*1024*1024)
+}
+
+func (h *Handler) handleUploadFile(w http.ResponseWriter, r *http.Request, session *bkp.BackupSession, ext string) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	filename := r.URL.Query().Get("filename")
+	if !validFilename(filename, ext) {
+		writeErr(w, http.StatusBadRequest, "invalid filename (must end with "+ext+")")
+		return
+	}
+	h.saveFile(w, r, session, filename, 128*1024*1024)
+}
+
+func (h *Handler) saveFile(w http.ResponseWriter, r *http.Request, session *bkp.BackupSession, filename string, maxSize int64) {
+	limited := http.MaxBytesReader(w, r.Body, maxSize)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		writeErr(w, http.StatusRequestEntityTooLarge, "file too large")
+		return
+	}
+
+	dest := filepath.Join(session.SnapDir, filename)
+	tmp := dest + ".tmp"
+	if err := writeFileAtomic(tmp, dest, data); err != nil {
+		writeErr(w, http.StatusInternalServerError, "write failed: "+err.Error())
+		return
+	}
+
+	writeOK(w, map[string]interface{}{
+		"filename": filename,
+		"size":     len(data),
+	})
+}
+
+func (h *Handler) handleFinish(w http.ResponseWriter, r *http.Request, sessionID string) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	m, err := h.sessions.Finish(sessionID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, m)
+}
+
+func (h *Handler) handleCancel(w http.ResponseWriter, r *http.Request, sessionID string) {
+	if err := h.sessions.Cancel(sessionID); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(w, nil)
+}
+
+func (h *Handler) handleKnownChunks(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	// Path: /api/backup/known-chunks/{store}/{type}/{id}
+	rest := strings.TrimPrefix(r.URL.Path, "/api/backup/known-chunks/")
+	parts := strings.SplitN(rest, "/", 3)
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		writeErr(w, http.StatusBadRequest, "path must be /api/backup/known-chunks/{store}/{type}/{id}")
+		return
+	}
+	storeName, backupType, backupID := parts[0], parts[1], parts[2]
+
+	cfg := h.stores.Get(storeName)
+	if cfg == nil {
+		writeErr(w, http.StatusNotFound, "datastore not found: "+storeName)
+		return
+	}
+
+	// Find the latest snapshot: scan {datastore}/{type}/{id}/ for newest timestamp dir
+	groupDir := filepath.Join(cfg.Path, backupType, backupID)
+	entries, err := os.ReadDir(groupDir)
+	if err != nil {
+		// No previous backups — return empty array
+		writeOK(w, []string{})
+		return
+	}
+
+	var latestDir string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if latestDir == "" || e.Name() > latestDir {
+			latestDir = e.Name()
+		}
+	}
+	if latestDir == "" {
+		writeOK(w, []string{})
+		return
+	}
+
+	// Read all .fidx and .didx files in the snapshot, extract chunk digests
+	snapDir := filepath.Join(groupDir, latestDir)
+	snapEntries, err := os.ReadDir(snapDir)
+	if err != nil {
+		writeOK(w, []string{})
+		return
+	}
+
+	digestSet := make(map[string]struct{})
+	for _, e := range snapEntries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".fidx") && !strings.HasSuffix(name, ".didx") {
+			continue
+		}
+		indexPath := filepath.Join(snapDir, name)
+		f, err := os.Open(indexPath)
+		if err != nil {
+			continue
+		}
+		if strings.HasSuffix(name, ".fidx") {
+			_, digests, err := bkp.ReadFixedIndex(f)
+			f.Close()
+			if err != nil {
+				continue
+			}
+			for _, d := range digests {
+				digestSet[fmt.Sprintf("%x", d)] = struct{}{}
+			}
+		} else {
+			_, entries, err := bkp.ReadDynamicIndex(f)
+			f.Close()
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				digestSet[fmt.Sprintf("%x", e.Digest)] = struct{}{}
+			}
+		}
+	}
+
+	result := make([]string, 0, len(digestSet))
+	for d := range digestSet {
+		result = append(result, d)
+	}
+	writeOK(w, result)
+}
+
+func (h *Handler) handleCheckChunks(w http.ResponseWriter, r *http.Request, session *bkp.BackupSession) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Digests []string `json:"digests"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+
+	cfg := h.stores.Get(session.Store)
+	if cfg == nil {
+		writeErr(w, http.StatusInternalServerError, "datastore not found")
+		return
+	}
+
+	cs := bkp.NewChunkStore(cfg.Path)
+	var existing, missing []string
+	for _, digest := range req.Digests {
+		d := bkp.NormalizeDigest(digest)
+		if cs.HasChunk(d) {
+			existing = append(existing, d)
+		} else {
+			missing = append(missing, d)
+		}
+	}
+
+	if existing == nil {
+		existing = []string{}
+	}
+	if missing == nil {
+		missing = []string{}
+	}
+
+	writeOK(w, map[string]interface{}{
+		"existing": existing,
+		"missing":  missing,
+	})
+}
+
+func validFilename(name, requiredExt string) bool {
+	if name == "" {
+		return false
+	}
+	if filepath.Base(name) != name {
+		return false
+	}
+	if strings.Contains(name, "..") {
+		return false
+	}
+	if requiredExt != "" && !strings.HasSuffix(name, requiredExt) {
+		return false
+	}
+	return true
+}
+
+func writeFileAtomic(tmp, dest string, data []byte) error {
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dest)
+}
+
+func writeOK(w http.ResponseWriter, data interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success": true,
+		"data":    data,
+	})
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success": false,
+		"error":   msg,
+	})
+}

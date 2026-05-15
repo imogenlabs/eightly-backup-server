@@ -1,0 +1,182 @@
+package node
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+
+	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	nodeinfo "github.com/imogenlabs/eightly-backup-server/internal/node"
+)
+
+type Handler struct {
+	dsMgr *ds.Manager
+}
+
+func NewHandler(dsMgr *ds.Manager) *Handler {
+	return &Handler{dsMgr: dsMgr}
+}
+
+func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/api/node/status", h.handleStatus)
+	mux.HandleFunc("/api/node/notes", h.handleNotes)
+	mux.HandleFunc("/api/node/disks", h.handleDisks)
+	mux.HandleFunc("/api/node/directories", h.handleDirectories)
+	mux.HandleFunc("/api/node/zfs/pools", h.handleZFSPools)
+	mux.HandleFunc("/api/node/zfs/datasets", h.handleZFSDatasets)
+	mux.HandleFunc("/api/node/chunk-stats", h.handleChunkStats)
+}
+
+func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	status, err := nodeinfo.GetStatus()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, status)
+}
+
+func (h *Handler) handleNotes(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		notes, err := nodeinfo.GetNotes()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeOK(w, notes)
+	case http.MethodPut:
+		var req struct {
+			Notes string `json:"notes"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		if err := nodeinfo.SaveNotes(req.Notes); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeOK(w, nil)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (h *Handler) handleDisks(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	disks, err := nodeinfo.ListDisks()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, disks)
+}
+
+func (h *Handler) handleDirectories(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	dirs, err := nodeinfo.ListDirectories()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, dirs)
+}
+
+func (h *Handler) handleZFSPools(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	pools, err := nodeinfo.ListZFSPools()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, pools)
+}
+
+func (h *Handler) handleZFSDatasets(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	datasets, err := nodeinfo.ListZFSDatasets()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, datasets)
+}
+
+func (h *Handler) handleChunkStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var totalChunks, totalChunkBytes, totalManifestBytes int64
+	for _, store := range h.dsMgr.List() {
+		st, err := ds.GetStatus(store.Path)
+		if err != nil {
+			continue
+		}
+		totalChunks += st.ChunkCount
+		totalChunkBytes += st.ChunkBytes
+		if st.DedupRatio > 0 && st.ChunkBytes > 0 {
+			totalManifestBytes += int64(st.DedupRatio * float64(st.ChunkBytes))
+		}
+	}
+
+	dedupRatio := 1.0
+	if totalChunkBytes > 0 && totalManifestBytes > 0 {
+		dedupRatio = float64(totalManifestBytes) / float64(totalChunkBytes)
+	}
+
+	writeOK(w, map[string]interface{}{
+		"total_chunks": totalChunks,
+		"total_bytes":  totalChunkBytes,
+		"total_human":  formatHumanBytes(uint64(totalChunkBytes)),
+		"dedup_ratio":  dedupRatio,
+	})
+}
+
+func formatHumanBytes(b uint64) string {
+	if b == 0 {
+		return "0 B"
+	}
+	units := []string{"B", "KB", "MB", "GB", "TB"}
+	i := 0
+	size := float64(b)
+	for size >= 1024 && i < len(units)-1 {
+		size /= 1024
+		i++
+	}
+	return fmt.Sprintf("%.2f %s", size, units[i])
+}
+
+func writeOK(w http.ResponseWriter, data interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success": true,
+		"data":    data,
+	})
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success": false,
+		"error":   msg,
+	})
+}

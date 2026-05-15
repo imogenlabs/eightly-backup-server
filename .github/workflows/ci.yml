@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & Verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: web/ebs-dashboard/package-lock.json
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Run tests
+        run: go test ./... -count=1 -timeout 600s
+
+      - name: Build Go binary
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -ldflags "-X main.buildVersion=${{ github.sha }}" \
+            -o eightly-backup ./cmd/eightly-backup/
+
+      - name: Install frontend deps
+        working-directory: web/ebs-dashboard
+        run: npm ci
+
+      - name: TypeScript check
+        working-directory: web/ebs-dashboard
+        run: npx tsc --noEmit
+
+      - name: Build frontend
+        working-directory: web/ebs-dashboard
+        run: npm run build

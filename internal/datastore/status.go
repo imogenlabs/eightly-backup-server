@@ -1,0 +1,163 @@
+package datastore
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+type GCStatus struct {
+	LastGCTime  *time.Time `json:"last_gc_time"`
+	DedupFactor float64    `json:"dedup_factor"`
+}
+
+type Status struct {
+	Total        uint64   `json:"total"`
+	Used         uint64   `json:"used"`
+	Available    uint64   `json:"available"`
+	UsagePercent float64  `json:"usage_percent"`
+	BackupCount  int      `json:"backup_count"`
+	ChunkCount   int64    `json:"chunk_count"`
+	ChunkBytes   int64    `json:"chunk_bytes"`
+	ChunkHuman   string   `json:"chunk_human"`
+	DedupRatio   float64  `json:"dedup_ratio"`
+	GC           GCStatus `json:"gc_status"`
+}
+
+func GetStatus(datastorePath string) (*Status, error) {
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(datastorePath, &stat); err != nil {
+		return nil, err
+	}
+
+	total := stat.Blocks * uint64(stat.Bsize)
+	available := stat.Bavail * uint64(stat.Bsize)
+	used := total - (stat.Bfree * uint64(stat.Bsize))
+
+	var usagePct float64
+	if total > 0 {
+		usagePct = float64(used) / float64(total) * 100
+	}
+
+	backupCount := countBackupFiles(datastorePath)
+
+	chunkCount, chunkBytes := scanChunkStats(datastorePath)
+
+	totalBackupSize := sumManifestSizes(datastorePath)
+	dedupRatio := 1.0
+	if chunkBytes > 0 {
+		dedupRatio = float64(totalBackupSize) / float64(chunkBytes)
+	}
+
+	return &Status{
+		Total:        total,
+		Used:         used,
+		Available:    available,
+		UsagePercent: usagePct,
+		BackupCount:  backupCount,
+		ChunkCount:   chunkCount,
+		ChunkBytes:   chunkBytes,
+		ChunkHuman:   formatBytes(uint64(chunkBytes)),
+		DedupRatio:   dedupRatio,
+		GC: GCStatus{
+			LastGCTime:  nil,
+			DedupFactor: dedupRatio,
+		},
+	}, nil
+}
+
+func sumManifestSizes(datastorePath string) int64 {
+	var total int64
+	for _, typeName := range []string{"vm", "ct", "host"} {
+		typePath := filepath.Join(datastorePath, typeName)
+		idEntries, err := os.ReadDir(typePath)
+		if err != nil {
+			continue
+		}
+		for _, idEntry := range idEntries {
+			if !idEntry.IsDir() {
+				continue
+			}
+			snapPath := filepath.Join(typePath, idEntry.Name())
+			snapEntries, err := os.ReadDir(snapPath)
+			if err != nil {
+				continue
+			}
+			for _, snapEntry := range snapEntries {
+				if !snapEntry.IsDir() {
+					continue
+				}
+				indexPath := filepath.Join(snapPath, snapEntry.Name(), "index.json")
+				data, err := os.ReadFile(indexPath)
+				if err != nil {
+					continue
+				}
+				var m struct {
+					TotalSize int64 `json:"total_size"`
+				}
+				if json.Unmarshal(data, &m) == nil {
+					total += m.TotalSize
+				}
+			}
+		}
+	}
+	return total
+}
+
+func scanChunkStats(datastorePath string) (int64, int64) {
+	chunksPath := filepath.Join(datastorePath, ".chunks")
+	var count, bytes int64
+	for i := 0; i < 65536; i++ {
+		dir := filepath.Join(chunksPath, fmt.Sprintf("%04x", i))
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() || strings.HasSuffix(e.Name(), ".tmp") {
+				continue
+			}
+			count++
+			if info, err := e.Info(); err == nil {
+				bytes += info.Size()
+			}
+		}
+	}
+	return count, bytes
+}
+
+func formatBytes(b uint64) string {
+	if b == 0 {
+		return "0 B"
+	}
+	units := []string{"B", "KB", "MB", "GB", "TB"}
+	i := 0
+	size := float64(b)
+	for size >= 1024 && i < len(units)-1 {
+		size /= 1024
+		i++
+	}
+	return fmt.Sprintf("%.2f %s", size, units[i])
+}
+
+func countBackupFiles(root string) int {
+	count := 0
+	filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		name := strings.ToLower(d.Name())
+		if strings.HasSuffix(name, ".fidx") || strings.HasSuffix(name, ".didx") {
+			count++
+		}
+		return nil
+	})
+	return count
+}

@@ -1,0 +1,16 @@
+# Binary (root level only, not cmd/eightly-backup/)
+/eightly-backup
+
+# Frontend
+web/ebs-dashboard/node_modules/
+web/static/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db

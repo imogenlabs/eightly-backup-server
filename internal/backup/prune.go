@@ -1,0 +1,162 @@
+package backup
+
+import (
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"time"
+)
+
+type RetentionPolicy struct {
+	KeepLast    int `json:"keep_last"`
+	KeepHourly  int `json:"keep_hourly"`
+	KeepDaily   int `json:"keep_daily"`
+	KeepWeekly  int `json:"keep_weekly"`
+	KeepMonthly int `json:"keep_monthly"`
+	KeepYearly  int `json:"keep_yearly"`
+}
+
+type PruneResult struct {
+	Kept    int       `json:"kept"`
+	Removed int       `json:"removed"`
+	RemovedSnapshots []string `json:"removed_snapshots"`
+}
+
+type snapshotEntry struct {
+	dir  string
+	time time.Time
+	keep bool
+}
+
+func RunPrune(datastorePath, backupType, backupID string, policy RetentionPolicy) (*PruneResult, error) {
+	groupPath := filepath.Join(datastorePath, backupType, backupID)
+	entries, err := os.ReadDir(groupPath)
+	if err != nil {
+		return nil, fmt.Errorf("read group dir %s: %w", groupPath, err)
+	}
+
+	var snapshots []*snapshotEntry
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		t, err := time.Parse("2006-01-02T15:04:05Z", e.Name())
+		if err != nil {
+			continue
+		}
+		snapshots = append(snapshots, &snapshotEntry{
+			dir:  filepath.Join(groupPath, e.Name()),
+			time: t,
+		})
+	}
+
+	sort.Slice(snapshots, func(i, j int) bool {
+		return snapshots[i].time.After(snapshots[j].time)
+	})
+
+	if allZero(policy) {
+		for _, s := range snapshots {
+			s.keep = true
+		}
+	} else {
+		applyRetention(snapshots, policy)
+	}
+
+	result := &PruneResult{}
+	for _, s := range snapshots {
+		if s.keep {
+			result.Kept++
+			continue
+		}
+		ts := s.time.UTC().Format("2006-01-02T15:04:05Z")
+		if err := os.RemoveAll(s.dir); err != nil {
+			log.Printf("[prune] failed to remove %s: %v", ts, err)
+			result.Kept++
+			continue
+		}
+		result.Removed++
+		result.RemovedSnapshots = append(result.RemovedSnapshots, ts)
+	}
+
+	log.Printf("[prune] %s/%s: kept %d, removed %d", backupType, backupID, result.Kept, result.Removed)
+	return result, nil
+}
+
+func allZero(p RetentionPolicy) bool {
+	return p.KeepLast == 0 && p.KeepHourly == 0 && p.KeepDaily == 0 &&
+		p.KeepWeekly == 0 && p.KeepMonthly == 0 && p.KeepYearly == 0
+}
+
+func applyRetention(snapshots []*snapshotEntry, policy RetentionPolicy) {
+	// keep_last: keep the N most recent
+	if policy.KeepLast > 0 {
+		count := 0
+		for _, s := range snapshots {
+			if s.keep {
+				continue
+			}
+			if count < policy.KeepLast {
+				s.keep = true
+				count++
+			}
+		}
+	}
+
+	// keep_hourly: keep one per hour for the last N hours
+	if policy.KeepHourly > 0 {
+		applyBucket(snapshots, policy.KeepHourly, func(t time.Time) string {
+			return t.Format("2006-01-02-15")
+		})
+	}
+
+	// keep_daily: keep one per day for the last N days
+	if policy.KeepDaily > 0 {
+		applyBucket(snapshots, policy.KeepDaily, func(t time.Time) string {
+			return t.Format("2006-01-02")
+		})
+	}
+
+	// keep_weekly: keep one per ISO week for the last N weeks
+	if policy.KeepWeekly > 0 {
+		applyBucket(snapshots, policy.KeepWeekly, func(t time.Time) string {
+			y, w := t.ISOWeek()
+			return fmt.Sprintf("%d-W%02d", y, w)
+		})
+	}
+
+	// keep_monthly: keep one per month for the last N months
+	if policy.KeepMonthly > 0 {
+		applyBucket(snapshots, policy.KeepMonthly, func(t time.Time) string {
+			return t.Format("2006-01")
+		})
+	}
+
+	// keep_yearly: keep one per year for the last N years
+	if policy.KeepYearly > 0 {
+		applyBucket(snapshots, policy.KeepYearly, func(t time.Time) string {
+			return t.Format("2006")
+		})
+	}
+}
+
+// applyBucket keeps the first (most recent) snapshot per unique bucket key,
+// up to maxBuckets distinct buckets. Only considers snapshots not already kept.
+func applyBucket(snapshots []*snapshotEntry, maxBuckets int, keyFn func(time.Time) string) {
+	seen := make(map[string]bool)
+	for _, s := range snapshots {
+		if s.keep {
+			continue
+		}
+		key := keyFn(s.time)
+		if seen[key] {
+			continue
+		}
+		if len(seen) >= maxBuckets {
+			break
+		}
+		s.keep = true
+		seen[key] = true
+	}
+}

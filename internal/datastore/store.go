@@ -1,0 +1,157 @@
+package datastore
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"sync"
+	"time"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/platform"
+)
+
+const configPath = "/var/lib/eightly-backup/datastores.json"
+
+var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
+
+type Config struct {
+	Name      string    `json:"name"`
+	Path      string    `json:"path"`
+	Comment   string    `json:"comment"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type Manager struct {
+	mu         sync.RWMutex
+	stores     []Config
+	configFile string
+}
+
+func NewManager() (*Manager, error) {
+	m := &Manager{}
+	if err := m.load(); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (m *Manager) path() string {
+	if m.configFile != "" {
+		return m.configFile
+	}
+	return configPath
+}
+
+func (m *Manager) load() error {
+	data, err := os.ReadFile(m.path())
+	if os.IsNotExist(err) {
+		m.stores = []Config{}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		m.stores = []Config{}
+		return nil
+	}
+	var stores []Config
+	if err := json.Unmarshal(data, &stores); err != nil {
+		return err
+	}
+	m.stores = stores
+	return nil
+}
+
+func (m *Manager) save() error {
+	return platform.AtomicWriteJSON(m.path(), m.stores)
+}
+
+func (m *Manager) List() []Config {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]Config, len(m.stores))
+	copy(out, m.stores)
+	return out
+}
+
+func (m *Manager) Get(name string) *Config {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for i := range m.stores {
+		if m.stores[i].Name == name {
+			c := m.stores[i]
+			return &c
+		}
+	}
+	return nil
+}
+
+func (m *Manager) Create(name, path, comment string) (*Config, error) {
+	if !validName.MatchString(name) {
+		return nil, fmt.Errorf("invalid datastore name: must be alphanumeric")
+	}
+	if path == "" {
+		return nil, fmt.Errorf("path is required")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, s := range m.stores {
+		if s.Name == name {
+			return nil, fmt.Errorf("datastore '%s' already exists", name)
+		}
+	}
+
+	if err := os.MkdirAll(path, 0755); err != nil {
+		return nil, fmt.Errorf("cannot create directory %s: %w", path, err)
+	}
+
+	c := Config{
+		Name:      name,
+		Path:      path,
+		Comment:   comment,
+		CreatedAt: time.Now().UTC(),
+	}
+	m.stores = append(m.stores, c)
+	if err := m.save(); err != nil {
+		m.stores = m.stores[:len(m.stores)-1]
+		return nil, err
+	}
+	return &c, nil
+}
+
+func (m *Manager) UpdateComment(name, comment string) (*Config, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.stores {
+		if m.stores[i].Name == name {
+			m.stores[i].Comment = comment
+			if err := m.save(); err != nil {
+				return nil, err
+			}
+			c := m.stores[i]
+			return &c, nil
+		}
+	}
+	return nil, fmt.Errorf("datastore '%s' not found", name)
+}
+
+func (m *Manager) Delete(name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	idx := -1
+	for i := range m.stores {
+		if m.stores[i].Name == name {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("datastore '%s' not found", name)
+	}
+	m.stores = append(m.stores[:idx], m.stores[idx+1:]...)
+	return m.save()
+}

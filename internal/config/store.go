@@ -1,0 +1,225 @@
+package config
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"sync"
+	"time"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/platform"
+)
+
+const basePath = "/var/lib/eightly-backup/"
+
+var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
+
+// Remote represents a remote EBS server connection.
+type Remote struct {
+	Name        string    `json:"name"`
+	Host        string    `json:"host"`
+	Port        int       `json:"port"`
+	AuthID      string    `json:"auth_id"`
+	Fingerprint string    `json:"fingerprint"`
+	Comment     string    `json:"comment"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// TrafficRule defines bandwidth limits for backup traffic.
+type TrafficRule struct {
+	Name      string    `json:"name"`
+	RateIn    string    `json:"rate_in"`
+	RateOut   string    `json:"rate_out"`
+	BurstIn   string    `json:"burst_in"`
+	BurstOut  string    `json:"burst_out"`
+	Network   string    `json:"network"`
+	Timeframe string    `json:"timeframe"`
+	Comment   string    `json:"comment"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Notification defines a notification target (SMTP, webhook, gotify).
+type Notification struct {
+	Name      string    `json:"name"`
+	Type      string    `json:"type"`
+	Endpoint  string    `json:"endpoint"`
+	Comment   string    `json:"comment"`
+	Enabled   bool      `json:"enabled"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// named is the interface that all config items must satisfy.
+type named interface {
+	getName() string
+}
+
+func (r Remote) getName() string       { return r.Name }
+func (t TrafficRule) getName() string   { return t.Name }
+func (n Notification) getName() string  { return n.Name }
+
+// Store is a generic JSON-file-backed config store.
+type Store[T named] struct {
+	mu       sync.RWMutex
+	items    []T
+	filePath string
+}
+
+func newStore[T named](filename string) (*Store[T], error) {
+	s := &Store[T]{filePath: basePath + filename}
+	if err := s.load(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store[T]) load() error {
+	data, err := os.ReadFile(s.filePath)
+	if os.IsNotExist(err) {
+		s.items = []T{}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		s.items = []T{}
+		return nil
+	}
+	var items []T
+	if err := json.Unmarshal(data, &items); err != nil {
+		return err
+	}
+	s.items = items
+	return nil
+}
+
+func (s *Store[T]) save() error {
+	return platform.AtomicWriteJSON(s.filePath, s.items)
+}
+
+func (s *Store[T]) List() []T {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]T, len(s.items))
+	copy(out, s.items)
+	return out
+}
+
+func (s *Store[T]) Get(name string) *T {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i := range s.items {
+		if s.items[i].getName() == name {
+			item := s.items[i]
+			return &item
+		}
+	}
+	return nil
+}
+
+func (s *Store[T]) Create(item T) (*T, error) {
+	name := item.getName()
+	if !validName.MatchString(name) {
+		return nil, fmt.Errorf("invalid name: must start with alphanumeric and contain only alphanumerics, dashes, underscores")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, existing := range s.items {
+		if existing.getName() == name {
+			return nil, fmt.Errorf("'%s' already exists", name)
+		}
+	}
+
+	s.items = append(s.items, item)
+	if err := s.save(); err != nil {
+		s.items = s.items[:len(s.items)-1]
+		return nil, err
+	}
+	created := s.items[len(s.items)-1]
+	return &created, nil
+}
+
+func (s *Store[T]) Update(name string, item T) (*T, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := -1
+	for i := range s.items {
+		if s.items[i].getName() == name {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil, fmt.Errorf("'%s' not found", name)
+	}
+
+	old := s.items[idx]
+	s.items[idx] = item
+	if err := s.save(); err != nil {
+		s.items[idx] = old
+		return nil, err
+	}
+	updated := s.items[idx]
+	return &updated, nil
+}
+
+func (s *Store[T]) Delete(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := -1
+	for i := range s.items {
+		if s.items[i].getName() == name {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("'%s' not found", name)
+	}
+	s.items = append(s.items[:idx], s.items[idx+1:]...)
+	return s.save()
+}
+
+// Manager holds all config stores.
+type Manager struct {
+	Remotes        *Store[Remote]
+	TrafficControl *Store[TrafficRule]
+	Notifications  *Store[Notification]
+	APITokens      *Store[APIToken]
+	Permissions    *Store[Permission]
+}
+
+func NewManager() (*Manager, error) {
+	remotes, err := newStore[Remote]("remotes.json")
+	if err != nil {
+		return nil, fmt.Errorf("load remotes: %w", err)
+	}
+	tc, err := newStore[TrafficRule]("traffic-control.json")
+	if err != nil {
+		return nil, fmt.Errorf("load traffic-control: %w", err)
+	}
+	notif, err := newStore[Notification]("notifications.json")
+	if err != nil {
+		return nil, fmt.Errorf("load notifications: %w", err)
+	}
+	tokens, err := newStore[APIToken]("api-tokens.json")
+	if err != nil {
+		return nil, fmt.Errorf("load api-tokens: %w", err)
+	}
+	perms, err := newStore[Permission]("permissions.json")
+	if err != nil {
+		return nil, fmt.Errorf("load permissions: %w", err)
+	}
+	return &Manager{
+		Remotes:        remotes,
+		TrafficControl: tc,
+		Notifications:  notif,
+		APITokens:      tokens,
+		Permissions:    perms,
+	}, nil
+}

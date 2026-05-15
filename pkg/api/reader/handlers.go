@@ -1,0 +1,122 @@
+package reader
+
+import (
+	"encoding/json"
+	"net/http"
+	"path/filepath"
+	"strings"
+
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+)
+
+type Handler struct {
+	stores *ds.Manager
+}
+
+func NewHandler(stores *ds.Manager) *Handler {
+	return &Handler{stores: stores}
+}
+
+func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/api/reader/", h.handleRouter)
+}
+
+func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	rest := strings.TrimPrefix(r.URL.Path, "/api/reader/")
+	parts := strings.SplitN(rest, "/", 5)
+	if len(parts) < 2 {
+		writeErr(w, http.StatusBadRequest, "invalid reader path")
+		return
+	}
+
+	storeName := parts[0]
+	cfg := h.stores.Get(storeName)
+	if cfg == nil {
+		writeErr(w, http.StatusNotFound, "datastore not found")
+		return
+	}
+
+	if parts[1] == "chunk" {
+		if len(parts) < 3 || parts[2] == "" {
+			writeErr(w, http.StatusBadRequest, "chunk digest required")
+			return
+		}
+		h.handleDownloadChunk(w, r, cfg.Path, bkp.NormalizeDigest(parts[2]))
+		return
+	}
+
+	if len(parts) < 4 {
+		writeErr(w, http.StatusBadRequest, "path must be /{store}/{type}/{id}/{timestamp}[/{filename}]")
+		return
+	}
+
+	backupType := parts[1]
+	backupID := parts[2]
+	timestamp := parts[3]
+	filename := ""
+	if len(parts) == 5 {
+		filename = parts[4]
+	}
+
+	snapDir := filepath.Join(cfg.Path, backupType, backupID, timestamp)
+
+	if filename == "" {
+		h.handleListSnapshot(w, snapDir)
+	} else {
+		h.handleDownloadFile(w, r, snapDir, filename)
+	}
+}
+
+func (h *Handler) handleListSnapshot(w http.ResponseWriter, snapDir string) {
+	m, err := bkp.ReadManifest(snapDir)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "snapshot not found or missing manifest")
+		return
+	}
+	writeOK(w, m)
+}
+
+func (h *Handler) handleDownloadFile(w http.ResponseWriter, r *http.Request, snapDir, filename string) {
+	if filepath.Base(filename) != filename || strings.Contains(filename, "..") {
+		writeErr(w, http.StatusBadRequest, "invalid filename")
+		return
+	}
+	path := filepath.Join(snapDir, filename)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", "attachment; filename="+filename)
+	http.ServeFile(w, r, path)
+}
+
+func (h *Handler) handleDownloadChunk(w http.ResponseWriter, r *http.Request, datastorePath, digest string) {
+	cs := bkp.NewChunkStore(datastorePath)
+	data, err := cs.GetChunk(digest)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "chunk not found")
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Write(data)
+}
+
+func writeOK(w http.ResponseWriter, data interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success": true,
+		"data":    data,
+	})
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success": false,
+		"error":   msg,
+	})
+}
