@@ -27,7 +27,7 @@ type DynamicEntry struct {
 	Digest    [32]byte
 }
 
-const dynamicIndexHeaderSize = 512
+const dynamicIndexHeaderSize = 4096
 const dynamicEntrySize = 40 // 8 bytes offset + 32 bytes digest
 
 // WriteDynamicIndex writes an EBS .didx binary index.
