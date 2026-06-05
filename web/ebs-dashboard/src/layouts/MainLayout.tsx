@@ -4,29 +4,6 @@ import { systemApi } from '@/services/api';
 import Sidebar from './Sidebar';
 import Header from './Header';
 
-// Humanize uptime to "22d 9h 16m". Accepts either seconds (number) or Go's
-// duration string ("537h16m49.62s"), since /api/health returns the latter.
-function formatUptime(value: number | string): string {
-  let seconds = 0;
-  if (typeof value === 'number') {
-    seconds = value;
-  } else if (typeof value === 'string') {
-    const h = Number(value.match(/(\d+)h/)?.[1] ?? 0);
-    const m = Number(value.match(/(\d+)m/)?.[1] ?? 0);
-    const s = Math.floor(Number(value.match(/([\d.]+)s/)?.[1] ?? 0));
-    seconds = h * 3600 + m * 60 + s;
-  }
-  if (!seconds || seconds < 0) return '';
-  const d = Math.floor(seconds / 86400);
-  const h = Math.floor((seconds % 86400) / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const parts: string[] = [];
-  if (d) parts.push(`${d}d`);
-  if (h) parts.push(`${h}h`);
-  if (m || parts.length === 0) parts.push(`${m}m`);
-  return parts.join(' ');
-}
-
 // Shorten a bare git SHA to 12 chars; leave semver / tagged versions as-is.
 function formatVersion(v: string): string {
   if (!v) return '';
@@ -39,9 +16,10 @@ export default function MainLayout() {
 
   useEffect(() => {
     systemApi.version().then((v) => setSystemVersion(formatVersion(v.version))).catch(() => {});
-    systemApi.health().then((h) => {
-      const raw = h.data?.uptime_raw ?? h.data?.uptime;
-      if (raw != null) setSystemUptime(formatUptime(raw));
+    // Uptime comes from /api/node/status (already humanized, e.g. "29d 11h 45m")
+    // — the same source the dashboard's node chip uses, so they always agree.
+    systemApi.nodeStatus().then((res) => {
+      if (res.data?.uptime) setSystemUptime(res.data.uptime);
     }).catch(() => {});
   }, []);
 
