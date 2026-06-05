@@ -1,44 +1,121 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Button } from '@/components/ui/button';
 import { SkeletonCard } from '@/components/ui/skeletons';
-import { formatBytes } from '@/lib/utils';
+import { formatBytes, formatDate } from '@/lib/utils';
+import { Loader2, Play } from 'lucide-react';
 
 interface DatastoreStatus {
   total: number;
   used: number;
   available: number;
   usage_percent: number;
-  backup_count_vm: number;
-  backup_count_ct: number;
-  backup_count_host: number;
+  backup_count: number;
   chunk_count: number;
   chunk_bytes: number;
   chunk_human: string;
   dedup_ratio: number;
-  gc_status: string;
-  gc_last_run: string;
-  gc_next_run: string;
+  gc_status: {
+    last_gc_time: string | null;
+    dedup_factor: number;
+  };
+}
+
+interface Task {
+  id: string;
+  type: string;
+  datastore: string;
+  status: 'running' | 'done' | 'failed';
+  current: number;
+  total: number;
+  stage: string;
+  eta_seconds: number;
+  error?: string;
+}
+
+function formatEta(s: number): string {
+  if (s <= 0) return '--';
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const sec = s % 60;
+  if (m < 60) return sec ? `${m}m ${sec}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
 }
 
 export default function SummaryTab({ name }: { name: string }) {
   const [status, setStatus] = useState<DatastoreStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [running, setRunning] = useState<'gc' | 'verify' | null>(null);
+  const [task, setTask] = useState<Task | null>(null);
+  const [result, setResult] = useState<string>('');
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  useEffect(() => {
-    setLoading(true);
+  const loadStatus = () => {
     fetch(`/api/datastores/${name}/status`, { credentials: 'include' })
       .then((r) => r.json())
       .then((d) => { if (d.success) setStatus(d.data); })
       .catch((e) => setError(e.message))
       .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    setLoading(true);
+    loadStatus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [name]);
+
+  useEffect(() => () => { if (pollRef.current) clearInterval(pollRef.current); }, []);
+
+  const poll = (type: 'gc' | 'verify') => {
+    fetch(`/api/datastores/${name}/tasks`, { credentials: 'include' })
+      .then((r) => r.json())
+      .then((d) => {
+        if (!d.success) return;
+        const t = (d.data as Task[]).find((x) => x.type === type);
+        if (t) setTask(t);
+      })
+      .catch(() => {});
+  };
+
+  const runOp = async (type: 'gc' | 'verify') => {
+    if (running) return;
+    setRunning(type);
+    setResult('');
+    setError('');
+    setTask(null);
+    pollRef.current = setInterval(() => poll(type), 1000);
+    try {
+      const res = await fetch(`/api/datastores/${name}/${type}`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+      const data = await res.json();
+      if (!data.success) {
+        setError(data.error || `${type} failed`);
+      } else if (type === 'gc' && data.data) {
+        setResult(`Removed ${data.data.chunks_removed} chunk${data.data.chunks_removed === 1 ? '' : 's'}, freed ${data.data.bytes_freed_human}.`);
+      } else if (type === 'verify' && data.data) {
+        const v = data.data;
+        setResult(`Checked ${v.snapshots_checked} snapshot${v.snapshots_checked === 1 ? '' : 's'}, ${v.chunks_ok} chunks OK, ${v.chunks_missing} missing, ${v.chunks_corrupt} corrupt.`);
+      }
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : `${type} failed`);
+    } finally {
+      if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
+      setRunning(null);
+      setTask(null);
+      loadStatus();
+    }
+  };
 
   if (loading) return <SkeletonCard lines={5} />;
 
-  if (error) return <p className="text-sm text-destructive">{error}</p>;
+  if (error && !status) return <p className="text-sm text-destructive">{error}</p>;
 
   const pct = status?.usage_percent ?? 0;
+  const taskPct = task && task.total > 0 ? (task.current / task.total) * 100 : 0;
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -66,16 +143,16 @@ export default function SummaryTab({ name }: { name: string }) {
           </div>
           <div className="grid grid-cols-3 gap-4 pt-2">
             <div>
-              <p className="text-xs text-muted-foreground">VM Backups</p>
-              <p className="text-sm font-semibold text-foreground">{status?.backup_count_vm ?? 0}</p>
+              <p className="text-xs text-muted-foreground">Backups</p>
+              <p className="text-sm font-semibold text-foreground">{status?.backup_count ?? 0}</p>
             </div>
             <div>
-              <p className="text-xs text-muted-foreground">CT Backups</p>
-              <p className="text-sm font-semibold text-foreground">{status?.backup_count_ct ?? 0}</p>
+              <p className="text-xs text-muted-foreground">Available</p>
+              <p className="text-sm font-semibold text-foreground">{status ? formatBytes(status.available) : '--'}</p>
             </div>
             <div>
-              <p className="text-xs text-muted-foreground">Host Backups</p>
-              <p className="text-sm font-semibold text-foreground">{status?.backup_count_host ?? 0}</p>
+              <p className="text-xs text-muted-foreground">Used</p>
+              <p className="text-sm font-semibold text-foreground">{status ? formatBytes(status.used) : '--'}</p>
             </div>
           </div>
           <div className="grid grid-cols-3 gap-4 pt-2 border-t border-border/50">
@@ -96,21 +173,59 @@ export default function SummaryTab({ name }: { name: string }) {
       </Card>
 
       <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="text-sm">Garbage Collection</CardTitle>
+        <CardHeader className="pb-2 flex flex-row items-center justify-between space-y-0">
+          <CardTitle className="text-sm">Maintenance</CardTitle>
+          <div className="flex gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 gap-1.5"
+              disabled={!!running}
+              onClick={() => runOp('verify')}
+            >
+              {running === 'verify' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+              Verify
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 gap-1.5"
+              disabled={!!running}
+              onClick={() => runOp('gc')}
+            >
+              {running === 'gc' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+              Run GC
+            </Button>
+          </div>
         </CardHeader>
         <CardContent className="space-y-2">
+          {running && (
+            <div className="space-y-1.5 rounded-md border border-border bg-secondary/40 p-2.5">
+              <div className="flex justify-between text-xs">
+                <span className="text-foreground capitalize">{task?.stage ?? (running === 'gc' ? 'running garbage collection' : 'running verify')}</span>
+                <span className="text-muted-foreground font-mono">
+                  {task && task.total > 0 ? `${taskPct.toFixed(0)}% · ETA ${formatEta(task.eta_seconds)}` : 'starting…'}
+                </span>
+              </div>
+              <div className="h-2 rounded-full bg-secondary overflow-hidden">
+                <div
+                  className={`h-full rounded-full bg-primary transition-all ${task && task.total > 0 ? '' : 'animate-pulse w-1/3'}`}
+                  style={task && task.total > 0 ? { width: `${Math.min(taskPct, 100)}%` } : undefined}
+                />
+              </div>
+            </div>
+          )}
+          {result && !running && <p className="text-xs text-foreground rounded-md border border-border bg-secondary/40 p-2.5">{result}</p>}
+          {error && status && <p className="text-xs text-destructive">{error}</p>}
           <div className="flex justify-between py-1.5">
-            <span className="text-xs text-muted-foreground">Status</span>
-            <span className="text-xs text-foreground font-mono">{status?.gc_status ?? '--'}</span>
+            <span className="text-xs text-muted-foreground">Last GC</span>
+            <span className="text-xs text-foreground font-mono">
+              {status?.gc_status?.last_gc_time ? formatDate(status.gc_status.last_gc_time) : 'Never'}
+            </span>
           </div>
           <div className="flex justify-between py-1.5">
-            <span className="text-xs text-muted-foreground">Last Run</span>
-            <span className="text-xs text-foreground font-mono">{status?.gc_last_run ?? 'Never'}</span>
-          </div>
-          <div className="flex justify-between py-1.5">
-            <span className="text-xs text-muted-foreground">Next Run</span>
-            <span className="text-xs text-foreground font-mono">{status?.gc_next_run ?? '--'}</span>
+            <span className="text-xs text-muted-foreground">Dedup Factor</span>
+            <span className="text-xs text-foreground font-mono">{(status?.gc_status?.dedup_factor ?? 1).toFixed(2)}x</span>
           </div>
         </CardContent>
       </Card>
