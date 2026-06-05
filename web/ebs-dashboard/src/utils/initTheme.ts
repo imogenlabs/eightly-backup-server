@@ -1,5 +1,6 @@
 const themeFonts: Record<string, { sans: string; mono: string; googleImport: string; fontFeatureSettings?: string }> = {
   obsidian:          { sans: "'Inter', system-ui, sans-serif", mono: "'JetBrains Mono', ui-monospace, monospace", googleImport: 'Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500', fontFeatureSettings: '"calt","kern","liga","ss03"' },
+  'eightly-light':   { sans: "'Inter', system-ui, sans-serif", mono: "'JetBrains Mono', ui-monospace, monospace", googleImport: 'Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500', fontFeatureSettings: '"calt","kern","liga","ss03"' },
   terraform:         { sans: "'Plus Jakarta Sans', system-ui, sans-serif", mono: "'Source Code Pro', ui-monospace, monospace", googleImport: 'Plus+Jakarta+Sans:wght@400;500;600;700&family=Source+Code+Pro:wght@400;500' },
   graphite:          { sans: "'Space Grotesk', system-ui, sans-serif", mono: "'IBM Plex Mono', ui-monospace, monospace", googleImport: 'Space+Grotesk:wght@300;400;500;600;700&family=IBM+Plex+Mono:wght@400;500', fontFeatureSettings: '"ss01"' },
   midnight:          { sans: "'DM Sans', system-ui, sans-serif", mono: "'Fira Code', ui-monospace, monospace", googleImport: 'DM+Sans:wght@400;500;600;700&family=Fira+Code:wght@400;500' },
@@ -15,7 +16,8 @@ const themeFonts: Record<string, { sans: string; mono: string; googleImport: str
 };
 
 const themeColors: Record<string, Record<string, string>> = {
-  obsidian: { primary: '#3b82f6', primaryHover: '#60a5fa', secondary: '#1f1f23', background: '#0a0a0b', surface: '#111113', surfaceHover: '#18181b', text: '#fafafa', textMuted: '#a1a1aa', border: '#27272a', success: '#22c55e', warning: '#eab308', error: '#ef4444' },
+  obsidian: { primary: '#fafafa', primaryHover: '#e4e4e7', secondary: '#27272a', background: '#09090b', surface: '#18181b', surfaceHover: '#27272a', text: '#fafafa', textMuted: '#a1a1aa', border: '#27272a', success: '#22c55e', warning: '#eab308', error: '#ef4444' },
+  'eightly-light': { primary: '#18181b', primaryHover: '#27272a', secondary: '#f4f4f5', background: '#ffffff', surface: '#f4f4f5', surfaceHover: '#e4e4e7', text: '#09090b', textMuted: '#71717a', border: '#e4e4e7', success: '#16a34a', warning: '#ca8a04', error: '#dc2626' },
   'neumorphic-dark': { primary: '#6366f1', primaryHover: '#8b5cf6', secondary: '#8b5cf6', background: '#0f172a', surface: '#1e293b', surfaceHover: '#334155', text: '#f8fafc', textMuted: '#cbd5e1', border: '#475569', success: '#10b981', warning: '#f59e0b', error: '#ef4444' },
 };
 
@@ -48,7 +50,7 @@ const initializeTheme = () => {
   document.body.style.color = colors.text || '#fafafa';
   document.body.className = `theme-${savedTheme}`;
 
-  const lightThemes = ['purple-gradient'];
+  const lightThemes = ['purple-gradient', 'eightly-light'];
   if (!lightThemes.includes(savedTheme)) {
     document.documentElement.classList.add('dark');
   }

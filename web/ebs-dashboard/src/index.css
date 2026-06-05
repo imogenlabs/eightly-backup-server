@@ -3,35 +3,35 @@
 @tailwind utilities;
 
 :root {
-  --background: #0f0f0f;
-  --foreground: #e0e0e0;
-  --card: #1a1a1a;
-  --card-foreground: #e0e0e0;
-  --popover: #1a1a1a;
-  --popover-foreground: #e0e0e0;
-  --primary: #ff8c1a;
-  --primary-foreground: #ffffff;
-  --secondary: #3a3a3a;
-  --secondary-foreground: #e0e0e0;
-  --muted: #3a3a3a;
-  --muted-foreground: #c4c4c4;
-  --accent: #ff8c1a;
-  --accent-foreground: #ffffff;
+  --background: #09090b;
+  --foreground: #fafafa;
+  --card: #18181b;
+  --card-foreground: #fafafa;
+  --popover: #18181b;
+  --popover-foreground: #fafafa;
+  --primary: #fafafa;
+  --primary-foreground: #09090b;
+  --secondary: #27272a;
+  --secondary-foreground: #fafafa;
+  --muted: #18181b;
+  --muted-foreground: #a1a1aa;
+  --accent: #27272a;
+  --accent-foreground: #fafafa;
   --destructive: #ef4444;
-  --destructive-foreground: #ffffff;
-  --border: #3a3a3a;
-  --input: #3a3a3a;
-  --ring: #ff8c1a;
+  --destructive-foreground: #fafafa;
+  --border: #27272a;
+  --input: #27272a;
+  --ring: #2563eb;
 
-  --success: #4ade80;
-  --warning: #fbbf24;
-  --info: #60a5fa;
+  --success: #22c55e;
+  --warning: #eab308;
+  --info: #2563eb;
 
-  --chart-1: #ff8c1a;
-  --chart-2: #4ade80;
-  --chart-3: #60a5fa;
+  --chart-1: #2563eb;
+  --chart-2: #22c55e;
+  --chart-3: #eab308;
   --chart-4: #a78bfa;
-  --chart-5: #f472b6;
+  --chart-5: #f97316;
 
   --header-height: 57px;
   --radius: 0.5rem;
