@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -13,6 +14,7 @@ import (
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/internal/platform"
 	"github.com/imogenlabs/eightly-backup-server/internal/shell"
+	"github.com/imogenlabs/eightly-backup-server/internal/watchdog"
 	pkgacl "github.com/imogenlabs/eightly-backup-server/pkg/api/acl"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 	pkgbackup "github.com/imogenlabs/eightly-backup-server/pkg/api/backup"
@@ -56,6 +58,10 @@ func main() {
 
 	cfgHandler := pkgcfg.NewHandler(cfgMgr)
 	cfgHandler.RegisterRoutes(http.DefaultServeMux)
+
+	// Stale-backup watchdog: alert configured targets when a group misses its
+	// expected backup window (a failed/missed backup shows up as a stale group).
+	go watchdog.New(dsMgr, cfgMgr).Start(context.Background())
 
 	aclHandler := pkgacl.NewHandler(cfgMgr)
 	aclHandler.RegisterRoutes(http.DefaultServeMux)

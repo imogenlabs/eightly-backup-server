@@ -7,6 +7,7 @@ import (
 	"time"
 
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
+	"github.com/imogenlabs/eightly-backup-server/internal/notify"
 )
 
 type Handler struct {
@@ -235,6 +236,11 @@ func (h *Handler) handleNotificationTest(w http.ResponseWriter, r *http.Request,
 	item := h.mgr.Notifications.Get(name)
 	if item == nil {
 		writeErr(w, http.StatusNotFound, "notification target not found")
+		return
+	}
+	if err := notify.Send(item.Type, item.Endpoint, "Eight.ly Backup Server — test notification",
+		"This is a test notification from Eight.ly Backup Server. If you received it, alerts are working."); err != nil {
+		writeErr(w, http.StatusBadGateway, "delivery failed: "+err.Error())
 		return
 	}
 	writeOK(w, map[string]string{"status": "ok", "message": "test notification sent"})

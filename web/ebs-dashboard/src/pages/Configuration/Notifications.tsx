@@ -81,6 +81,10 @@ export default function Notifications() {
         </Button>
       </div>
 
+      <p className="text-xs text-muted-foreground">
+        Stale-backup alerts are active: enabled targets are notified automatically when a backup group goes more than 24h without a new backup. Use “Test” to confirm a target delivers.
+      </p>
+
       <Card>
         <CardHeader className="pb-2">
           <CardTitle className="text-sm flex items-center gap-2">
