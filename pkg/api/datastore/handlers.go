@@ -23,7 +23,23 @@ func NewHandler(mgr *ds.Manager, cfgMgr *cfg.Manager) *Handler {
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/datastores", h.handleList)
+	mux.HandleFunc("/api/datastores/probe", h.handleProbe)
 	mux.HandleFunc("/api/datastores/", h.handleRouter)
+}
+
+// handleProbe inspects a prospective datastore path and returns storage
+// warnings (network share, HDD, low space) before the user commits.
+func (h *Handler) handleProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
+	path := r.URL.Query().Get("path")
+	if path == "" {
+		writeErr(w, http.StatusBadRequest, "path is required")
+		return
+	}
+	writeOK(w, ds.Probe(path))
 }
 
 func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
