@@ -16,7 +16,6 @@ const Remotes = lazy(() => import('./pages/Configuration/Remotes'));
 const TrafficControl = lazy(() => import('./pages/Configuration/TrafficControl'));
 const Certificates = lazy(() => import('./pages/Configuration/Certificates'));
 const Notifications = lazy(() => import('./pages/Configuration/Notifications'));
-const Subscription = lazy(() => import('./pages/Configuration/Subscription'));
 const Shell = lazy(() => import('./pages/Administration/Shell'));
 const StorageDisks = lazy(() => import('./pages/Administration/StorageDisks'));
 const AddDatastore = lazy(() => import('./pages/Datastore/AddDatastore'));
@@ -73,7 +72,6 @@ export default function App() {
                 <Route path="configuration/traffic-control" element={<TrafficControl />} />
                 <Route path="configuration/certificates" element={<Certificates />} />
                 <Route path="configuration/notifications" element={<Notifications />} />
-                <Route path="configuration/subscription" element={<Subscription />} />
                 <Route path="administration/shell" element={<Shell />} />
                 <Route path="administration/storage-disks" element={<StorageDisks />} />
                 <Route path="datastore/add" element={<AddDatastore />} />

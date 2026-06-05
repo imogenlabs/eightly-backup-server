@@ -9,7 +9,6 @@ import {
   Activity,
   ShieldTick,
   Notification,
-  TicketStar,
   Setting,
   CommandSquare,
   Driver,
@@ -47,7 +46,6 @@ const navTree: NavItem[] = [
       { to: '/configuration/traffic-control', label: 'Traffic Control', icon: ix(Activity, '#10b981') },
       { to: '/configuration/certificates', label: 'Certificates', icon: ix(ShieldTick, '#22c55e') },
       { to: '/configuration/notifications', label: 'Notifications', icon: ix(Notification, '#f97316') },
-      { to: '/configuration/subscription', label: 'Subscription', icon: ix(TicketStar, '#ec4899') },
     ],
   },
   {
