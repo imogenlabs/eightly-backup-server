@@ -195,20 +195,6 @@ export default function Dashboard() {
           </CardContent>
         </Card>
         )}
-
-        {/* Subscription */}
-        <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="text-sm">Subscription</CardTitle>
-          </CardHeader>
-          <CardContent className="flex flex-col items-center justify-center py-6">
-            <div className="h-10 w-10 rounded-full bg-success/10 flex items-center justify-center mb-3">
-              <span className="text-success text-lg font-bold">✓</span>
-            </div>
-            <p className="text-sm font-medium text-foreground">Eight.ly Backup Server</p>
-            <p className="text-xs text-muted-foreground mt-1">Community Edition</p>
-          </CardContent>
-        </Card>
       </div>
     </div>
   );

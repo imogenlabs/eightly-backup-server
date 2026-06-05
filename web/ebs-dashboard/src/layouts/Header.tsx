@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { LogOut, User, UserCircle } from 'lucide-react';
+import { LogOut, User, UserCircle, Moon, Sun } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
+import { useTheme } from '@/contexts/ThemeContext';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -18,6 +19,8 @@ interface HeaderProps {
 
 export default function Header({ systemVersion, systemUptime }: HeaderProps) {
   const { user, logout } = useAuth();
+  const { themeConfig, setTheme } = useTheme();
+  const isLight = themeConfig?.category === 'light';
   const [showUserDropdown, setShowUserDropdown] = useState(false);
 
   const handleLogout = async () => {
@@ -53,10 +56,21 @@ export default function Header({ systemVersion, systemUptime }: HeaderProps) {
           System: Healthy
         </Badge>
         {systemUptime && (
-          <Badge variant="outline" className="bg-purple-500/10 text-purple-400 border-purple-500">
+          <Badge variant="outline" className="text-muted-foreground">
             Uptime: {systemUptime}
           </Badge>
         )}
+
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-8 w-8 p-0 text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
+          onClick={() => setTheme(isLight ? 'obsidian' : 'eightly-light')}
+          aria-label={isLight ? 'Switch to dark mode' : 'Switch to light mode'}
+          title={isLight ? 'Switch to dark mode' : 'Switch to light mode'}
+        >
+          {isLight ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
+        </Button>
 
         {user && (
           <DropdownMenu open={showUserDropdown} onOpenChange={setShowUserDropdown}>

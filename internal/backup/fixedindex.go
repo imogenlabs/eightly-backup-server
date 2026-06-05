@@ -23,7 +23,7 @@ type FixedIndexHeader struct {
 	Ctime     int64
 }
 
-const fixedIndexHeaderSize = 512
+const fixedIndexHeaderSize = 4096
 
 // WriteFixedIndex writes an EBS .fidx binary index.
 func WriteFixedIndex(w io.Writer, size uint64, chunkSize uint64, digests [][32]byte) error {

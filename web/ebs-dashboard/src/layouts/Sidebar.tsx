@@ -9,7 +9,6 @@ import {
   Activity,
   ShieldTick,
   Notification,
-  TicketStar,
   Setting,
   CommandSquare,
   Driver,
@@ -47,7 +46,6 @@ const navTree: NavItem[] = [
       { to: '/configuration/traffic-control', label: 'Traffic Control', icon: ix(Activity, '#10b981') },
       { to: '/configuration/certificates', label: 'Certificates', icon: ix(ShieldTick, '#22c55e') },
       { to: '/configuration/notifications', label: 'Notifications', icon: ix(Notification, '#f97316') },
-      { to: '/configuration/subscription', label: 'Subscription', icon: ix(TicketStar, '#ec4899') },
     ],
   },
   {
@@ -172,7 +170,7 @@ export default function Sidebar({ systemVersion, systemUptime }: SidebarProps) {
                 style={{ color: 'var(--primary)' }}
                 title={systemUptime}
               >
-                {(systemUptime || '...').replace(/ day\(s\)/g, 'd').replace(/ hour\(s\)/g, 'h').replace(/ minute\(s\)/g, 'm').replace(/,/g, '')}
+                {systemUptime || '...'}
               </span>
             </div>
             <div className="pt-2 border-t" style={{ borderColor: 'var(--color-border, var(--border))' }}>
@@ -255,8 +253,9 @@ function TreeItem({
     <NavLink
       to={item.to}
       style={({ isActive }) => ({
-        backgroundColor: isActive ? 'var(--color-primary, var(--primary))' : 'transparent',
-        color: isActive ? '#ffffff' : 'var(--color-textMuted, var(--muted-foreground))',
+        backgroundColor: 'transparent',
+        color: isActive ? 'var(--color-text, var(--foreground))' : 'var(--color-textMuted, var(--muted-foreground))',
+        fontWeight: isActive ? 600 : 400,
         borderRadius: 'var(--effect-borderRadius, 0.5rem)',
         padding: collapsed ? '12px' : `12px 16px 12px ${16 + depth * 16}px`,
         transition: 'var(--effect-transition, all 0.2s)',
@@ -265,7 +264,7 @@ function TreeItem({
         justifyContent: collapsed ? 'center' : 'flex-start',
         width: '100%',
       })}
-      className="flex items-center rounded-lg text-sm transition-all"
+      className="flex items-center rounded-lg text-sm transition-all hover:text-foreground"
       title={collapsed ? item.label : undefined}
     >
       <Icon className="h-5 w-5 shrink-0" />
