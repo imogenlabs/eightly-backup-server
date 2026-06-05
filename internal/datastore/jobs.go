@@ -32,6 +32,7 @@ type SyncJob struct {
 	Remote          string `json:"remote"`
 	RemoteDatastore string `json:"remote_datastore"`
 	Schedule        string `json:"schedule"`
+	BandwidthLimit  string `json:"bandwidth_limit"` // e.g. "10M"; empty = unlimited
 	Owner           string `json:"owner"`
 	Comment         string `json:"comment"`
 	NextRun         string `json:"next_run"`
@@ -123,6 +124,28 @@ func (s *JobStore[T]) Create(item T) (*T, error) {
 	}
 	created := s.items[len(s.items)-1]
 	return &created, nil
+}
+
+// Update replaces an existing job (matched by name) in place.
+func (s *JobStore[T]) Update(name string, item T) (*T, error) {
+	if item.getName() != name {
+		return nil, fmt.Errorf("job name cannot be changed")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.items {
+		if s.items[i].getName() == name {
+			prev := s.items[i]
+			s.items[i] = item
+			if err := s.save(); err != nil {
+				s.items[i] = prev
+				return nil, err
+			}
+			updated := s.items[i]
+			return &updated, nil
+		}
+	}
+	return nil, fmt.Errorf("job '%s' not found", name)
 }
 
 func (s *JobStore[T]) Delete(name string) error {

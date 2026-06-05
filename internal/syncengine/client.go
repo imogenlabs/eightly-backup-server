@@ -32,6 +32,12 @@ type Client struct {
 	token   string
 	http    *http.Client
 
+	// bytesPerSec caps download throughput for this client (0 = unlimited).
+	// bwRead/bwStart are the shared running total used by the throttle.
+	bytesPerSec int64
+	bwRead      *int64
+	bwStart     time.Time
+
 	// Fingerprint is the lowercase hex SHA256 of the remote's leaf certificate,
 	// observed on the first connection (useful for TOFU enrollment).
 	Fingerprint string
@@ -39,13 +45,14 @@ type Client struct {
 
 // NewClient builds a client for https://host[:port]. If pinned is non-empty the
 // remote's certificate fingerprint must match it; otherwise the fingerprint is
-// recorded (TOFU) for the caller to persist.
-func NewClient(host string, port int, token, pinned string) *Client {
+// recorded (TOFU) for the caller to persist. rateBytesPerSec caps download
+// throughput across the whole run (0 = unlimited).
+func NewClient(host string, port int, token, pinned string, rateBytesPerSec int64) *Client {
 	base := "https://" + host
 	if port != 0 && port != 443 {
 		base = fmt.Sprintf("https://%s:%d", host, port)
 	}
-	c := &Client{baseURL: strings.TrimRight(base, "/"), token: token}
+	c := &Client{baseURL: strings.TrimRight(base, "/"), token: token, bytesPerSec: rateBytesPerSec, bwRead: new(int64), bwStart: time.Now()}
 	wantPin := normalizeFingerprint(pinned)
 	tlsCfg := &tls.Config{
 		// We verify the peer ourselves via fingerprint pinning, so the default
@@ -73,6 +80,15 @@ func NewClient(host string, port int, token, pinned string) *Client {
 
 func normalizeFingerprint(fp string) string {
 	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(fp), ":", ""))
+}
+
+// throttle wraps a response body with the run-wide bandwidth limiter when one
+// is configured, so large chunk/file transfers honor the per-job cap.
+func (c *Client) throttle(r io.Reader) io.Reader {
+	if c.bytesPerSec <= 0 {
+		return r
+	}
+	return &throttledReader{r: r, bytesPerSec: c.bytesPerSec, start: c.bwStart, read: c.bwRead, now: time.Now, sleep: time.Sleep}
 }
 
 func (c *Client) get(path string) (*http.Response, error) {
@@ -163,7 +179,7 @@ func (c *Client) GetFile(datastore, typ, id, ts, filename string) ([]byte, error
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
+	return io.ReadAll(c.throttle(resp.Body))
 }
 
 // GetChunk downloads a chunk by digest. The reader returns decompressed
@@ -175,5 +191,5 @@ func (c *Client) GetChunk(datastore, digest string) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
+	return io.ReadAll(c.throttle(resp.Body))
 }

@@ -261,6 +261,23 @@ func (h *Handler) handleSyncJobs(w http.ResponseWriter, r *http.Request, dsName,
 			return
 		}
 		writeOK(w, created)
+	case http.MethodPut:
+		if jobName == "" {
+			writeErr(w, http.StatusBadRequest, "job name required")
+			return
+		}
+		var job ds.SyncJob
+		if err := json.NewDecoder(r.Body).Decode(&job); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		job.Name = jobName
+		updated, err := jm.SyncJobs.Update(jobName, job)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeOK(w, updated)
 	case http.MethodDelete:
 		if jobName == "" {
 			writeErr(w, http.StatusBadRequest, "job name required")
@@ -307,7 +324,7 @@ func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string)
 		return
 	}
 
-	client := syncengine.NewClient(remote.Host, remote.Port, remote.Token, remote.Fingerprint)
+	client := syncengine.NewClient(remote.Host, remote.Port, remote.Token, remote.Fingerprint, syncengine.ParseRate(job.BandwidthLimit))
 	t := tasks.Default.Start(c.Name, "sync", time.Now())
 	result, err := syncengine.RunSync(c.Path, client, job.RemoteDatastore, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
