@@ -326,9 +326,15 @@ func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string)
 
 	client := syncengine.NewClient(remote.Host, remote.Port, remote.Token, remote.Fingerprint, syncengine.ParseRate(job.BandwidthLimit))
 	t := tasks.Default.Start(c.Name, "sync", time.Now())
-	result, err := syncengine.RunSync(c.Path, client, job.RemoteDatastore, func(cur, total int, stage string) {
+	progress := func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
-	})
+	}
+	var result interface{}
+	if job.Direction == "push" {
+		result, err = syncengine.RunPush(c.Path, client, job.RemoteDatastore, progress)
+	} else {
+		result, err = syncengine.RunSync(c.Path, client, job.RemoteDatastore, progress)
+	}
 	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())

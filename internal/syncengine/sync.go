@@ -25,8 +25,10 @@ type RemotePuller interface {
 
 type SyncResult struct {
 	SnapshotsPulled  int      `json:"snapshots_pulled"`
+	SnapshotsPushed  int      `json:"snapshots_pushed"`
 	SnapshotsSkipped int      `json:"snapshots_skipped"`
 	ChunksPulled     int      `json:"chunks_pulled"`
+	ChunksPushed     int      `json:"chunks_pushed"`
 	ChunksSkipped    int      `json:"chunks_skipped"`
 	Errors           []string `json:"errors"`
 }

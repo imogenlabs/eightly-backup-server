@@ -195,9 +195,15 @@ func (s *Scheduler) runSync(store ds.Config, job ds.SyncJob) {
 	}
 	client := syncengine.NewClient(remote.Host, remote.Port, remote.Token, remote.Fingerprint, syncengine.ParseRate(job.BandwidthLimit))
 	t := tasks.Default.Start(store.Name, "sync", time.Now())
-	_, err := syncengine.RunSync(store.Path, client, job.RemoteDatastore, func(cur, total int, stage string) {
+	progress := func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
-	})
+	}
+	var err error
+	if job.Direction == "push" {
+		_, err = syncengine.RunPush(store.Path, client, job.RemoteDatastore, progress)
+	} else {
+		_, err = syncengine.RunSync(store.Path, client, job.RemoteDatastore, progress)
+	}
 	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
 		log.Printf("[scheduler] %s/%s: sync failed: %v", store.Name, job.Name, err)
