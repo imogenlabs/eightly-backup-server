@@ -107,7 +107,11 @@ func verifySnapshot(snapPath string, cs *ChunkStore, result *VerifyResult, verif
 
 		name := strings.ToLower(mf.Filename)
 		if strings.HasSuffix(name, ".fidx") || strings.HasSuffix(name, ".didx") {
-			digests := extractDigestsFromFile(filePath)
+			digests, derr := digestsFromIndexFile(filePath)
+			if derr != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("read index %s: %v", mf.Filename, derr))
+				continue
+			}
 			for _, dig := range digests {
 				if verified[dig] {
 					result.ChunksVerified++

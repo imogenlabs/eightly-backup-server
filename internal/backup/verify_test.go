@@ -65,7 +65,7 @@ func TestRunVerify_ValidChunks(t *testing.T) {
 	cs.PutChunk(d2, chunk2)
 
 	// create a .fidx file that references the chunks
-	fidxContent := []byte(d1 + "\n" + d2 + "\n")
+	fidxContent := indexBytes(t, []string{d1, d2}, ".fidx")
 	createSnapshot(t, dir, "vm", "100", "2026-05-01T12:00:00Z",
 		map[string][]byte{"disk0.fidx": fidxContent}, 2)
 
@@ -109,7 +109,7 @@ func TestRunVerify_MissingChunks(t *testing.T) {
 
 	missingDigest := hexDigest([]byte("missing-chunk"))
 
-	fidxContent := []byte(d1 + "\n" + missingDigest + "\n")
+	fidxContent := indexBytes(t, []string{d1, missingDigest}, ".fidx")
 	createSnapshot(t, dir, "vm", "100", "2026-05-01T12:00:00Z",
 		map[string][]byte{"disk0.fidx": fidxContent}, 2)
 
@@ -143,7 +143,7 @@ func TestRunVerify_CorruptChunks(t *testing.T) {
 	p, _ := cs.chunkPath(d)
 	os.WriteFile(p, []byte("corrupted-data"), 0644)
 
-	fidxContent := []byte(d + "\n")
+	fidxContent := indexBytes(t, []string{d}, ".fidx")
 	createSnapshot(t, dir, "vm", "100", "2026-05-01T12:00:00Z",
 		map[string][]byte{"disk0.fidx": fidxContent}, 1)
 
@@ -177,9 +177,9 @@ func TestRunVerify_MultipleSnapshots(t *testing.T) {
 	cs.PutChunk(d2, chunk2)
 
 	createSnapshot(t, dir, "vm", "100", "2026-05-01T12:00:00Z",
-		map[string][]byte{"disk0.fidx": []byte(d1 + "\n")}, 1)
+		map[string][]byte{"disk0.fidx": indexBytes(t, []string{d1}, ".fidx")}, 1)
 	createSnapshot(t, dir, "ct", "200", "2026-05-01T13:00:00Z",
-		map[string][]byte{"rootfs.didx": []byte(d2 + "\n")}, 1)
+		map[string][]byte{"rootfs.didx": indexBytes(t, []string{d2}, ".didx")}, 1)
 
 	result, err := RunVerify(dir)
 	if err != nil {
@@ -230,9 +230,9 @@ func TestRunVerify_SharedChunkVerifiedOnce(t *testing.T) {
 	cs.PutChunk(d, chunk)
 
 	createSnapshot(t, dir, "vm", "100", "2026-05-01T12:00:00Z",
-		map[string][]byte{"disk0.fidx": []byte(d + "\n")}, 1)
+		map[string][]byte{"disk0.fidx": indexBytes(t, []string{d}, ".fidx")}, 1)
 	createSnapshot(t, dir, "vm", "100", "2026-05-02T12:00:00Z",
-		map[string][]byte{"disk0.fidx": []byte(d + "\n")}, 1)
+		map[string][]byte{"disk0.fidx": indexBytes(t, []string{d}, ".fidx")}, 1)
 
 	result, err := RunVerify(dir)
 	if err != nil {
