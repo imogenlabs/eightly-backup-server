@@ -102,12 +102,17 @@ func (h *Handler) handleRemotesItem(w http.ResponseWriter, r *http.Request) {
 		if req.Port == 0 {
 			req.Port = 8007
 		}
-		// Preserve the stored token if the edit didn't supply a new one (the
-		// GET masks it, so the UI re-submits an empty token to keep it).
-		if req.Token == "" {
-			if existing := h.mgr.Remotes.Get(name); existing != nil {
+		// Preserve server-managed/secret fields the edit form can't safely
+		// re-send: the token (masked on read), the TOFU fingerprint (if the
+		// edit left it blank), and the original creation time.
+		if existing := h.mgr.Remotes.Get(name); existing != nil {
+			if req.Token == "" {
 				req.Token = existing.Token
 			}
+			if req.Fingerprint == "" {
+				req.Fingerprint = existing.Fingerprint
+			}
+			req.CreatedAt = existing.CreatedAt
 		}
 		item, err := h.mgr.Remotes.Update(name, req)
 		if err != nil {

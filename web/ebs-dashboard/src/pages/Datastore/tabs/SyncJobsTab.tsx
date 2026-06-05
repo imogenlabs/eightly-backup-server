@@ -11,7 +11,7 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog';
 import { SkeletonTable } from '@/components/ui/skeletons';
-import { Plus, Trash2, Play, Loader2 } from 'lucide-react';
+import { Plus, Trash2, Play, Loader2, Pencil } from 'lucide-react';
 
 interface SyncJob {
   id: string;
@@ -19,6 +19,7 @@ interface SyncJob {
   remote: string;
   remote_datastore: string;
   schedule: string;
+  bandwidth_limit: string;
   owner: string;
   comment: string;
 }
@@ -44,6 +45,7 @@ const emptyForm = {
   remote: '',
   remote_datastore: '',
   schedule: 'daily',
+  bandwidth_limit: '',
   comment: '',
 };
 
@@ -51,6 +53,7 @@ export default function SyncJobsTab({ name }: { name: string }) {
   const [jobs, setJobs] = useState<SyncJob[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAdd, setShowAdd] = useState(false);
+  const [editing, setEditing] = useState<string | null>(null); // job name being edited, or null for create
   const [form, setForm] = useState({ ...emptyForm });
   const [error, setError] = useState('');
   const [running, setRunning] = useState<string | null>(null);
@@ -113,11 +116,29 @@ export default function SyncJobsTab({ name }: { name: string }) {
 
   useEffect(() => { loadJobs(); }, [name]);
 
-  const handleCreate = async () => {
+  const openCreate = () => { setEditing(null); setForm({ ...emptyForm }); setError(''); setShowAdd(true); };
+  const openEdit = (job: SyncJob) => {
+    setEditing(job.name);
+    setForm({
+      name: job.name,
+      remote: job.remote,
+      remote_datastore: job.remote_datastore,
+      schedule: job.schedule || 'daily',
+      bandwidth_limit: job.bandwidth_limit ?? '',
+      comment: job.comment ?? '',
+    });
+    setError('');
+    setShowAdd(true);
+  };
+
+  const handleSave = async () => {
     setError('');
     try {
-      const res = await fetch(`/api/datastores/${name}/sync-jobs`, {
-        method: 'POST',
+      const url = editing
+        ? `/api/datastores/${name}/sync-jobs/${editing}`
+        : `/api/datastores/${name}/sync-jobs`;
+      const res = await fetch(url, {
+        method: editing ? 'PUT' : 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(form),
@@ -125,6 +146,7 @@ export default function SyncJobsTab({ name }: { name: string }) {
       const data = await res.json();
       if (!data.success) { setError(data.error); return; }
       setShowAdd(false);
+      setEditing(null);
       setForm({ ...emptyForm });
       loadJobs();
     } catch (e: unknown) {
@@ -141,7 +163,7 @@ export default function SyncJobsTab({ name }: { name: string }) {
   return (
     <>
       <div className="flex items-center justify-end">
-        <Button size="sm" onClick={() => setShowAdd(true)} className="gap-2">
+        <Button size="sm" onClick={openCreate} className="gap-2">
           <Plus className="h-4 w-4" />
           Add Sync Job
         </Button>
@@ -184,9 +206,9 @@ export default function SyncJobsTab({ name }: { name: string }) {
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Remote</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Remote Datastore</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Schedule</th>
-                  <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Owner</th>
+                  <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Bandwidth</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Comment</th>
-                  <th className="py-2 px-3 text-xs font-medium text-muted-foreground w-32">Actions</th>
+                  <th className="py-2 px-3 text-xs font-medium text-muted-foreground w-40">Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -196,7 +218,7 @@ export default function SyncJobsTab({ name }: { name: string }) {
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.remote}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.remote_datastore}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.schedule}</td>
-                    <td className="py-2 px-3 text-xs text-muted-foreground">{job.owner}</td>
+                    <td className="py-2 px-3 text-xs text-muted-foreground">{job.bandwidth_limit || 'Unlimited'}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.comment || '--'}</td>
                     <td className="py-2 px-3">
                       <div className="flex items-center gap-1">
@@ -210,6 +232,16 @@ export default function SyncJobsTab({ name }: { name: string }) {
                         >
                           {running === job.name ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
                           <span className="text-xs">Run</span>
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 w-7 p-0"
+                          title="Edit job"
+                          disabled={!!running}
+                          onClick={() => openEdit(job)}
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
                         </Button>
                         <Button
                           variant="ghost"
@@ -239,36 +271,42 @@ export default function SyncJobsTab({ name }: { name: string }) {
         </CardContent>
       </Card>
 
-      <Dialog open={showAdd} onOpenChange={setShowAdd}>
+      <Dialog open={showAdd} onOpenChange={(o) => { setShowAdd(o); if (!o) setEditing(null); }}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>Add Sync Job</DialogTitle>
+            <DialogTitle>{editing ? 'Edit Sync Job' : 'Add Sync Job'}</DialogTitle>
           </DialogHeader>
           <div className="space-y-4">
             <div className="space-y-2">
               <Label>Name</Label>
-              <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Job name" />
+              <Input value={form.name} disabled={!!editing} className={editing ? 'bg-muted' : ''} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Job name" />
             </div>
             <div className="space-y-2">
               <Label>Remote</Label>
-              <Input value={form.remote} onChange={(e) => setForm({ ...form, remote: e.target.value })} placeholder="Remote server" />
+              <Input value={form.remote} onChange={(e) => setForm({ ...form, remote: e.target.value })} placeholder="Configured remote name" />
             </div>
             <div className="space-y-2">
               <Label>Remote Datastore</Label>
               <Input value={form.remote_datastore} onChange={(e) => setForm({ ...form, remote_datastore: e.target.value })} placeholder="Datastore name on remote" />
             </div>
-            <div className="space-y-2">
-              <Label>Schedule</Label>
-              <select
-                className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm text-foreground"
-                value={form.schedule}
-                onChange={(e) => setForm({ ...form, schedule: e.target.value })}
-              >
-                <option value="hourly">Hourly</option>
-                <option value="daily">Daily</option>
-                <option value="weekly">Weekly</option>
-                <option value="monthly">Monthly</option>
-              </select>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-2">
+                <Label>Schedule</Label>
+                <select
+                  className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm text-foreground"
+                  value={form.schedule}
+                  onChange={(e) => setForm({ ...form, schedule: e.target.value })}
+                >
+                  <option value="hourly">Hourly</option>
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                  <option value="monthly">Monthly</option>
+                </select>
+              </div>
+              <div className="space-y-2">
+                <Label>Bandwidth limit</Label>
+                <Input value={form.bandwidth_limit} onChange={(e) => setForm({ ...form, bandwidth_limit: e.target.value })} placeholder="e.g. 10M (blank = unlimited)" />
+              </div>
             </div>
             <div className="space-y-2">
               <Label>Comment</Label>
@@ -277,8 +315,8 @@ export default function SyncJobsTab({ name }: { name: string }) {
             {error && <p className="text-sm text-destructive">{error}</p>}
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setShowAdd(false)}>Cancel</Button>
-            <Button onClick={handleCreate}>Create</Button>
+            <Button variant="outline" onClick={() => { setShowAdd(false); setEditing(null); }}>Cancel</Button>
+            <Button onClick={handleSave}>{editing ? 'Save' : 'Create'}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
