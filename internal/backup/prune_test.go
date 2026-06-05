@@ -38,7 +38,7 @@ func TestRunPrune_KeepLast2(t *testing.T) {
 	dir := setupPruneDir(t, "vm", "100", timestamps)
 
 	policy := RetentionPolicy{KeepLast: 2}
-	result, err := RunPrune(dir, "vm", "100", policy)
+	result, err := RunPrune(dir, "vm", "100", policy, false)
 	if err != nil {
 		t.Fatalf("RunPrune: %v", err)
 	}
@@ -79,7 +79,7 @@ func TestRunPrune_KeepDaily3(t *testing.T) {
 	dir := setupPruneDir(t, "vm", "100", timestamps)
 
 	policy := RetentionPolicy{KeepDaily: 3}
-	result, err := RunPrune(dir, "vm", "100", policy)
+	result, err := RunPrune(dir, "vm", "100", policy, false)
 	if err != nil {
 		t.Fatalf("RunPrune: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestRunPrune_AllZeroKeepsEverything(t *testing.T) {
 	dir := setupPruneDir(t, "ct", "200", timestamps)
 
 	policy := RetentionPolicy{} // all zeros
-	result, err := RunPrune(dir, "ct", "200", policy)
+	result, err := RunPrune(dir, "ct", "200", policy, false)
 	if err != nil {
 		t.Fatalf("RunPrune: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestRunPrune_KeepLast1(t *testing.T) {
 	dir := setupPruneDir(t, "host", "node1", timestamps)
 
 	policy := RetentionPolicy{KeepLast: 1}
-	result, err := RunPrune(dir, "host", "node1", policy)
+	result, err := RunPrune(dir, "host", "node1", policy, false)
 	if err != nil {
 		t.Fatalf("RunPrune: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestRunPrune_CombinedPolicy(t *testing.T) {
 	dir := setupPruneDir(t, "vm", "100", timestamps)
 
 	policy := RetentionPolicy{KeepLast: 1, KeepDaily: 2}
-	result, err := RunPrune(dir, "vm", "100", policy)
+	result, err := RunPrune(dir, "vm", "100", policy, false)
 	if err != nil {
 		t.Fatalf("RunPrune: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestRunPrune_EmptyGroup(t *testing.T) {
 	os.MkdirAll(groupPath, 0755)
 
 	policy := RetentionPolicy{KeepLast: 1}
-	result, err := RunPrune(dir, "vm", "999", policy)
+	result, err := RunPrune(dir, "vm", "999", policy, false)
 	if err != nil {
 		t.Fatalf("RunPrune: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestRunPrune_EmptyGroup(t *testing.T) {
 
 func TestRunPrune_NonexistentGroup(t *testing.T) {
 	dir := t.TempDir()
-	_, err := RunPrune(dir, "vm", "nonexistent", RetentionPolicy{KeepLast: 1})
+	_, err := RunPrune(dir, "vm", "nonexistent", RetentionPolicy{KeepLast: 1}, false)
 	if err == nil {
 		t.Fatal("expected error for nonexistent group dir")
 	}
@@ -222,7 +222,7 @@ func TestRunPrune_IgnoresNonTimestampDirs(t *testing.T) {
 	os.WriteFile(filepath.Join(groupPath, "notes.txt"), []byte("hi"), 0644)
 
 	policy := RetentionPolicy{KeepLast: 1}
-	result, err := RunPrune(dir, "vm", "100", policy)
+	result, err := RunPrune(dir, "vm", "100", policy, false)
 	if err != nil {
 		t.Fatalf("RunPrune: %v", err)
 	}
@@ -245,7 +245,7 @@ func TestRunPrune_RemovedSnapshotsField(t *testing.T) {
 	dir := setupPruneDir(t, "vm", "100", timestamps)
 
 	policy := RetentionPolicy{KeepLast: 1}
-	result, err := RunPrune(dir, "vm", "100", policy)
+	result, err := RunPrune(dir, "vm", "100", policy, false)
 	if err != nil {
 		t.Fatalf("RunPrune: %v", err)
 	}

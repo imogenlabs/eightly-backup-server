@@ -425,6 +425,7 @@ func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name strin
 		KeepWeekly  int    `json:"keep_weekly"`
 		KeepMonthly int    `json:"keep_monthly"`
 		KeepYearly  int    `json:"keep_yearly"`
+		DryRun      bool   `json:"dry_run"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
@@ -442,7 +443,7 @@ func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name strin
 		KeepMonthly: req.KeepMonthly,
 		KeepYearly:  req.KeepYearly,
 	}
-	result, err := bkp.RunPrune(c.Path, req.BackupType, req.BackupID, policy)
+	result, err := bkp.RunPrune(c.Path, req.BackupType, req.BackupID, policy, req.DryRun)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

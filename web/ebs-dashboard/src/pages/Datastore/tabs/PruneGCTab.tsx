@@ -38,12 +38,61 @@ const emptyForm = {
   comment: '',
 };
 
+function keepFields(f: typeof emptyForm) {
+  return {
+    keep_last: f.keep_last, keep_hourly: f.keep_hourly, keep_daily: f.keep_daily,
+    keep_weekly: f.keep_weekly, keep_monthly: f.keep_monthly, keep_yearly: f.keep_yearly,
+  };
+}
+
 export default function PruneGCTab({ name }: { name: string }) {
   const [jobs, setJobs] = useState<PruneJob[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAdd, setShowAdd] = useState(false);
   const [form, setForm] = useState({ ...emptyForm });
   const [error, setError] = useState('');
+  const [preview, setPreview] = useState<{ kept: number; removed: number; removedSnapshots: string[]; groups: number } | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+
+  const setField = (patch: Partial<typeof emptyForm>) => { setForm({ ...form, ...patch }); setPreview(null); };
+
+  const policySummary = () => {
+    const parts: string[] = [];
+    if (form.keep_last) parts.push(`${form.keep_last} latest`);
+    if (form.keep_hourly) parts.push(`${form.keep_hourly} hourly`);
+    if (form.keep_daily) parts.push(`${form.keep_daily} daily`);
+    if (form.keep_weekly) parts.push(`${form.keep_weekly} weekly`);
+    if (form.keep_monthly) parts.push(`${form.keep_monthly} monthly`);
+    if (form.keep_yearly) parts.push(`${form.keep_yearly} yearly`);
+    return parts.length ? `Keeps ${parts.join(', ')}.` : 'No retention set — keeps everything.';
+  };
+
+  const runPreview = async () => {
+    setPreviewing(true);
+    setError('');
+    try {
+      const c = await (await fetch(`/api/datastores/${name}/content`, { credentials: 'include' })).json();
+      const groups: { backup_type: string; backup_id: string }[] = c.success ? (c.data ?? []) : [];
+      let kept = 0, removed = 0;
+      const removedSnapshots: string[] = [];
+      for (const g of groups) {
+        const r = await (await fetch(`/api/datastores/${name}/prune`, {
+          method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ backup_type: g.backup_type, backup_id: g.backup_id, ...keepFields(form), dry_run: true }),
+        })).json();
+        if (r.success && r.data) {
+          kept += r.data.kept || 0;
+          removed += r.data.removed || 0;
+          (r.data.removed_snapshots ?? []).forEach((s: string) => removedSnapshots.push(`${g.backup_type}/${g.backup_id} @ ${s}`));
+        }
+      }
+      setPreview({ kept, removed, removedSnapshots, groups: groups.length });
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Preview failed');
+    } finally {
+      setPreviewing(false);
+    }
+  };
 
   const loadJobs = () => {
     setLoading(true);
@@ -177,37 +226,54 @@ export default function PruneGCTab({ name }: { name: string }) {
             <div className="grid grid-cols-3 gap-3">
               <div className="space-y-2">
                 <Label>Keep Last</Label>
-                <Input type="number" min={0} value={form.keep_last} onChange={(e) => setForm({ ...form, keep_last: parseInt(e.target.value) || 0 })} />
+                <Input type="number" min={0} value={form.keep_last} onChange={(e) => setField({ keep_last: parseInt(e.target.value) || 0 })} />
               </div>
               <div className="space-y-2">
                 <Label>Keep Hourly</Label>
-                <Input type="number" min={0} value={form.keep_hourly} onChange={(e) => setForm({ ...form, keep_hourly: parseInt(e.target.value) || 0 })} />
+                <Input type="number" min={0} value={form.keep_hourly} onChange={(e) => setField({ keep_hourly: parseInt(e.target.value) || 0 })} />
               </div>
               <div className="space-y-2">
                 <Label>Keep Daily</Label>
-                <Input type="number" min={0} value={form.keep_daily} onChange={(e) => setForm({ ...form, keep_daily: parseInt(e.target.value) || 0 })} />
+                <Input type="number" min={0} value={form.keep_daily} onChange={(e) => setField({ keep_daily: parseInt(e.target.value) || 0 })} />
               </div>
               <div className="space-y-2">
                 <Label>Keep Weekly</Label>
-                <Input type="number" min={0} value={form.keep_weekly} onChange={(e) => setForm({ ...form, keep_weekly: parseInt(e.target.value) || 0 })} />
+                <Input type="number" min={0} value={form.keep_weekly} onChange={(e) => setField({ keep_weekly: parseInt(e.target.value) || 0 })} />
               </div>
               <div className="space-y-2">
                 <Label>Keep Monthly</Label>
-                <Input type="number" min={0} value={form.keep_monthly} onChange={(e) => setForm({ ...form, keep_monthly: parseInt(e.target.value) || 0 })} />
+                <Input type="number" min={0} value={form.keep_monthly} onChange={(e) => setField({ keep_monthly: parseInt(e.target.value) || 0 })} />
               </div>
               <div className="space-y-2">
                 <Label>Keep Yearly</Label>
-                <Input type="number" min={0} value={form.keep_yearly} onChange={(e) => setForm({ ...form, keep_yearly: parseInt(e.target.value) || 0 })} />
+                <Input type="number" min={0} value={form.keep_yearly} onChange={(e) => setField({ keep_yearly: parseInt(e.target.value) || 0 })} />
               </div>
             </div>
+            <p className="text-xs text-muted-foreground">{policySummary()}</p>
             <div className="space-y-2">
               <Label>Comment</Label>
               <Input value={form.comment} onChange={(e) => setForm({ ...form, comment: e.target.value })} placeholder="Optional" />
             </div>
+            {preview && (
+              <div className="rounded-md border border-border bg-secondary/40 p-2.5 space-y-1.5">
+                <p className="text-xs text-foreground">
+                  Across {preview.groups} group{preview.groups === 1 ? '' : 's'}: keep{' '}
+                  <span className="font-medium">{preview.kept}</span>, delete{' '}
+                  <span className="font-medium" style={{ color: preview.removed ? 'var(--warning)' : undefined }}>{preview.removed}</span> snapshot{preview.removed === 1 ? '' : 's'}.
+                </p>
+                {preview.removedSnapshots.length > 0 && (
+                  <div className="max-h-28 overflow-auto text-[11px] font-mono text-muted-foreground space-y-0.5">
+                    {preview.removedSnapshots.map((s, i) => <div key={i}>− {s}</div>)}
+                  </div>
+                )}
+                <p className="text-[11px] text-muted-foreground">Preview only — nothing has been deleted.</p>
+              </div>
+            )}
             {error && <p className="text-sm text-destructive">{error}</p>}
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setShowAdd(false)}>Cancel</Button>
+            <Button variant="outline" onClick={() => { setShowAdd(false); setPreview(null); }}>Cancel</Button>
+            <Button variant="outline" onClick={runPreview} disabled={previewing}>{previewing ? 'Previewing…' : 'Preview impact'}</Button>
             <Button onClick={handleCreate}>Create</Button>
           </DialogFooter>
         </DialogContent>
