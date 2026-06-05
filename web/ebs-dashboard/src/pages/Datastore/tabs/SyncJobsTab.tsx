@@ -18,6 +18,7 @@ interface SyncJob {
   name: string;
   remote: string;
   remote_datastore: string;
+  direction: string;
   schedule: string;
   bandwidth_limit: string;
   next_run: string;
@@ -51,6 +52,7 @@ const emptyForm = {
   name: '',
   remote: '',
   remote_datastore: '',
+  direction: 'pull',
   schedule: 'daily',
   bandwidth_limit: '',
   comment: '',
@@ -100,7 +102,11 @@ export default function SyncJobsTab({ name }: { name: string }) {
       } else {
         const r = data.data;
         const errs = (r.errors ?? []).length;
-        setRunMsg(`Pulled ${r.snapshots_pulled} snapshot(s) (${r.snapshots_skipped} already present), ${r.chunks_pulled} chunk(s)${errs ? `, ${errs} error(s)` : ''}.`);
+        const pushed = (r.snapshots_pushed || 0) > 0 || (r.chunks_pushed || 0) > 0;
+        const verb = pushed ? 'Pushed' : 'Pulled';
+        const snaps = (r.snapshots_pushed || 0) + (r.snapshots_pulled || 0);
+        const chunks = (r.chunks_pushed || 0) + (r.chunks_pulled || 0);
+        setRunMsg(`${verb} ${snaps} snapshot(s) (${r.snapshots_skipped} already present), ${chunks} chunk(s)${errs ? `, ${errs} error(s)` : ''}.`);
         if (errs) setRunErr((r.errors as string[]).join('; '));
       }
     } catch (e: unknown) {
@@ -130,6 +136,7 @@ export default function SyncJobsTab({ name }: { name: string }) {
       name: job.name,
       remote: job.remote,
       remote_datastore: job.remote_datastore,
+      direction: job.direction || 'pull',
       schedule: job.schedule || 'daily',
       bandwidth_limit: job.bandwidth_limit ?? '',
       comment: job.comment ?? '',
@@ -204,7 +211,7 @@ export default function SyncJobsTab({ name }: { name: string }) {
           <CardTitle className="text-sm">Sync Jobs</CardTitle>
         </CardHeader>
         <CardContent>
-          {loading ? <SkeletonTable cols={8} /> : (
+          {loading ? <SkeletonTable cols={9} /> : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
@@ -212,6 +219,7 @@ export default function SyncJobsTab({ name }: { name: string }) {
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Name</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Remote</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Remote Datastore</th>
+                  <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Direction</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Schedule</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Bandwidth</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Next Run</th>
@@ -225,6 +233,7 @@ export default function SyncJobsTab({ name }: { name: string }) {
                     <td className="py-2 px-3 text-foreground font-mono">{job.name}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.remote}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.remote_datastore}</td>
+                    <td className="py-2 px-3 text-xs text-muted-foreground capitalize">{job.direction || 'pull'}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.schedule}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.bandwidth_limit || 'Unlimited'}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{formatNextRun(job.next_run)}</td>
@@ -268,7 +277,7 @@ export default function SyncJobsTab({ name }: { name: string }) {
                 ))}
                 {jobs.length === 0 && (
                   <tr>
-                    <td colSpan={8} className="py-8 text-center text-sm text-muted-foreground">
+                    <td colSpan={9} className="py-8 text-center text-sm text-muted-foreground">
                       No sync jobs configured.
                     </td>
                   </tr>
@@ -297,6 +306,17 @@ export default function SyncJobsTab({ name }: { name: string }) {
             <div className="space-y-2">
               <Label>Remote Datastore</Label>
               <Input value={form.remote_datastore} onChange={(e) => setForm({ ...form, remote_datastore: e.target.value })} placeholder="Datastore name on remote" />
+            </div>
+            <div className="space-y-2">
+              <Label>Direction</Label>
+              <select
+                className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm text-foreground"
+                value={form.direction}
+                onChange={(e) => setForm({ ...form, direction: e.target.value })}
+              >
+                <option value="pull">Pull (remote → local)</option>
+                <option value="push">Push (local → remote)</option>
+              </select>
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-2">

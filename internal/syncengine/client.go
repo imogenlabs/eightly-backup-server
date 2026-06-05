@@ -5,6 +5,7 @@
 package syncengine
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -192,6 +193,141 @@ func (c *Client) GetChunk(datastore, digest string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	return io.ReadAll(c.throttle(resp.Body))
+}
+
+// --- push: upload to a remote via its backup/session API ---
+
+func (c *Client) post(path string, body io.Reader, contentType string, headers map[string]string) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodPost, c.baseURL+path, body)
+	if err != nil {
+		return nil, err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("connect to remote %s: %w", c.baseURL, err)
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		resp.Body.Close()
+		return nil, fmt.Errorf("remote rejected the API token (401 Unauthorized) — check the token and its permissions")
+	}
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		resp.Body.Close()
+		return nil, fmt.Errorf("remote %s returned %s: %s", path, resp.Status, strings.TrimSpace(string(b)))
+	}
+	return resp, nil
+}
+
+func (c *Client) postJSON(path string, reqBody, out interface{}) error {
+	buf, err := json.Marshal(reqBody)
+	if err != nil {
+		return err
+	}
+	resp, err := c.post(path, bytes.NewReader(buf), "application/json", nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if out == nil {
+		return nil
+	}
+	var env struct {
+		Success bool            `json:"success"`
+		Data    json.RawMessage `json:"data"`
+		Error   string          `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+		return fmt.Errorf("decode response from %s: %w", path, err)
+	}
+	if !env.Success {
+		return fmt.Errorf("remote error on %s: %s", path, env.Error)
+	}
+	return json.Unmarshal(env.Data, out)
+}
+
+// CreateSession opens a backup session on the remote and returns its ID.
+func (c *Client) CreateSession(datastore, typ, id, backupTime string) (string, error) {
+	var out struct {
+		ID string `json:"id"`
+	}
+	body := map[string]string{"store": datastore, "backup_type": typ, "backup_id": id, "backup_time": backupTime}
+	if err := c.postJSON("/api/backup", body, &out); err != nil {
+		return "", err
+	}
+	if out.ID == "" {
+		return "", fmt.Errorf("remote returned an empty session id")
+	}
+	return out.ID, nil
+}
+
+// CheckChunks asks the remote which of digests it is missing.
+func (c *Client) CheckChunks(sessionID string, digests []string) ([]string, error) {
+	var out struct {
+		Missing []string `json:"missing"`
+	}
+	if err := c.postJSON("/api/backup/"+url.PathEscape(sessionID)+"/check-chunks", map[string]interface{}{"digests": digests}, &out); err != nil {
+		return nil, err
+	}
+	return out.Missing, nil
+}
+
+// UploadChunk uploads a chunk's raw on-disk bytes under its digest.
+func (c *Client) UploadChunk(sessionID, digest string, data []byte) error {
+	resp, err := c.post("/api/backup/"+url.PathEscape(sessionID)+"/chunk",
+		c.throttle(bytes.NewReader(data)), "application/octet-stream",
+		map[string]string{"X-Chunk-Digest": digest})
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// UploadFile uploads an index or blob file. action is fixed-index, dynamic-index or blob.
+func (c *Client) UploadFile(sessionID, action, filename string, data []byte) error {
+	p := fmt.Sprintf("/api/backup/%s/%s?filename=%s", url.PathEscape(sessionID), action, url.QueryEscape(filename))
+	resp, err := c.post(p, c.throttle(bytes.NewReader(data)), "application/octet-stream", nil)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// FinishSession finalizes the remote snapshot (builds its manifest).
+func (c *Client) FinishSession(sessionID string) error {
+	resp, err := c.post("/api/backup/"+url.PathEscape(sessionID)+"/finish", nil, "", nil)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// CancelSession removes a half-written remote snapshot.
+func (c *Client) CancelSession(sessionID string) error {
+	req, err := http.NewRequest(http.MethodDelete, c.baseURL+"/api/backup/"+url.PathEscape(sessionID), nil)
+	if err != nil {
+		return err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
 }
 
 // GetChunkRaw downloads a chunk's on-disk bytes verbatim (raw=1), used to copy
