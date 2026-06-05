@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	cfgstore "github.com/imogenlabs/eightly-backup-server/internal/config"
@@ -54,6 +55,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("config manager init failed: %v", err)
 	}
+
+	// Allow programmatic/inter-server access via "Authorization: Bearer <token>"
+	// using the hashed API tokens, alongside the cookie session.
+	authService.TokenVerifier = func(bearer string) (string, bool) {
+		return cfgMgr.VerifyAPIToken(bearer, time.Now())
+	}
+
 	dsHandler := pkgds.NewHandler(dsMgr, cfgMgr)
 	dsHandler.RegisterRoutes(http.DefaultServeMux)
 

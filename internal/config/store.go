@@ -21,10 +21,14 @@ type Remote struct {
 	Host        string    `json:"host"`
 	Port        int       `json:"port"`
 	AuthID      string    `json:"auth_id"`
+	Token       string    `json:"token,omitempty"` // bearer API token for inter-server sync; masked on read
 	Fingerprint string    `json:"fingerprint"`
 	Comment     string    `json:"comment"`
 	CreatedAt   time.Time `json:"created_at"`
 }
+
+// HasToken reports whether a bearer token is stored, without exposing it.
+func (r Remote) HasToken() bool { return r.Token != "" }
 
 // TrafficRule defines bandwidth limits for backup traffic.
 type TrafficRule struct {

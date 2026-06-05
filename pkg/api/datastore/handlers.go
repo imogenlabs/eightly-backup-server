@@ -10,6 +10,7 @@ import (
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/internal/syncengine"
 	"github.com/imogenlabs/eightly-backup-server/internal/tasks"
 )
 
@@ -228,6 +229,17 @@ func (h *Handler) handleSyncJobs(w http.ResponseWriter, r *http.Request, dsName,
 		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
+
+	// /sync-jobs/{jobName}/run — trigger an immediate sync.
+	if parts := strings.SplitN(jobName, "/", 2); len(parts) == 2 && parts[1] == "run" {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		h.runSyncJob(w, *c, parts[0])
+		return
+	}
+
 	jm, err := ds.NewJobManager(dsName)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -262,6 +274,59 @@ func (h *Handler) handleSyncJobs(w http.ResponseWriter, r *http.Request, dsName,
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+// runSyncJob resolves the job's remote, builds a token-authed + fingerprint-
+// pinned client, and pulls missing snapshots into the local datastore. Progress
+// is tracked as a "sync" task; the synchronous response carries the result.
+func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string) {
+	jm, err := ds.NewJobManager(c.Name)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var job *ds.SyncJob
+	for _, j := range jm.SyncJobs.List() {
+		if j.Name == jobName {
+			jc := j
+			job = &jc
+			break
+		}
+	}
+	if job == nil {
+		writeErr(w, http.StatusNotFound, "sync job not found")
+		return
+	}
+	remote := h.cfgMgr.Remotes.Get(job.Remote)
+	if remote == nil {
+		writeErr(w, http.StatusBadRequest, "sync job references remote '"+job.Remote+"', which is not configured")
+		return
+	}
+	if remote.Token == "" {
+		writeErr(w, http.StatusBadRequest, "remote '"+remote.Name+"' has no API token — add one in Configuration > Remotes before syncing")
+		return
+	}
+
+	client := syncengine.NewClient(remote.Host, remote.Port, remote.Token, remote.Fingerprint)
+	t := tasks.Default.Start(c.Name, "sync", time.Now())
+	result, err := syncengine.RunSync(c.Path, client, job.RemoteDatastore, func(cur, total int, stage string) {
+		tasks.Default.Progress(t, cur, total, stage, time.Now())
+	})
+	tasks.Default.Finish(t, err, time.Now())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	// TOFU enrollment: record the remote's fingerprint on first successful sync.
+	if remote.Fingerprint == "" && client.Fingerprint != "" {
+		updated := *remote
+		updated.Fingerprint = client.Fingerprint
+		if _, uerr := h.cfgMgr.Remotes.Update(remote.Name, updated); uerr != nil {
+			log.Printf("[sync] failed to record fingerprint for remote %s: %v", remote.Name, uerr)
+		}
+	}
+	writeOK(w, result)
 }
 
 func (h *Handler) handleVerifyJobs(w http.ResponseWriter, r *http.Request, dsName, jobName string) {

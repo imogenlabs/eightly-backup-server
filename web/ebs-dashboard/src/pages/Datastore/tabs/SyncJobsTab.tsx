@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -11,7 +11,7 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog';
 import { SkeletonTable } from '@/components/ui/skeletons';
-import { Plus, Trash2 } from 'lucide-react';
+import { Plus, Trash2, Play, Loader2 } from 'lucide-react';
 
 interface SyncJob {
   id: string;
@@ -21,6 +21,22 @@ interface SyncJob {
   schedule: string;
   owner: string;
   comment: string;
+}
+
+interface Task {
+  type: string;
+  status: 'running' | 'done' | 'failed';
+  current: number;
+  total: number;
+  stage: string;
+  eta_seconds: number;
+}
+
+function formatEta(s: number): string {
+  if (s <= 0) return '--';
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m}m ${s % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
 const emptyForm = {
@@ -37,6 +53,54 @@ export default function SyncJobsTab({ name }: { name: string }) {
   const [showAdd, setShowAdd] = useState(false);
   const [form, setForm] = useState({ ...emptyForm });
   const [error, setError] = useState('');
+  const [running, setRunning] = useState<string | null>(null);
+  const [task, setTask] = useState<Task | null>(null);
+  const [runMsg, setRunMsg] = useState('');
+  const [runErr, setRunErr] = useState('');
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  useEffect(() => () => { if (pollRef.current) clearInterval(pollRef.current); }, []);
+
+  const pollTask = () => {
+    fetch(`/api/datastores/${name}/tasks`, { credentials: 'include' })
+      .then((r) => r.json())
+      .then((d) => {
+        if (!d.success) return;
+        const t = (d.data as Task[]).find((x) => x.type === 'sync');
+        if (t) setTask(t);
+      })
+      .catch(() => {});
+  };
+
+  const runJob = async (jobName: string) => {
+    if (running) return;
+    setRunning(jobName);
+    setRunMsg('');
+    setRunErr('');
+    setTask(null);
+    pollRef.current = setInterval(pollTask, 1000);
+    try {
+      const res = await fetch(`/api/datastores/${name}/sync-jobs/${jobName}/run`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+      const data = await res.json();
+      if (!data.success) {
+        setRunErr(data.error || 'sync failed');
+      } else {
+        const r = data.data;
+        const errs = (r.errors ?? []).length;
+        setRunMsg(`Pulled ${r.snapshots_pulled} snapshot(s) (${r.snapshots_skipped} already present), ${r.chunks_pulled} chunk(s)${errs ? `, ${errs} error(s)` : ''}.`);
+        if (errs) setRunErr((r.errors as string[]).join('; '));
+      }
+    } catch (e: unknown) {
+      setRunErr(e instanceof Error ? e.message : 'sync failed');
+    } finally {
+      if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
+      setRunning(null);
+      setTask(null);
+    }
+  };
 
   const loadJobs = () => {
     setLoading(true);
@@ -83,6 +147,29 @@ export default function SyncJobsTab({ name }: { name: string }) {
         </Button>
       </div>
 
+      {(running || runMsg || runErr) && (
+        <div className="rounded-md border border-border bg-secondary/40 p-2.5 space-y-1.5">
+          {running && (
+            <>
+              <div className="flex justify-between text-xs">
+                <span className="text-foreground">{task?.stage ? `Syncing ${task.stage}` : 'Starting sync…'}</span>
+                <span className="text-muted-foreground font-mono">
+                  {task && task.total > 0 ? `${((task.current / task.total) * 100).toFixed(0)}% · ETA ${formatEta(task.eta_seconds)}` : 'connecting…'}
+                </span>
+              </div>
+              <div className="h-2 rounded-full bg-secondary overflow-hidden">
+                <div
+                  className={`h-full rounded-full bg-primary transition-all ${task && task.total > 0 ? '' : 'animate-pulse w-1/3'}`}
+                  style={task && task.total > 0 ? { width: `${Math.min((task.current / task.total) * 100, 100)}%` } : undefined}
+                />
+              </div>
+            </>
+          )}
+          {!running && runMsg && <p className="text-xs text-foreground">{runMsg}</p>}
+          {!running && runErr && <p className="text-xs text-destructive">{runErr}</p>}
+        </div>
+      )}
+
       <Card>
         <CardHeader className="pb-2">
           <CardTitle className="text-sm">Sync Jobs</CardTitle>
@@ -99,12 +186,12 @@ export default function SyncJobsTab({ name }: { name: string }) {
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Schedule</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Owner</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Comment</th>
-                  <th className="py-2 px-3 text-xs font-medium text-muted-foreground w-20">Actions</th>
+                  <th className="py-2 px-3 text-xs font-medium text-muted-foreground w-32">Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {jobs.map((job) => (
-                  <tr key={job.id} className="border-b border-border/50 hover:bg-accent/30">
+                  <tr key={job.name} className="border-b border-border/50 hover:bg-accent/30">
                     <td className="py-2 px-3 text-foreground font-mono">{job.name}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.remote}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.remote_datastore}</td>
@@ -112,15 +199,29 @@ export default function SyncJobsTab({ name }: { name: string }) {
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.owner}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.comment || '--'}</td>
                     <td className="py-2 px-3">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 w-7 p-0 text-destructive hover:text-destructive"
-                        title="Delete job"
-                        onClick={() => handleDelete(job.id)}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
+                      <div className="flex items-center gap-1">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 px-2 gap-1.5"
+                          title="Run this sync now"
+                          disabled={!!running}
+                          onClick={() => runJob(job.name)}
+                        >
+                          {running === job.name ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                          <span className="text-xs">Run</span>
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 w-7 p-0 text-destructive hover:text-destructive"
+                          title="Delete job"
+                          disabled={!!running}
+                          onClick={() => handleDelete(job.name)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 ))}

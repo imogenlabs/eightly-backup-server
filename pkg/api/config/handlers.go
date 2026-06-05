@@ -32,7 +32,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 func (h *Handler) handleRemotesList(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		writeOK(w, h.mgr.Remotes.List())
+		writeOK(w, maskRemotes(h.mgr.Remotes.List()))
 	case http.MethodPost:
 		var req cfg.Remote
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -48,10 +48,33 @@ func (h *Handler) handleRemotesList(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeOK(w, item)
+		writeOK(w, maskRemote(*item))
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+// maskRemote replaces the stored token with a boolean presence flag so secrets
+// never leave the server, while the UI can still show "token set".
+func maskRemote(r cfg.Remote) map[string]interface{} {
+	return map[string]interface{}{
+		"name":        r.Name,
+		"host":        r.Host,
+		"port":        r.Port,
+		"auth_id":     r.AuthID,
+		"fingerprint": r.Fingerprint,
+		"comment":     r.Comment,
+		"created_at":  r.CreatedAt,
+		"has_token":   r.HasToken(),
+	}
+}
+
+func maskRemotes(rs []cfg.Remote) []map[string]interface{} {
+	out := make([]map[string]interface{}, 0, len(rs))
+	for _, r := range rs {
+		out = append(out, maskRemote(r))
+	}
+	return out
 }
 
 func (h *Handler) handleRemotesItem(w http.ResponseWriter, r *http.Request) {
@@ -68,7 +91,7 @@ func (h *Handler) handleRemotesItem(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "remote not found")
 			return
 		}
-		writeOK(w, item)
+		writeOK(w, maskRemote(*item))
 	case http.MethodPut:
 		var req cfg.Remote
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -79,12 +102,19 @@ func (h *Handler) handleRemotesItem(w http.ResponseWriter, r *http.Request) {
 		if req.Port == 0 {
 			req.Port = 8007
 		}
+		// Preserve the stored token if the edit didn't supply a new one (the
+		// GET masks it, so the UI re-submits an empty token to keep it).
+		if req.Token == "" {
+			if existing := h.mgr.Remotes.Get(name); existing != nil {
+				req.Token = existing.Token
+			}
+		}
 		item, err := h.mgr.Remotes.Update(name, req)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeOK(w, item)
+		writeOK(w, maskRemote(*item))
 	case http.MethodDelete:
 		if err := h.mgr.Remotes.Delete(name); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
