@@ -20,6 +20,7 @@ type RemotePuller interface {
 	GetManifest(datastore, typ, id, ts string) (*bkp.Manifest, error)
 	GetFile(datastore, typ, id, ts, filename string) ([]byte, error)
 	GetChunk(datastore, digest string) ([]byte, error)
+	GetChunkRaw(datastore, digest string) ([]byte, error)
 }
 
 type SyncResult struct {
@@ -130,6 +131,8 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, puller RemotePuller, rem
 	}
 
 	// Pull every referenced chunk that isn't already in the local store.
+	// Encrypted snapshots are copied as raw on-disk bytes (the digest is over
+	// the plaintext, so we can't recompute it from ciphertext — store verbatim).
 	digests, err := digestsFromDir(tmpDir)
 	if err != nil {
 		return err
@@ -139,12 +142,22 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, puller RemotePuller, rem
 			result.ChunksSkipped++
 			continue
 		}
-		data, err := puller.GetChunk(remoteDatastore, dig)
-		if err != nil {
-			return fmt.Errorf("download chunk %s: %w", dig[:12], err)
-		}
-		if _, err := cs.PutChunk(dig, data); err != nil {
-			return fmt.Errorf("store chunk %s: %w", dig[:12], err)
+		if manifest.Encrypted {
+			data, err := puller.GetChunkRaw(remoteDatastore, dig)
+			if err != nil {
+				return fmt.Errorf("download chunk %s: %w", dig[:12], err)
+			}
+			if _, err := cs.PutChunkRaw(dig, data); err != nil {
+				return fmt.Errorf("store chunk %s: %w", dig[:12], err)
+			}
+		} else {
+			data, err := puller.GetChunk(remoteDatastore, dig)
+			if err != nil {
+				return fmt.Errorf("download chunk %s: %w", dig[:12], err)
+			}
+			if _, err := cs.PutChunk(dig, data); err != nil {
+				return fmt.Errorf("store chunk %s: %w", dig[:12], err)
+			}
 		}
 		result.ChunksPulled++
 	}

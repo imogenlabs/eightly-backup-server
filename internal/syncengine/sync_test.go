@@ -19,7 +19,8 @@ type fakePuller struct {
 	manifests map[string]*bkp.Manifest
 	files     map[string][]byte
 	chunks    map[string][]byte
-	failChunk string // digest to fail on (simulates an unavailable chunk)
+	rawChunks map[string][]byte // verbatim on-disk bytes for encrypted snapshots
+	failChunk string            // digest to fail on (simulates an unavailable chunk)
 }
 
 func (f *fakePuller) ListGroups(string) ([]Group, error) { return f.groups, nil }
@@ -47,6 +48,18 @@ func (f *fakePuller) GetChunk(_, digest string) ([]byte, error) {
 	b := f.chunks[digest]
 	if b == nil {
 		return nil, fmt.Errorf("no chunk %s", digest)
+	}
+	return b, nil
+}
+func (f *fakePuller) GetChunkRaw(_, digest string) ([]byte, error) {
+	if f.rawChunks != nil {
+		if b := f.rawChunks[digest]; b != nil {
+			return b, nil
+		}
+	}
+	b := f.chunks[digest]
+	if b == nil {
+		return nil, fmt.Errorf("no raw chunk %s", digest)
 	}
 	return b, nil
 }
@@ -113,6 +126,45 @@ func TestRunSyncPullsAndDedups(t *testing.T) {
 	}
 	if res2.SnapshotsSkipped != 1 || res2.SnapshotsPulled != 0 || res2.ChunksPulled != 0 {
 		t.Fatalf("second run should skip everything, got %+v", res2)
+	}
+}
+
+func TestRunSyncEncryptedUsesRawChunks(t *testing.T) {
+	local := t.TempDir()
+	f, digests := buildFake()
+	f.manifests["vm/100/2026-06-05T12:00:00Z"].Encrypted = true
+	// Ciphertext bytes that deliberately do NOT match the plaintext digest;
+	// the engine must store them verbatim (no re-verify) via the raw path.
+	f.rawChunks = map[string][]byte{
+		digests[0]: []byte("\x00\x01\x02ciphertext-A-not-the-plaintext"),
+		digests[1]: []byte("\xff\xfeciphertext-B-also-opaque-bytes!!"),
+	}
+	// If the engine wrongly used the normal path it would call GetChunk +
+	// PutChunk (which verifies) and fail; drop the plaintext chunks to prove
+	// the raw path is taken.
+	f.chunks = map[string][]byte{}
+
+	res, err := RunSync(local, f, "remote", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SnapshotsPulled != 1 || res.ChunksPulled != 2 || len(res.Errors) != 0 {
+		t.Fatalf("encrypted pull: want 1 snapshot/2 chunks/0 errors, got %+v", res)
+	}
+	cs := bkp.NewChunkStore(local)
+	for _, d := range digests {
+		if !cs.HasChunk(d) {
+			t.Errorf("encrypted chunk %s not stored", d[:12])
+		}
+		// Stored bytes must be the verbatim ciphertext (raw read returns them).
+		got, err := cs.GetChunkEncrypted(d)
+		if err != nil {
+			t.Errorf("read raw chunk %s: %v", d[:12], err)
+			continue
+		}
+		if string(got) != string(f.rawChunks[d]) {
+			t.Errorf("chunk %s not stored verbatim", d[:12])
+		}
 	}
 }
 
