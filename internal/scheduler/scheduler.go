@@ -1,0 +1,213 @@
+// Package scheduler runs configured verify, prune-GC and sync jobs when their
+// schedule is due. Schedules (hourly/daily/weekly/monthly) were stored and
+// shown in the GUI but never executed; this turns them into real runs, reusing
+// the same task registry + run logic as manual "Run now".
+package scheduler
+
+import (
+	"context"
+	"log"
+	"sync"
+	"time"
+
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
+	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/internal/syncengine"
+	"github.com/imogenlabs/eightly-backup-server/internal/tasks"
+)
+
+const DefaultInterval = 60 * time.Second
+
+type Scheduler struct {
+	dsMgr    *ds.Manager
+	cfgMgr   *cfg.Manager
+	interval time.Duration
+
+	mu      sync.Mutex
+	running map[string]bool // overlap guard, keyed by store:kind:job
+}
+
+func New(dsMgr *ds.Manager, cfgMgr *cfg.Manager) *Scheduler {
+	return &Scheduler{
+		dsMgr:    dsMgr,
+		cfgMgr:   cfgMgr,
+		interval: DefaultInterval,
+		running:  map[string]bool{},
+	}
+}
+
+func (s *Scheduler) Start(ctx context.Context) {
+	log.Printf("[scheduler] started (tick %s)", s.interval)
+	t := time.NewTicker(s.interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.tick(time.Now())
+		}
+	}
+}
+
+// tick scans every datastore's jobs and launches the ones that are due and not
+// already running.
+func (s *Scheduler) tick(now time.Time) {
+	for _, store := range s.dsMgr.List() {
+		jm, err := ds.NewJobManager(store.Name)
+		if err != nil {
+			log.Printf("[scheduler] %s: load jobs failed: %v", store.Name, err)
+			continue
+		}
+		store := store
+
+		for _, j := range jm.VerifyJobs.List() {
+			job := j
+			if !due(job.NextRun, now) {
+				continue
+			}
+			s.launch(store.Name+":verify:"+job.Name, job.Schedule,
+				func() { s.runVerify(store) },
+				func(next string) error { job.NextRun = next; _, e := jm.VerifyJobs.Update(job.Name, job); return e })
+		}
+		for _, j := range jm.PruneGC.List() {
+			job := j
+			if !due(job.NextRun, now) {
+				continue
+			}
+			s.launch(store.Name+":prunegc:"+job.Name, job.Schedule,
+				func() { s.runPruneGC(store, job) },
+				func(next string) error { job.NextRun = next; _, e := jm.PruneGC.Update(job.Name, job); return e })
+		}
+		for _, j := range jm.SyncJobs.List() {
+			job := j
+			if !due(job.NextRun, now) {
+				continue
+			}
+			s.launch(store.Name+":sync:"+job.Name, job.Schedule,
+				func() { s.runSync(store, job) },
+				func(next string) error { job.NextRun = next; _, e := jm.SyncJobs.Update(job.Name, job); return e })
+		}
+	}
+}
+
+// launch claims the overlap guard, runs fn in a goroutine, then advances and
+// persists next_run when the run finishes.
+func (s *Scheduler) launch(key, schedule string, fn func(), setNext func(next string) error) {
+	s.mu.Lock()
+	if s.running[key] {
+		s.mu.Unlock()
+		return
+	}
+	s.running[key] = true
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			delete(s.running, key)
+			s.mu.Unlock()
+		}()
+		log.Printf("[scheduler] running %s", key)
+		fn()
+		if err := setNext(advance(schedule, time.Now())); err != nil {
+			log.Printf("[scheduler] %s: persist next_run failed: %v", key, err)
+		}
+	}()
+}
+
+// due reports whether a job is due: never-run (empty next_run), an unparseable
+// value, or a next_run that is now or in the past.
+func due(nextRun string, now time.Time) bool {
+	if nextRun == "" {
+		return true
+	}
+	t, err := time.Parse(time.RFC3339, nextRun)
+	if err != nil {
+		return true
+	}
+	return !now.Before(t)
+}
+
+// advance returns the next run time (RFC3339) after running at now.
+func advance(schedule string, now time.Time) string {
+	return now.Add(scheduleInterval(schedule)).UTC().Format(time.RFC3339)
+}
+
+func scheduleInterval(schedule string) time.Duration {
+	switch schedule {
+	case "hourly":
+		return time.Hour
+	case "weekly":
+		return 7 * 24 * time.Hour
+	case "monthly":
+		return 30 * 24 * time.Hour
+	default: // daily and anything unrecognized
+		return 24 * time.Hour
+	}
+}
+
+// --- runners (mirror the manual "Run now" paths) ---
+
+func (s *Scheduler) runVerify(store ds.Config) {
+	t := tasks.Default.Start(store.Name, "verify", time.Now())
+	_, err := bkp.RunVerifyWithProgress(store.Path, func(cur, total int, stage string) {
+		tasks.Default.Progress(t, cur, total, stage, time.Now())
+	})
+	tasks.Default.Finish(t, err, time.Now())
+	if err != nil {
+		log.Printf("[scheduler] %s: verify failed: %v", store.Name, err)
+	}
+}
+
+func (s *Scheduler) runPruneGC(store ds.Config, job ds.PruneGCJob) {
+	policy := bkp.RetentionPolicy{
+		KeepLast: job.KeepLast, KeepHourly: job.KeepHourly, KeepDaily: job.KeepDaily,
+		KeepWeekly: job.KeepWeekly, KeepMonthly: job.KeepMonthly, KeepYearly: job.KeepYearly,
+	}
+	if groups, err := ds.ListContent(store.Path); err == nil {
+		for _, g := range groups {
+			if _, err := bkp.RunPrune(store.Path, g.BackupType, g.BackupID, policy, false); err != nil {
+				log.Printf("[scheduler] %s: prune %s/%s failed: %v", store.Name, g.BackupType, g.BackupID, err)
+			}
+		}
+	}
+	t := tasks.Default.Start(store.Name, "gc", time.Now())
+	_, err := bkp.RunGCWithProgress(store.Path, func(cur, total int, stage string) {
+		tasks.Default.Progress(t, cur, total, stage, time.Now())
+	})
+	tasks.Default.Finish(t, err, time.Now())
+	if err != nil {
+		log.Printf("[scheduler] %s: gc failed: %v", store.Name, err)
+	}
+}
+
+func (s *Scheduler) runSync(store ds.Config, job ds.SyncJob) {
+	remote := s.cfgMgr.Remotes.Get(job.Remote)
+	if remote == nil {
+		log.Printf("[scheduler] %s/%s: remote %q not configured", store.Name, job.Name, job.Remote)
+		return
+	}
+	if remote.Token == "" {
+		log.Printf("[scheduler] %s/%s: remote %q has no API token", store.Name, job.Name, remote.Name)
+		return
+	}
+	client := syncengine.NewClient(remote.Host, remote.Port, remote.Token, remote.Fingerprint, syncengine.ParseRate(job.BandwidthLimit))
+	t := tasks.Default.Start(store.Name, "sync", time.Now())
+	_, err := syncengine.RunSync(store.Path, client, job.RemoteDatastore, func(cur, total int, stage string) {
+		tasks.Default.Progress(t, cur, total, stage, time.Now())
+	})
+	tasks.Default.Finish(t, err, time.Now())
+	if err != nil {
+		log.Printf("[scheduler] %s/%s: sync failed: %v", store.Name, job.Name, err)
+		return
+	}
+	if remote.Fingerprint == "" && client.Fingerprint != "" {
+		updated := *remote
+		updated.Fingerprint = client.Fingerprint
+		if _, uerr := s.cfgMgr.Remotes.Update(remote.Name, updated); uerr != nil {
+			log.Printf("[scheduler] %s: record fingerprint failed: %v", remote.Name, uerr)
+		}
+	}
+}

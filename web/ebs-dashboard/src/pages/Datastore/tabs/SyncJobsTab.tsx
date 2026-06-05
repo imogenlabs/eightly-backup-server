@@ -20,8 +20,15 @@ interface SyncJob {
   remote_datastore: string;
   schedule: string;
   bandwidth_limit: string;
+  next_run: string;
   owner: string;
   comment: string;
+}
+
+function formatNextRun(s: string): string {
+  if (!s) return '—';
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? s : d.toLocaleString();
 }
 
 interface Task {
@@ -197,7 +204,7 @@ export default function SyncJobsTab({ name }: { name: string }) {
           <CardTitle className="text-sm">Sync Jobs</CardTitle>
         </CardHeader>
         <CardContent>
-          {loading ? <SkeletonTable cols={7} /> : (
+          {loading ? <SkeletonTable cols={8} /> : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
@@ -207,6 +214,7 @@ export default function SyncJobsTab({ name }: { name: string }) {
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Remote Datastore</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Schedule</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Bandwidth</th>
+                  <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Next Run</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Comment</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground w-40">Actions</th>
                 </tr>
@@ -219,6 +227,7 @@ export default function SyncJobsTab({ name }: { name: string }) {
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.remote_datastore}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.schedule}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.bandwidth_limit || 'Unlimited'}</td>
+                    <td className="py-2 px-3 text-xs text-muted-foreground">{formatNextRun(job.next_run)}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.comment || '--'}</td>
                     <td className="py-2 px-3">
                       <div className="flex items-center gap-1">
@@ -259,7 +268,7 @@ export default function SyncJobsTab({ name }: { name: string }) {
                 ))}
                 {jobs.length === 0 && (
                   <tr>
-                    <td colSpan={7} className="py-8 text-center text-sm text-muted-foreground">
+                    <td colSpan={8} className="py-8 text-center text-sm text-muted-foreground">
                       No sync jobs configured.
                     </td>
                   </tr>
