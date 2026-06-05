@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -29,12 +30,18 @@ func putTestChunk(t *testing.T, cs *ChunkStore, content string) string {
 	return d
 }
 
-func writeIndexFile(t *testing.T, dir, name, content string) {
+func writeIndexFile(t *testing.T, dir, name string, digests []string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0755); err != nil {
+	ext := ".fidx"
+	if strings.HasSuffix(name, ".didx") {
+		ext = ".didx"
+	}
+	data := indexBytes(t, digests, ext)
+	full := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
+	if err := os.WriteFile(full, data, 0644); err != nil {
 		t.Fatalf("write index: %v", err)
 	}
 }
@@ -46,7 +53,7 @@ func TestRunGC_NoOrphans(t *testing.T) {
 	d2 := putTestChunk(t, cs, "referenced-chunk-2")
 
 	// create a .fidx file that references both chunks
-	writeIndexFile(t, dir, "vm/100/2026-05-01T12:00:00Z/disk0.fidx", d1+"\n"+d2+"\n")
+	writeIndexFile(t, dir, "vm/100/2026-05-01T12:00:00Z/disk0.fidx", []string{d1, d2})
 
 	result, err := RunGC(dir)
 	if err != nil {
@@ -79,7 +86,7 @@ func TestRunGC_RemovesOrphans(t *testing.T) {
 	orphan := putTestChunk(t, cs, "remove-this")
 
 	// only reference one chunk
-	writeIndexFile(t, dir, "vm/100/2026-05-01T12:00:00Z/disk0.fidx", referenced+"\n")
+	writeIndexFile(t, dir, "vm/100/2026-05-01T12:00:00Z/disk0.fidx", []string{referenced})
 
 	result, err := RunGC(dir)
 	if err != nil {
@@ -112,8 +119,8 @@ func TestRunGC_KeepsAllReferenced(t *testing.T) {
 	d3 := putTestChunk(t, cs, "chunk-c")
 
 	// reference all chunks across two index files
-	writeIndexFile(t, dir, "vm/100/2026-05-01T12:00:00Z/disk0.fidx", d1+"\n"+d2+"\n")
-	writeIndexFile(t, dir, "ct/200/2026-05-01T12:00:00Z/rootfs.didx", d3+"\n")
+	writeIndexFile(t, dir, "vm/100/2026-05-01T12:00:00Z/disk0.fidx", []string{d1, d2})
+	writeIndexFile(t, dir, "ct/200/2026-05-01T12:00:00Z/rootfs.didx", []string{d3})
 
 	result, err := RunGC(dir)
 	if err != nil {
@@ -159,7 +166,7 @@ func TestRunGC_DiDXReference(t *testing.T) {
 	orphan := putTestChunk(t, cs, "didx-orphan")
 
 	// use .didx instead of .fidx
-	writeIndexFile(t, dir, "host/node1/2026-05-01T12:00:00Z/volumes.didx", referenced+"\n")
+	writeIndexFile(t, dir, "host/node1/2026-05-01T12:00:00Z/volumes.didx", []string{referenced})
 
 	result, err := RunGC(dir)
 	if err != nil {
@@ -177,13 +184,12 @@ func TestRunGC_DiDXReference(t *testing.T) {
 	}
 }
 
-func TestRunGC_SHA256PrefixInIndex(t *testing.T) {
+func TestRunGC_SingleReferencedChunkKept(t *testing.T) {
 	dir, cs := setupGCStore(t)
 
-	d := putTestChunk(t, cs, "prefixed-digest")
+	d := putTestChunk(t, cs, "single-referenced")
 
-	// reference with sha256: prefix
-	writeIndexFile(t, dir, "vm/100/2026-05-01T12:00:00Z/disk0.fidx", "sha256:"+d+"\n")
+	writeIndexFile(t, dir, "vm/100/2026-05-01T12:00:00Z/disk0.fidx", []string{d})
 
 	result, err := RunGC(dir)
 	if err != nil {
@@ -191,9 +197,9 @@ func TestRunGC_SHA256PrefixInIndex(t *testing.T) {
 	}
 
 	if result.ChunksRemoved != 0 {
-		t.Errorf("expected 0 removed (sha256: prefix should be stripped), got %d", result.ChunksRemoved)
+		t.Errorf("expected 0 removed, got %d", result.ChunksRemoved)
 	}
 	if !cs.HasChunk(d) {
-		t.Error("chunk with sha256: prefix reference was removed")
+		t.Error("referenced chunk was removed")
 	}
 }

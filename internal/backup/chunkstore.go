@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,6 +50,20 @@ func (cs *ChunkStore) chunkPath(hexDigest string) (string, error) {
 		return "", fmt.Errorf("invalid digest: %s", hexDigest)
 	}
 	return filepath.Join(cs.chunksPath, hexDigest[:4], hexDigest), nil
+}
+
+// recordChunk best-effort registers a newly-written chunk in the DB index so GC
+// can enumerate from the DB. Index failures never fail a write — a missing entry
+// is recovered by GC's migration/rebuild.
+func (cs *ChunkStore) recordChunk(hexDigest string, size int64) {
+	idx, err := OpenChunkIndex(cs.basePath)
+	if err != nil {
+		log.Printf("[chunkindex] open failed for %s: %v", cs.basePath, err)
+		return
+	}
+	if err := idx.AddChunk(hexDigest, size); err != nil {
+		log.Printf("[chunkindex] record %s failed: %v", hexDigest[:12], err)
+	}
 }
 
 func (cs *ChunkStore) HasChunk(hexDigest string) bool {
@@ -109,6 +124,7 @@ func (cs *ChunkStore) PutChunk(hexDigest string, data []byte) (bool, error) {
 		}
 		return false, fmt.Errorf("rename chunk: %w", err)
 	}
+	cs.recordChunk(hexDigest, int64(len(compressed)))
 	return false, nil
 }
 
@@ -148,6 +164,7 @@ func (cs *ChunkStore) PutChunkRaw(hexDigest string, compressedData []byte) (bool
 		}
 		return false, fmt.Errorf("rename chunk: %w", err)
 	}
+	cs.recordChunk(hexDigest, int64(len(compressedData)))
 	return false, nil
 }
 
@@ -188,6 +205,7 @@ func (cs *ChunkStore) PutChunkEncrypted(hexDigest string, encryptedData []byte) 
 		}
 		return false, fmt.Errorf("rename chunk: %w", err)
 	}
+	cs.recordChunk(hexDigest, int64(len(encryptedData)))
 	return false, nil
 }
 
