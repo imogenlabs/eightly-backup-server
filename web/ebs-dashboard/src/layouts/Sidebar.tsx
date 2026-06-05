@@ -172,7 +172,7 @@ export default function Sidebar({ systemVersion, systemUptime }: SidebarProps) {
                 style={{ color: 'var(--primary)' }}
                 title={systemUptime}
               >
-                {(systemUptime || '...').replace(/ day\(s\)/g, 'd').replace(/ hour\(s\)/g, 'h').replace(/ minute\(s\)/g, 'm').replace(/,/g, '')}
+                {systemUptime || '...'}
               </span>
             </div>
             <div className="pt-2 border-t" style={{ borderColor: 'var(--color-border, var(--border))' }}>
