@@ -16,6 +16,11 @@ type Service struct {
 	Store    *Store
 	Session  *SessionManager
 	Disabled bool
+
+	// TokenVerifier, if set, resolves an "Authorization: Bearer <token>"
+	// credential to a user ID. Used for programmatic/inter-server access
+	// (e.g. sync pulls) alongside the cookie session. Optional.
+	TokenVerifier func(bearer string) (userID string, ok bool)
 }
 
 func NewService(usersPath, secretPath string) (*Service, error) {
@@ -78,6 +83,13 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 			return
 		}
 		userID := s.Session.UserIDFromRequest(r)
+		if userID == "" && s.TokenVerifier != nil {
+			if bearer := bearerToken(r); bearer != "" {
+				if uid, ok := s.TokenVerifier(bearer); ok {
+					userID = uid
+				}
+			}
+		}
 		if userID == "" {
 			writeJSONErr(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -105,6 +117,16 @@ func (s *Service) RequireAdmin(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+// bearerToken extracts the token from an "Authorization: Bearer <token>" header.
+func bearerToken(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if len(h) > len(prefix) && strings.EqualFold(h[:len(prefix)], prefix) {
+		return strings.TrimSpace(h[len(prefix):])
+	}
+	return ""
 }
 
 func CurrentUser(r *http.Request) *User {

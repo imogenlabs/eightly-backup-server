@@ -21,13 +21,14 @@ interface Remote {
   auth_id: string;
   fingerprint: string;
   comment: string;
+  has_token?: boolean;
 }
 
 export default function Remotes() {
   const [remotes, setRemotes] = useState<Remote[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAdd, setShowAdd] = useState(false);
-  const [form, setForm] = useState({ name: '', host: '', port: '8007', auth_id: '', fingerprint: '', comment: '' });
+  const [form, setForm] = useState({ name: '', host: '', port: '8007', auth_id: '', token: '', fingerprint: '', comment: '' });
   const [error, setError] = useState('');
 
   const load = () => {
@@ -53,7 +54,7 @@ export default function Remotes() {
       const data = await res.json();
       if (!data.success) { setError(data.error); return; }
       setShowAdd(false);
-      setForm({ name: '', host: '', port: '8007', auth_id: '', fingerprint: '', comment: '' });
+      setForm({ name: '', host: '', port: '8007', auth_id: '', token: '', fingerprint: '', comment: '' });
       load();
     } catch (e: any) { setError(e.message); }
   };
@@ -82,7 +83,7 @@ export default function Remotes() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          {loading ? <SkeletonTable cols={6} /> : (
+          {loading ? <SkeletonTable cols={7} /> : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
@@ -90,6 +91,7 @@ export default function Remotes() {
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Name</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Host</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Auth ID</th>
+                  <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Token</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Fingerprint</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Comment</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground w-20">Actions</th>
@@ -101,7 +103,12 @@ export default function Remotes() {
                     <td className="py-2 px-3 font-mono text-foreground">{r.name}</td>
                     <td className="py-2 px-3 text-foreground">{r.host}:{r.port}</td>
                     <td className="py-2 px-3 text-muted-foreground">{r.auth_id}</td>
-                    <td className="py-2 px-3 text-muted-foreground font-mono text-xs truncate max-w-[200px]">{r.fingerprint}</td>
+                    <td className="py-2 px-3">
+                      {r.has_token
+                        ? <span className="text-xs" style={{ color: 'var(--success)' }}>Set</span>
+                        : <span className="text-xs text-muted-foreground">—</span>}
+                    </td>
+                    <td className="py-2 px-3 text-muted-foreground font-mono text-xs truncate max-w-[200px]">{r.fingerprint || <span className="italic">unpinned</span>}</td>
                     <td className="py-2 px-3 text-muted-foreground">{r.comment}</td>
                     <td className="py-2 px-3">
                       <Button variant="ghost" size="sm" className="h-7 w-7 p-0 text-destructive" onClick={() => handleDelete(r.id || r.name)}>
@@ -111,7 +118,7 @@ export default function Remotes() {
                   </tr>
                 ))}
                 {remotes.length === 0 && (
-                  <tr><td colSpan={6} className="py-8 text-center text-sm text-muted-foreground">No remotes configured.</td></tr>
+                  <tr><td colSpan={7} className="py-8 text-center text-sm text-muted-foreground">No remotes configured.</td></tr>
                 )}
               </tbody>
             </table>
@@ -129,8 +136,16 @@ export default function Remotes() {
               <div className="col-span-2 space-y-2"><Label>Host</Label><Input value={form.host} onChange={(e) => setForm({ ...form, host: e.target.value })} /></div>
               <div className="space-y-2"><Label>Port</Label><Input value={form.port} onChange={(e) => setForm({ ...form, port: e.target.value })} /></div>
             </div>
-            <div className="space-y-2"><Label>Auth ID</Label><Input value={form.auth_id} onChange={(e) => setForm({ ...form, auth_id: e.target.value })} /></div>
-            <div className="space-y-2"><Label>Fingerprint</Label><Input value={form.fingerprint} onChange={(e) => setForm({ ...form, fingerprint: e.target.value })} /></div>
+            <div className="space-y-2"><Label>Auth ID</Label><Input value={form.auth_id} onChange={(e) => setForm({ ...form, auth_id: e.target.value })} placeholder="user/token name on the remote" /></div>
+            <div className="space-y-2">
+              <Label>API Token</Label>
+              <Input type="password" value={form.token} onChange={(e) => setForm({ ...form, token: e.target.value })} placeholder="ebs_… (used to authenticate sync)" />
+              <p className="text-xs text-muted-foreground">Create this on the remote under Access Control &gt; API Tokens. The remote stores only its hash; it's shown there once.</p>
+            </div>
+            <div className="space-y-2">
+              <Label>Fingerprint</Label>
+              <Input value={form.fingerprint} onChange={(e) => setForm({ ...form, fingerprint: e.target.value })} placeholder="leave blank to pin on first connect (TOFU)" />
+            </div>
             <div className="space-y-2"><Label>Comment</Label><Input value={form.comment} onChange={(e) => setForm({ ...form, comment: e.target.value })} /></div>
             {error && <p className="text-sm text-destructive">{error}</p>}
           </div>
