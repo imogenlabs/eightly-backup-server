@@ -123,7 +123,18 @@ func (h *Handler) handleDownloadFile(w http.ResponseWriter, r *http.Request, sna
 
 func (h *Handler) handleDownloadChunk(w http.ResponseWriter, r *http.Request, datastorePath, digest string) {
 	cs := bkp.NewChunkStore(datastorePath)
-	data, err := cs.GetChunk(digest)
+	// raw=1 serves the on-disk bytes verbatim (no zstd decompress), the only way
+	// to copy encrypted chunks intact during a sync. Default returns decompressed
+	// plaintext for normal (compressed) chunks.
+	var (
+		data []byte
+		err  error
+	)
+	if r.URL.Query().Get("raw") == "1" {
+		data, err = cs.GetChunkEncrypted(digest)
+	} else {
+		data, err = cs.GetChunk(digest)
+	}
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "chunk not found")
 		return

@@ -193,3 +193,15 @@ func (c *Client) GetChunk(datastore, digest string) ([]byte, error) {
 	defer resp.Body.Close()
 	return io.ReadAll(c.throttle(resp.Body))
 }
+
+// GetChunkRaw downloads a chunk's on-disk bytes verbatim (raw=1), used to copy
+// encrypted chunks intact since they can't be decompressed.
+func (c *Client) GetChunkRaw(datastore, digest string) ([]byte, error) {
+	p := fmt.Sprintf("/api/reader/%s/chunk/%s?raw=1", url.PathEscape(datastore), url.PathEscape(digest))
+	resp, err := c.get(p)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(c.throttle(resp.Body))
+}
