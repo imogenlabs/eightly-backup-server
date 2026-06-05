@@ -19,9 +19,11 @@ type RetentionPolicy struct {
 }
 
 type PruneResult struct {
-	Kept    int       `json:"kept"`
-	Removed int       `json:"removed"`
+	Kept             int      `json:"kept"`
+	Removed          int      `json:"removed"`
 	RemovedSnapshots []string `json:"removed_snapshots"`
+	KeptSnapshots    []string `json:"kept_snapshots"`
+	DryRun           bool     `json:"dry_run"`
 }
 
 type snapshotEntry struct {
@@ -30,7 +32,7 @@ type snapshotEntry struct {
 	keep bool
 }
 
-func RunPrune(datastorePath, backupType, backupID string, policy RetentionPolicy) (*PruneResult, error) {
+func RunPrune(datastorePath, backupType, backupID string, policy RetentionPolicy, dryRun bool) (*PruneResult, error) {
 	groupPath := filepath.Join(datastorePath, backupType, backupID)
 	entries, err := os.ReadDir(groupPath)
 	if err != nil {
@@ -64,23 +66,31 @@ func RunPrune(datastorePath, backupType, backupID string, policy RetentionPolicy
 		applyRetention(snapshots, policy)
 	}
 
-	result := &PruneResult{}
+	result := &PruneResult{DryRun: dryRun}
 	for _, s := range snapshots {
+		ts := s.time.UTC().Format("2006-01-02T15:04:05Z")
 		if s.keep {
 			result.Kept++
+			result.KeptSnapshots = append(result.KeptSnapshots, ts)
 			continue
 		}
-		ts := s.time.UTC().Format("2006-01-02T15:04:05Z")
-		if err := os.RemoveAll(s.dir); err != nil {
-			log.Printf("[prune] failed to remove %s: %v", ts, err)
-			result.Kept++
-			continue
+		if !dryRun {
+			if err := os.RemoveAll(s.dir); err != nil {
+				log.Printf("[prune] failed to remove %s: %v", ts, err)
+				result.Kept++
+				result.KeptSnapshots = append(result.KeptSnapshots, ts)
+				continue
+			}
 		}
 		result.Removed++
 		result.RemovedSnapshots = append(result.RemovedSnapshots, ts)
 	}
 
-	log.Printf("[prune] %s/%s: kept %d, removed %d", backupType, backupID, result.Kept, result.Removed)
+	verb := "pruned"
+	if dryRun {
+		verb = "preview"
+	}
+	log.Printf("[prune] %s %s/%s: kept %d, removed %d", verb, backupType, backupID, result.Kept, result.Removed)
 	return result, nil
 }
 
