@@ -255,8 +255,9 @@ function TreeItem({
     <NavLink
       to={item.to}
       style={({ isActive }) => ({
-        backgroundColor: isActive ? 'var(--color-primary, var(--primary))' : 'transparent',
-        color: isActive ? '#ffffff' : 'var(--color-textMuted, var(--muted-foreground))',
+        backgroundColor: 'transparent',
+        color: isActive ? 'var(--color-text, var(--foreground))' : 'var(--color-textMuted, var(--muted-foreground))',
+        fontWeight: isActive ? 600 : 400,
         borderRadius: 'var(--effect-borderRadius, 0.5rem)',
         padding: collapsed ? '12px' : `12px 16px 12px ${16 + depth * 16}px`,
         transition: 'var(--effect-transition, all 0.2s)',
@@ -265,7 +266,7 @@ function TreeItem({
         justifyContent: collapsed ? 'center' : 'flex-start',
         width: '100%',
       })}
-      className="flex items-center rounded-lg text-sm transition-all"
+      className="flex items-center rounded-lg text-sm transition-all hover:text-foreground"
       title={collapsed ? item.label : undefined}
     >
       <Icon className="h-5 w-5 shrink-0" />
