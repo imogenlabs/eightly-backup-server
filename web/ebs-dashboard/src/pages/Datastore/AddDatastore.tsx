@@ -4,13 +4,35 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Archive } from 'lucide-react';
+import { Archive, AlertTriangle, Info } from 'lucide-react';
+
+interface PreflightWarning { level: 'warning' | 'info'; message: string }
+interface Preflight {
+  filesystem?: string;
+  network: boolean;
+  rotational: boolean | null;
+  free_gb: number;
+  warnings: PreflightWarning[];
+}
 
 export default function AddDatastore() {
   const navigate = useNavigate();
   const [form, setForm] = useState({ name: '', path: '', comment: '' });
   const [error, setError] = useState('');
   const [creating, setCreating] = useState(false);
+  const [probe, setProbe] = useState<Preflight | null>(null);
+
+  const runProbe = async () => {
+    const path = form.path.trim();
+    if (!path.startsWith('/')) { setProbe(null); return; }
+    try {
+      const res = await fetch(`/api/datastores/probe?path=${encodeURIComponent(path)}`, { credentials: 'include' });
+      const data = await res.json();
+      setProbe(data.success ? data.data : null);
+    } catch {
+      setProbe(null);
+    }
+  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -62,9 +84,29 @@ export default function AddDatastore() {
               <Input
                 value={form.path}
                 onChange={(e) => setForm({ ...form, path: e.target.value })}
+                onBlur={runProbe}
                 placeholder="e.g., /mnt/backups"
               />
               <p className="text-xs text-muted-foreground">Absolute path to the directory that will store backup data.</p>
+              {probe && (probe.warnings.length > 0 || probe.filesystem) && (
+                <div className="space-y-1.5 rounded-md border border-border bg-secondary/40 p-2.5">
+                  {probe.warnings.map((w, i) => (
+                    <div key={i} className="flex items-start gap-2 text-xs">
+                      {w.level === 'warning'
+                        ? <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" style={{ color: 'var(--warning)' }} />
+                        : <Info className="h-3.5 w-3.5 mt-0.5 shrink-0 text-muted-foreground" />}
+                      <span className={w.level === 'warning' ? 'text-foreground' : 'text-muted-foreground'}>{w.message}</span>
+                    </div>
+                  ))}
+                  {probe.filesystem && (
+                    <p className="text-[11px] text-muted-foreground pl-[22px]">
+                      Detected: {probe.filesystem}
+                      {probe.rotational === true ? ' · HDD' : probe.rotational === false ? ' · SSD' : ''}
+                      {probe.free_gb ? ` · ${probe.free_gb} GB free` : ''}
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
             <div className="space-y-2">
               <Label>Comment (optional)</Label>
