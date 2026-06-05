@@ -23,7 +23,14 @@ interface PruneJob {
   keep_weekly: number;
   keep_monthly: number;
   keep_yearly: number;
+  next_run: string;
   comment: string;
+}
+
+function formatNextRun(s: string): string {
+  if (!s) return '—';
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? s : d.toLocaleString();
 }
 
 const emptyForm = {
@@ -144,7 +151,7 @@ export default function PruneGCTab({ name }: { name: string }) {
           <CardTitle className="text-sm">Prune & GC Jobs</CardTitle>
         </CardHeader>
         <CardContent>
-          {loading ? <SkeletonTable cols={8} /> : (
+          {loading ? <SkeletonTable cols={9} /> : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
@@ -157,6 +164,7 @@ export default function PruneGCTab({ name }: { name: string }) {
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Weekly</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Monthly</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Yearly</th>
+                  <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Next Run</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Comment</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground w-20">Actions</th>
                 </tr>
@@ -172,6 +180,7 @@ export default function PruneGCTab({ name }: { name: string }) {
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.keep_weekly}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.keep_monthly}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.keep_yearly}</td>
+                    <td className="py-2 px-3 text-xs text-muted-foreground">{formatNextRun(job.next_run)}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.comment || '--'}</td>
                     <td className="py-2 px-3">
                       <Button
@@ -188,7 +197,7 @@ export default function PruneGCTab({ name }: { name: string }) {
                 ))}
                 {jobs.length === 0 && (
                   <tr>
-                    <td colSpan={10} className="py-8 text-center text-sm text-muted-foreground">
+                    <td colSpan={11} className="py-8 text-center text-sm text-muted-foreground">
                       No prune jobs configured.
                     </td>
                   </tr>
