@@ -315,10 +315,11 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request, name str
 
 	switch r.Method {
 	case http.MethodGet:
-		writeOK(w, c)
+		writeOK(w, optionsResponse(*c))
 	case http.MethodPut:
 		var req struct {
-			Comment string `json:"comment"`
+			Comment   string `json:"comment"`
+			Removable *bool  `json:"removable"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
@@ -329,9 +330,30 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request, name str
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeOK(w, updated)
+		if req.Removable != nil {
+			updated, err = h.mgr.SetRemovable(name, *req.Removable)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		writeOK(w, optionsResponse(*updated))
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+// optionsResponse augments the stored config with the live mount state, so the
+// UI can show whether a removable disk is currently connected.
+func optionsResponse(c ds.Config) map[string]interface{} {
+	return map[string]interface{}{
+		"name":       c.Name,
+		"path":       c.Path,
+		"comment":    c.Comment,
+		"created_at": c.CreatedAt,
+		"removable":  c.Removable,
+		"last_seen":  c.LastSeen,
+		"mounted":    ds.IsMountpoint(c.Path),
 	}
 }
 

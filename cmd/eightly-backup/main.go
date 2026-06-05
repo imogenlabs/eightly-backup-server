@@ -12,6 +12,7 @@ import (
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	cfgstore "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/internal/mountwatch"
 	"github.com/imogenlabs/eightly-backup-server/internal/platform"
 	"github.com/imogenlabs/eightly-backup-server/internal/shell"
 	"github.com/imogenlabs/eightly-backup-server/internal/watchdog"
@@ -62,6 +63,10 @@ func main() {
 	// Stale-backup watchdog: alert configured targets when a group misses its
 	// expected backup window (a failed/missed backup shows up as a stale group).
 	go watchdog.New(dsMgr, cfgMgr).Start(context.Background())
+
+	// Removable-disk watcher: run pending verify/prune/GC jobs when a rotation
+	// disk is reconnected, and alert when one hasn't been seen in a while.
+	go mountwatch.New(dsMgr, cfgMgr).Start(context.Background())
 
 	aclHandler := pkgacl.NewHandler(cfgMgr)
 	aclHandler.RegisterRoutes(http.DefaultServeMux)
