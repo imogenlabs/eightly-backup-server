@@ -10,6 +10,7 @@ import (
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/internal/tasks"
 )
 
 type Handler struct {
@@ -104,6 +105,8 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 		h.handleGC(w, r, name)
 	case "verify":
 		h.handleVerify(w, r, name)
+	case "tasks":
+		h.handleTasks(w, r, name)
 	case "prune":
 		h.handlePrune(w, r, name)
 	case "prune-gc":
@@ -380,12 +383,26 @@ func (h *Handler) handleGC(w http.ResponseWriter, r *http.Request, name string) 
 		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
-	result, err := bkp.RunGC(c.Path)
+	t := tasks.Default.Start(name, "gc", time.Now())
+	result, err := bkp.RunGCWithProgress(c.Path, func(cur, total int, stage string) {
+		tasks.Default.Progress(t, cur, total, stage, time.Now())
+	})
+	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeOK(w, result)
+}
+
+// handleTasks returns the live progress of GC/verify operations for a
+// datastore, so the UI can show a progress bar + ETA while a sync request runs.
+func (h *Handler) handleTasks(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	writeOK(w, tasks.Default.List(name))
 }
 
 func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request, name string) {
@@ -398,7 +415,11 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request, name stri
 		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
-	result, err := bkp.RunVerify(c.Path)
+	t := tasks.Default.Start(name, "verify", time.Now())
+	result, err := bkp.RunVerifyWithProgress(c.Path, func(cur, total int, stage string) {
+		tasks.Default.Progress(t, cur, total, stage, time.Now())
+	})
+	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

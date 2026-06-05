@@ -20,6 +20,19 @@ type VerifyResult struct {
 }
 
 func RunVerify(datastorePath string) (*VerifyResult, error) {
+	return RunVerifyWithProgress(datastorePath, nil)
+}
+
+// RunVerifyWithProgress is RunVerify with a progress reporter (current, total,
+// stage). onProgress may be nil.
+func RunVerifyWithProgress(datastorePath string, onProgress func(cur, total int, stage string)) (*VerifyResult, error) {
+	report := func(cur, total int, stage string) {
+		if onProgress != nil {
+			onProgress(cur, total, stage)
+		}
+	}
+	report(0, 0, "scanning snapshots")
+
 	cs := NewChunkStore(datastorePath)
 	if !cs.IsInitialized() {
 		return nil, fmt.Errorf("chunk store not initialized at %s", datastorePath)
@@ -28,6 +41,8 @@ func RunVerify(datastorePath string) (*VerifyResult, error) {
 	result := &VerifyResult{}
 	verifiedChunks := make(map[string]bool)
 
+	// Collect snapshot paths first so progress is determinate.
+	var snapPaths []string
 	for _, typeName := range []string{"vm", "ct", "host"} {
 		typePath := filepath.Join(datastorePath, typeName)
 		idEntries, err := os.ReadDir(typePath)
@@ -44,14 +59,19 @@ func RunVerify(datastorePath string) (*VerifyResult, error) {
 				continue
 			}
 			for _, snapEntry := range snapEntries {
-				if !snapEntry.IsDir() {
-					continue
+				if snapEntry.IsDir() {
+					snapPaths = append(snapPaths, filepath.Join(groupPath, snapEntry.Name()))
 				}
-				snapPath := filepath.Join(groupPath, snapEntry.Name())
-				verifySnapshot(snapPath, cs, result, verifiedChunks)
-				result.SnapshotsChecked++
 			}
 		}
+	}
+
+	total := len(snapPaths)
+	report(0, total, "verifying snapshots")
+	for i, snapPath := range snapPaths {
+		verifySnapshot(snapPath, cs, result, verifiedChunks)
+		result.SnapshotsChecked++
+		report(i+1, total, "verifying snapshots")
 	}
 
 	log.Printf("[verify] complete: %d snapshots, %d chunks verified (%d ok, %d missing, %d corrupt, %d errors)",

@@ -18,6 +18,19 @@ type GCResult struct {
 }
 
 func RunGC(datastorePath string) (*GCResult, error) {
+	return RunGCWithProgress(datastorePath, nil)
+}
+
+// RunGCWithProgress is RunGC with a progress reporter (current, total, stage).
+// onProgress may be nil.
+func RunGCWithProgress(datastorePath string, onProgress func(cur, total int, stage string)) (*GCResult, error) {
+	report := func(cur, total int, stage string) {
+		if onProgress != nil {
+			onProgress(cur, total, stage)
+		}
+	}
+	report(0, 0, "scanning index files")
+
 	cs := NewChunkStore(datastorePath)
 	if !cs.IsInitialized() {
 		return nil, fmt.Errorf("chunk store not initialized at %s", datastorePath)
@@ -51,7 +64,12 @@ func RunGC(datastorePath string) (*GCResult, error) {
 		ChunksReferenced: len(referenced),
 	}
 
-	for _, digest := range allDigests {
+	total := len(allDigests)
+	report(0, total, "sweeping unreferenced chunks")
+	for i, digest := range allDigests {
+		if i%256 == 0 {
+			report(i, total, "sweeping unreferenced chunks")
+		}
 		if referenced[digest] {
 			continue
 		}
