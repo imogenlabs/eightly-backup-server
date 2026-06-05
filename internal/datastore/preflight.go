@@ -91,6 +91,27 @@ func buildWarnings(fstype string, network bool, rot *bool, freeGB float64) []Pre
 	return w
 }
 
+// IsMountpoint reports whether path is itself a mount point in /proc/mounts.
+// Removable datastores live at the mount root, so this is how the mount
+// watcher detects a rotation disk coming and going.
+func IsMountpoint(path string) bool {
+	data, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return false
+	}
+	want := strings.TrimRight(path, "/")
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		if strings.TrimRight(f[1], "/") == want {
+			return true
+		}
+	}
+	return false
+}
+
 // mountForPath returns the device, fstype and options of the longest mount
 // point that is a prefix of path, from /proc/mounts.
 func mountForPath(path string) (device, fstype, options string) {

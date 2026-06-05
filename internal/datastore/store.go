@@ -16,10 +16,12 @@ const configPath = "/var/lib/eightly-backup/datastores.json"
 var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 
 type Config struct {
-	Name      string    `json:"name"`
-	Path      string    `json:"path"`
-	Comment   string    `json:"comment"`
-	CreatedAt time.Time `json:"created_at"`
+	Name      string     `json:"name"`
+	Path      string     `json:"path"`
+	Comment   string     `json:"comment"`
+	CreatedAt time.Time  `json:"created_at"`
+	Removable bool       `json:"removable"`
+	LastSeen  *time.Time `json:"last_seen,omitempty"`
 }
 
 type Manager struct {
@@ -137,6 +139,38 @@ func (m *Manager) UpdateComment(name, comment string) (*Config, error) {
 		}
 	}
 	return nil, fmt.Errorf("datastore '%s' not found", name)
+}
+
+// SetRemovable flags a datastore as a removable/rotation disk (or clears it).
+func (m *Manager) SetRemovable(name string, removable bool) (*Config, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.stores {
+		if m.stores[i].Name == name {
+			m.stores[i].Removable = removable
+			if err := m.save(); err != nil {
+				return nil, err
+			}
+			c := m.stores[i]
+			return &c, nil
+		}
+	}
+	return nil, fmt.Errorf("datastore '%s' not found", name)
+}
+
+// MarkSeen records the last time a removable datastore was observed mounted,
+// so the watcher can alert when a rotation disk goes stale.
+func (m *Manager) MarkSeen(name string, t time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.stores {
+		if m.stores[i].Name == name {
+			tt := t.UTC()
+			m.stores[i].LastSeen = &tt
+			return m.save()
+		}
+	}
+	return fmt.Errorf("datastore '%s' not found", name)
 }
 
 func (m *Manager) Delete(name string) error {
