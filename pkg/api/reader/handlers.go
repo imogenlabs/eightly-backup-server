@@ -3,6 +3,7 @@ package reader
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -51,6 +52,11 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(parts) == 3 {
+		h.handleListSnapshots(w, cfg.Path, parts[1], parts[2])
+		return
+	}
+
 	if len(parts) < 4 {
 		writeErr(w, http.StatusBadRequest, "path must be /{store}/{type}/{id}/{timestamp}[/{filename}]")
 		return
@@ -71,6 +77,28 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 	} else {
 		h.handleDownloadFile(w, r, snapDir, filename)
 	}
+}
+
+func (h *Handler) handleListSnapshots(w http.ResponseWriter, storePath, backupType, backupID string) {
+	dir := filepath.Join(storePath, backupType, backupID)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		writeOK(w, []struct{}{})
+		return
+	}
+	type snap struct {
+		Timestamp string `json:"timestamp"`
+	}
+	var snapshots []snap
+	for _, e := range entries {
+		if e.IsDir() {
+			snapshots = append(snapshots, snap{Timestamp: e.Name()})
+		}
+	}
+	if snapshots == nil {
+		snapshots = []snap{}
+	}
+	writeOK(w, snapshots)
 }
 
 func (h *Handler) handleListSnapshot(w http.ResponseWriter, snapDir string) {

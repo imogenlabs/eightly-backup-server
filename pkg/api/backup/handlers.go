@@ -130,7 +130,7 @@ func (h *Handler) handleUploadChunk(w http.ResponseWriter, r *http.Request, sess
 	}
 
 	cs := bkp.NewChunkStore(cfg.Path)
-	dup, err := cs.PutChunk(digest, data)
+	dup, err := cs.PutChunkRaw(digest, data)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
