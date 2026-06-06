@@ -6,6 +6,8 @@ on:
     paths-ignore:
       - '**.md'
       - 'docs/**'
+  schedule:
+    - cron: '0 7 * * *'   # nightly full integration suite (self-hosted runners, free)
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -18,6 +20,7 @@ jobs:
   build:
     name: Build & Verify
     runs-on: [self-hosted, linux, x64]
+    if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@v5
 
@@ -34,8 +37,11 @@ jobs:
       - name: Go vet
         run: go vet ./...
 
-      - name: Run tests
-        run: go test ./... -count=1 -timeout 600s
+      # Fast unit tests on every PR. The fsync/crypto-heavy integration packages
+      # (chunk store, sessions, sync, reader) run in the nightly job below.
+      - name: Run unit tests
+        run: |
+          go test -count=1 -timeout 180s -p 4 $(go list ./... | grep -vE '/(internal/backup|internal/session|internal/syncengine|pkg/api/backup|pkg/api/datastore|pkg/api/reader)$')
 
       - name: Build Go binary
         run: |
@@ -54,3 +60,16 @@ jobs:
       - name: Build frontend
         working-directory: web/ebs-dashboard
         run: npm run build
+
+  integration:
+    name: Integration (nightly, full suite)
+    runs-on: [self-hosted, linux, x64]
+    if: github.event_name == 'schedule'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+      - name: Full test suite
+        run: go test ./... -count=1 -timeout 900s -p 4
