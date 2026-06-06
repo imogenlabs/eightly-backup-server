@@ -9,7 +9,7 @@ description: |
   Eight.ly Backup Server - deduplicating backup server with
   client-side encryption, cross-platform agents, and immutable cloud offsite.
 homepage: https://eight.ly
-license: Proprietary
+license: AGPL-3.0
 contents:
   - src: ./eightly-backup
     dst: /usr/bin/eightly-backup

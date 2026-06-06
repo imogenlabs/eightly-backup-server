@@ -142,4 +142,6 @@ EBS integrates natively with Eight.ly OS:
 
 ## License
 
-Proprietary. All rights reserved.
+GNU Affero General Public License v3.0 (AGPLv3) - see [LICENSE](LICENSE). You may use, study, modify, and self-host EBS; if you run a modified version as a network service you must publish your changes. Copyright (C) 2026 Imogen Labs.
+
+Contributions are accepted under the [CLA](CLA.md) - see [CONTRIBUTING.md](CONTRIBUTING.md).
