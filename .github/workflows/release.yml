@@ -64,6 +64,19 @@ jobs:
           export VERSION="${VERSION#v}"   # deb versions are numeric, drop leading v
           "$(go env GOPATH)/bin/nfpm" pkg --packager deb --config nfpm.yaml \
             --target "eightly-backup_${VERSION}_amd64.deb"
+      - name: Build agent binaries (cross-platform)
+        env:
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64 windows/amd64; do
+            os="${target%/*}"; arch="${target#*/}"
+            out="dist/ebs-agent-${os}-${arch}"
+            [ "$os" = "windows" ] && out="${out}.exe"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+              go build -ldflags "-s -w -X main.buildVersion=${V}" -o "$out" ./cmd/ebs-agent/
+          done
+          ls -la dist/
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -72,3 +85,4 @@ jobs:
           files: |
             eightly-backup
             eightly-backup_*.deb
+            dist/ebs-agent-*
