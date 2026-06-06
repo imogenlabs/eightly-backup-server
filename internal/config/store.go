@@ -81,8 +81,8 @@ type named interface {
 }
 
 func (r Remote) getName() string       { return r.Name }
-func (t TrafficRule) getName() string   { return t.Name }
-func (n Notification) getName() string  { return n.Name }
+func (t TrafficRule) getName() string  { return t.Name }
+func (n Notification) getName() string { return n.Name }
 
 // Store is a generic JSON-file-backed config store.
 type Store[T named] struct {
@@ -218,6 +218,7 @@ type Manager struct {
 	TrafficControl *Store[TrafficRule]
 	Notifications  *Store[Notification]
 	APITokens      *Store[APIToken]
+	EnrollTokens   *Store[EnrollToken]
 	Permissions    *Store[Permission]
 }
 
@@ -240,6 +241,10 @@ func NewManager() (*Manager, error) {
 	}
 	tokens, err := newStore[APIToken]("api-tokens.json")
 	if err != nil {
+		return nil, err
+	}
+	enrolltokens, err := newStore[EnrollToken]("enroll-tokens.json")
+	if err != nil {
 		return nil, fmt.Errorf("load api-tokens: %w", err)
 	}
 	perms, err := newStore[Permission]("permissions.json")
@@ -252,6 +257,7 @@ func NewManager() (*Manager, error) {
 		TrafficControl: tc,
 		Notifications:  notif,
 		APITokens:      tokens,
+		EnrollTokens:   enrolltokens,
 		Permissions:    perms,
 	}, nil
 }

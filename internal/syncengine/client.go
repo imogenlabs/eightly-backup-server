@@ -19,6 +19,7 @@ import (
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 // Group is a remote backup group (a {type}/{id} pair).
@@ -178,8 +179,8 @@ func (c *Client) ListSnapshots(datastore, typ, id string) ([]string, error) {
 }
 
 // GetManifest fetches a snapshot's manifest.
-func (c *Client) GetManifest(datastore, typ, id, ts string) (*bkp.Manifest, error) {
-	var m bkp.Manifest
+func (c *Client) GetManifest(datastore, typ, id, ts string) (*chunkfmt.Manifest, error) {
+	var m chunkfmt.Manifest
 	p := fmt.Sprintf("/api/reader/%s/%s/%s/%s", url.PathEscape(datastore), url.PathEscape(typ), url.PathEscape(id), url.PathEscape(ts))
 	if err := c.getJSON(p, &m); err != nil {
 		return nil, err
@@ -299,7 +300,7 @@ func (c *Client) CheckChunks(sessionID string, digests []string) ([]string, erro
 func (c *Client) UploadChunk(sessionID, digest string, data []byte) error {
 	resp, err := c.post("/api/backup/"+url.PathEscape(sessionID)+"/chunk",
 		c.throttle(bytes.NewReader(data)), "application/octet-stream",
-		map[string]string{"X-Chunk-Digest": digest})
+		map[string]string{"X-Chunk-Digest": digest, "X-Chunk-Mode": "raw"})
 	if err != nil {
 		return err
 	}

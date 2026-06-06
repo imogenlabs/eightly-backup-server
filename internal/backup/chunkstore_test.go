@@ -379,10 +379,10 @@ func TestValidDigest(t *testing.T) {
 	invalid := []string{
 		"",
 		"short",
-		strings.Repeat("ab", 31),           // 62 chars
-		strings.Repeat("ab", 33),           // 66 chars
-		strings.Repeat("GG", 32),           // uppercase hex not allowed
-		strings.Repeat("ab", 31) + "zz",    // non-hex
+		strings.Repeat("ab", 31),        // 62 chars
+		strings.Repeat("ab", 33),        // 66 chars
+		strings.Repeat("GG", 32),        // uppercase hex not allowed
+		strings.Repeat("ab", 31) + "zz", // non-hex
 	}
 	for _, d := range invalid {
 		if validDigest(d) {

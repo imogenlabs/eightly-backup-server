@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 type ChunkStore struct {
@@ -88,7 +90,7 @@ func (cs *ChunkStore) PutChunk(hexDigest string, data []byte) (bool, error) {
 	}
 
 	// Compress before writing to disk
-	compressed, err := CompressChunk(data)
+	compressed, err := chunkfmt.CompressChunk(data)
 	if err != nil {
 		return false, fmt.Errorf("compress chunk: %w", err)
 	}
@@ -168,6 +170,26 @@ func (cs *ChunkStore) PutChunkRaw(hexDigest string, compressedData []byte) (bool
 	return false, nil
 }
 
+// PutChunkVerified stores client-compressed data after decompressing it and
+// confirming the plaintext hashes to hexDigest. Use for the "compressed" upload
+// mode, where the client compressed the chunk but the digest is over the
+// plaintext. Rejects both corrupt compression and digest mismatch.
+func (cs *ChunkStore) PutChunkVerified(hexDigest string, compressedData []byte) (bool, error) {
+	if cs.HasChunk(hexDigest) {
+		return true, nil
+	}
+	plain, err := chunkfmt.DecompressChunk(compressedData)
+	if err != nil {
+		return false, fmt.Errorf("decompress chunk for verification: %w", err)
+	}
+	actual := sha256.Sum256(plain)
+	actualHex := hex.EncodeToString(actual[:])
+	if actualHex != hexDigest {
+		return false, fmt.Errorf("chunk digest mismatch: expected %s, got %s", hexDigest, actualHex)
+	}
+	return cs.PutChunkRaw(hexDigest, compressedData)
+}
+
 // PutChunkEncrypted stores pre-encrypted data without compression or digest verification.
 // The hexDigest is the SHA256 of the original plaintext, provided by the client.
 // Encrypted data is incompressible, so it's stored as-is.
@@ -228,7 +250,7 @@ func (cs *ChunkStore) GetChunk(hexDigest string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return DecompressChunk(compressed)
+	return chunkfmt.DecompressChunk(compressed)
 }
 
 func (cs *ChunkStore) GetChunkVerified(hexDigest string) ([]byte, error) {

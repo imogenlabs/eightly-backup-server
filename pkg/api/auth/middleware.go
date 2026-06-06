@@ -49,6 +49,7 @@ var publicPrefixes = []string{
 
 var publicExact = []string{
 	"/api/health",
+	"/api/agents/enroll", // token-gated: agent exchanges an enroll token for an API token
 }
 
 func isPublic(path string) bool {

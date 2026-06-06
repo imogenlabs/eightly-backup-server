@@ -10,10 +10,10 @@ func TestStaleDecision(t *testing.T) {
 	thr := 24 * time.Hour
 
 	cases := []struct {
-		name          string
-		last          time.Time
-		already       bool
-		wantAlert     bool
+		name           string
+		last           time.Time
+		already        bool
+		wantAlert      bool
 		wantNowAlerted bool
 	}{
 		{"fresh", now.Add(-1 * time.Hour), false, false, false},
@@ -35,10 +35,10 @@ func TestStaleDecision(t *testing.T) {
 
 func TestHumanizeDur(t *testing.T) {
 	for d, want := range map[time.Duration]string{
-		25 * time.Hour:  "1d 1h",
-		49 * time.Hour:  "2d 1h",
-		5 * time.Hour:   "5h",
-		30 * time.Hour:  "1d 6h",
+		25 * time.Hour: "1d 1h",
+		49 * time.Hour: "2d 1h",
+		5 * time.Hour:  "5h",
+		30 * time.Hour: "1d 6h",
 	} {
 		if got := humanizeDur(d); got != want {
 			t.Errorf("humanizeDur(%v)=%q want %q", d, got, want)

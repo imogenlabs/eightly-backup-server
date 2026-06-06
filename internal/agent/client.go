@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 // client is the agent's own minimal, portable EBS HTTP client (bearer-token +
@@ -152,6 +152,7 @@ func (c *client) UploadChunk(sessionID, digest string, data []byte) error {
 	req, _ := http.NewRequest(http.MethodPost, c.baseURL+"/api/backup/"+url.PathEscape(sessionID)+"/chunk", bytes.NewReader(data))
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Chunk-Digest", digest)
+	req.Header.Set("X-Chunk-Mode", "compressed") // agent compresses before upload
 	resp, err := c.do(req)
 	if err != nil {
 		return err
@@ -207,8 +208,8 @@ func (c *client) ListSnapshots(datastore, typ, id string) ([]string, error) {
 	return out, nil
 }
 
-func (c *client) GetManifest(datastore, typ, id, ts string) (*bkp.Manifest, error) {
-	var m bkp.Manifest
+func (c *client) GetManifest(datastore, typ, id, ts string) (*chunkfmt.Manifest, error) {
+	var m chunkfmt.Manifest
 	p := fmt.Sprintf("/api/reader/%s/%s/%s/%s", url.PathEscape(datastore), url.PathEscape(typ), url.PathEscape(id), url.PathEscape(ts))
 	if err := c.getJSON(p, &m); err != nil {
 		return nil, err
@@ -236,4 +237,19 @@ func (c *client) GetChunk(datastore, digest string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	return io.ReadAll(resp.Body)
+}
+
+// enroll exchanges a single-use enrollment token for a per-agent API token via
+// the public /api/agents/enroll endpoint (no Authorization header needed).
+func (c *client) enroll(enrollToken, agentName string) (string, error) {
+	var out struct {
+		Token string `json:"token"`
+	}
+	if err := c.postJSON("/api/agents/enroll", map[string]string{"token": enrollToken, "agent": agentName}, &out); err != nil {
+		return "", err
+	}
+	if out.Token == "" {
+		return "", fmt.Errorf("server returned no token")
+	}
+	return out.Token, nil
 }

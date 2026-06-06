@@ -10,9 +10,9 @@ import (
 
 func TestMountedNow(t *testing.T) {
 	cases := []struct {
-		name              string
-		known, prev, cur  bool
-		want              bool
+		name             string
+		known, prev, cur bool
+		want             bool
 	}{
 		{"first observation, mounted", false, false, true, false}, // boot prime, no run
 		{"first observation, unmounted", false, false, false, false},
@@ -56,16 +56,18 @@ func TestStaleDecision(t *testing.T) {
 
 func newTestWatcher(stores []ds.Config) *Watcher {
 	return &Watcher{
-		interval:          DefaultInterval,
-		staleThreshold:    7 * 24 * time.Hour,
-		mounted:           map[string]bool{},
-		alerted:           map[string]bool{},
-		listStores:        func() []ds.Config { return stores },
-		markSeen:          func(string, time.Time) error { return nil },
-		listNotifications: func() []cfg.Notification { return []cfg.Notification{{Name: "n", Type: "webhook", Endpoint: "x", Enabled: true}} },
-		isMounted:         func(string) bool { return false },
-		runJobs:           func(ds.Config) {},
-		notify:            func(_, _, _, _ string) error { return nil },
+		interval:       DefaultInterval,
+		staleThreshold: 7 * 24 * time.Hour,
+		mounted:        map[string]bool{},
+		alerted:        map[string]bool{},
+		listStores:     func() []ds.Config { return stores },
+		markSeen:       func(string, time.Time) error { return nil },
+		listNotifications: func() []cfg.Notification {
+			return []cfg.Notification{{Name: "n", Type: "webhook", Endpoint: "x", Enabled: true}}
+		},
+		isMounted: func(string) bool { return false },
+		runJobs:   func(ds.Config) {},
+		notify:    func(_, _, _, _ string) error { return nil },
 	}
 }
 

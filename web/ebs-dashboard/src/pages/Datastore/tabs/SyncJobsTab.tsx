@@ -19,6 +19,7 @@ interface SyncJob {
   remote: string;
   remote_datastore: string;
   direction: string;
+  target?: string;
   schedule: string;
   bandwidth_limit: string;
   next_run: string;
@@ -53,6 +54,7 @@ const emptyForm = {
   remote: '',
   remote_datastore: '',
   direction: 'pull',
+  target: '',
   schedule: 'daily',
   bandwidth_limit: '',
   comment: '',
@@ -137,6 +139,7 @@ export default function SyncJobsTab({ name }: { name: string }) {
       remote: job.remote,
       remote_datastore: job.remote_datastore,
       direction: job.direction || 'pull',
+      target: job.target || '',
       schedule: job.schedule || 'daily',
       bandwidth_limit: job.bandwidth_limit ?? '',
       comment: job.comment ?? '',
@@ -316,8 +319,15 @@ export default function SyncJobsTab({ name }: { name: string }) {
               >
                 <option value="pull">Pull (remote → local)</option>
                 <option value="push">Push (local → remote)</option>
+                <option value="cloud">Cloud (local → S3/B2/R2)</option>
               </select>
             </div>
+            {form.direction === 'cloud' && (
+              <div className="space-y-2">
+                <Label>Cloud target</Label>
+                <Input value={form.target || ''} onChange={(e) => setForm({ ...form, target: e.target.value })} placeholder="Configured Cloud Target name" />
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-2">
                 <Label>Schedule</Label>

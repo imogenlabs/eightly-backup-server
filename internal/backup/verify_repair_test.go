@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 type fakeRepair struct {
@@ -52,12 +54,12 @@ func setupRepairable(t *testing.T) (string, *ChunkStore, string, *fakeRepair) {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(fidx)
-	m := &Manifest{
+	m := &chunkfmt.Manifest{
 		BackupType: "vm", BackupID: "100",
 		BackupTime: time.Date(2026, 6, 5, 12, 0, 0, 0, time.UTC),
-		Files:      []ManifestFile{{Filename: "disk.img.fidx", Size: int64(len(fidx)), CSum: hex.EncodeToString(sum[:])}},
+		Files:      []chunkfmt.ManifestFile{{Filename: "disk.img.fidx", Size: int64(len(fidx)), CSum: hex.EncodeToString(sum[:])}},
 	}
-	if err := WriteManifest(snapDir, m); err != nil {
+	if err := chunkfmt.WriteManifest(snapDir, m); err != nil {
 		t.Fatal(err)
 	}
 	_ = dRaw

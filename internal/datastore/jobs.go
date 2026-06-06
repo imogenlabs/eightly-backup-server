@@ -13,16 +13,16 @@ import (
 var jobNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 
 type PruneGCJob struct {
-	Name        string    `json:"name"`
-	Schedule    string    `json:"schedule"`
-	KeepLast    int       `json:"keep_last"`
-	KeepHourly  int       `json:"keep_hourly"`
-	KeepDaily   int       `json:"keep_daily"`
-	KeepWeekly  int       `json:"keep_weekly"`
-	KeepMonthly int       `json:"keep_monthly"`
-	KeepYearly  int       `json:"keep_yearly"`
-	Comment     string    `json:"comment"`
-	NextRun     string    `json:"next_run"`
+	Name        string `json:"name"`
+	Schedule    string `json:"schedule"`
+	KeepLast    int    `json:"keep_last"`
+	KeepHourly  int    `json:"keep_hourly"`
+	KeepDaily   int    `json:"keep_daily"`
+	KeepWeekly  int    `json:"keep_weekly"`
+	KeepMonthly int    `json:"keep_monthly"`
+	KeepYearly  int    `json:"keep_yearly"`
+	Comment     string `json:"comment"`
+	NextRun     string `json:"next_run"`
 }
 
 func (j PruneGCJob) getName() string { return j.Name }
@@ -31,7 +31,8 @@ type SyncJob struct {
 	Name            string `json:"name"`
 	Remote          string `json:"remote"`
 	RemoteDatastore string `json:"remote_datastore"`
-	Direction       string `json:"direction"` // "pull" (default) or "push"
+	Direction       string `json:"direction"`        // "pull" (default), "push", or "cloud"
+	Target          string `json:"target,omitempty"` // S3 target name; used when Direction=="cloud"
 	Schedule        string `json:"schedule"`
 	BandwidthLimit  string `json:"bandwidth_limit"` // e.g. "10M"; empty = unlimited
 	Owner           string `json:"owner"`
@@ -42,12 +43,12 @@ type SyncJob struct {
 func (j SyncJob) getName() string { return j.Name }
 
 type VerifyJob struct {
-	Name            string `json:"name"`
-	Schedule        string `json:"schedule"`
-	IgnoreVerified  bool   `json:"ignore_verified"`
-	OutdatedAfter   string `json:"outdated_after"`
-	Comment         string `json:"comment"`
-	NextRun         string `json:"next_run"`
+	Name           string `json:"name"`
+	Schedule       string `json:"schedule"`
+	IgnoreVerified bool   `json:"ignore_verified"`
+	OutdatedAfter  string `json:"outdated_after"`
+	Comment        string `json:"comment"`
+	NextRun        string `json:"next_run"`
 }
 
 func (j VerifyJob) getName() string { return j.Name }
