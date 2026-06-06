@@ -74,7 +74,13 @@ EBS is a clean-room Go implementation, with its own chunk and index formats (con
 
 ## Install
 
-### Docker (recommended)
+EBS has two parts: the **server** (stores and dedups your backups) and the
+**agent** (runs on each machine you want to back up). Install the server once,
+then put the agent on every host.
+
+### Server
+
+#### Docker (recommended)
 
 ```bash
 docker run -d --name eightly-backup -p 8007:8007 \
@@ -89,7 +95,7 @@ Or with Compose (a `docker-compose.yml` is in the repo root):
 docker compose up -d
 ```
 
-### Debian / Ubuntu (.deb)
+#### Debian / Ubuntu (.deb)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/imogenlabs/eightly-backup-server/main/install.sh | sh
@@ -102,6 +108,57 @@ To do it by hand, download `eightly-backup_<version>_amd64.deb` from the
 and `sudo apt install ./eightly-backup_<version>_amd64.deb`.
 
 Then open `http://your-server:8007` and create the admin account on first run.
+
+> The Docker image and the `.deb` are the complete server deliverables — they
+> bundle the binary, the web UI, and (for the `.deb`) the systemd unit. The bare
+> `eightly-backup` binary on the releases page is for custom setups only: it
+> serves the UI from `./web/static`, so you must place the built frontend next to
+> it. Most people should use the image or the `.deb`.
+
+### Backup agent (Linux / macOS / Windows hosts)
+
+Install the agent on each machine you want to back up. Grab the binary for your
+platform from the [latest release](https://github.com/imogenlabs/eightly-backup-server/releases/latest):
+
+| Platform | Asset |
+|----------|-------|
+| Linux x86-64 | `ebs-agent-linux-amd64` |
+| Linux ARM64 | `ebs-agent-linux-arm64` |
+| macOS (Apple Silicon) | `ebs-agent-darwin-arm64` |
+| macOS (Intel) | `ebs-agent-darwin-amd64` |
+| Windows | `ebs-agent-windows-amd64.exe` |
+
+```bash
+chmod +x ebs-agent-linux-amd64 && sudo mv ebs-agent-linux-amd64 /usr/local/bin/ebs-agent
+```
+
+**Enroll the host** — mint a one-time enrollment token in the EBS UI (Security →
+Agents), then exchange it for a per-agent API token (the agent also pins the
+server's TLS fingerprint on first connect):
+
+```bash
+ebs-agent enroll -server backup.eight.ly -token <enrollment-token> -out /etc/ebs-agent.token
+```
+
+**Back up** files and/or Docker volumes:
+
+```bash
+ebs-agent backup -server backup.eight.ly -token "$(cat /etc/ebs-agent.token)" \
+  -datastore main -id "$(hostname)" /etc /home/me/data --volume myapp_db
+```
+
+Windows hosts snapshot via VSS automatically; `-pre`/`-post` run app-consistent
+hooks (e.g. `pg_dump`, `mysqldump`) around the backup.
+
+**Restore** (latest snapshot, or a specific one with `-ts`):
+
+```bash
+ebs-agent restore -server backup.eight.ly -token "$(cat /etc/ebs-agent.token)" \
+  -datastore main -id myhost -dest /restore
+```
+
+The token can also be supplied via the `EBS_AGENT_TOKEN` environment variable.
+The default server port is `443`; override with `-port`.
 
 ## Build
 
