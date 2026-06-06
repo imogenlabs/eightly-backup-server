@@ -31,6 +31,9 @@ func main() {
 	ts := fs.String("ts", "", "snapshot timestamp to restore (default: latest)")
 	pre := fs.String("pre", "", "comma-separated pre-backup hook commands")
 	post := fs.String("post", "", "comma-separated post-backup hook commands")
+	snapshot := fs.Bool("snapshot", false, "take a point-in-time snapshot (VSS on Windows)")
+	var volumes stringList
+	fs.Var(&volumes, "volume", "docker volume to back up (repeatable)")
 	_ = fs.Parse(os.Args[2:])
 
 	if *server == "" || *datastore == "" {
@@ -40,7 +43,7 @@ func main() {
 
 	cfg := agent.Config{
 		Host: *server, Port: *port, Token: *token, Fingerprint: *fingerprint,
-		Datastore: *datastore, BackupID: *id,
+		Datastore: *datastore, BackupID: *id, Volumes: volumes, Snapshot: *snapshot,
 		PreHooks: splitHooks(*pre), PostHooks: splitHooks(*post),
 	}
 	logln := func(s string) { log.Println(s) }
@@ -48,8 +51,8 @@ func main() {
 	switch mode {
 	case "backup":
 		cfg.Paths = fs.Args()
-		if len(cfg.Paths) == 0 {
-			fmt.Fprintln(os.Stderr, "error: backup needs at least one PATH")
+		if len(cfg.Paths) == 0 && len(cfg.Volumes) == 0 {
+			fmt.Fprintln(os.Stderr, "error: backup needs at least one PATH or -volume")
 			os.Exit(2)
 		}
 		res, err := agent.Backup(cfg, logln)
@@ -71,6 +74,14 @@ func main() {
 	default:
 		usage()
 	}
+}
+
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
 }
 
 func splitHooks(s string) []string {

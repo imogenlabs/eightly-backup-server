@@ -1,4 +1,4 @@
-package backup
+package session
 
 import (
 	"os"
@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 )
 
@@ -56,7 +57,7 @@ func TestSession_Create(t *testing.T) {
 	}
 
 	// chunk store should be initialized
-	cs := NewChunkStore(dir)
+	cs := bkp.NewChunkStore(dir)
 	if !cs.IsInitialized() {
 		t.Fatal("chunk store not initialized after session create")
 	}

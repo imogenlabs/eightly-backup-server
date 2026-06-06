@@ -27,6 +27,8 @@ type Config struct {
 	Datastore   string   // target datastore on the server
 	BackupID    string   // group id (defaults to hostname)
 	Paths       []string // files/dirs to back up
+	Volumes     []string // docker volume names to back up
+	Snapshot    bool     // take a point-in-time snapshot (VSS on Windows)
 	PreHooks    []string // shell commands run before backup (app-consistent dumps)
 	PostHooks   []string // shell commands run after backup
 }
@@ -82,12 +84,28 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 		}
 	}()
 
+	snap, err := newSnapshot(cfg.Snapshot, cfg.Paths, logf)
+	if err != nil {
+		return nil, err
+	}
+	defer snap.cleanup()
+
 	files, err := collectFiles(cfg.Paths)
 	if err != nil {
 		return nil, err
 	}
+	for _, vol := range cfg.Volumes {
+		vfiles, verr := collectVolume(vol)
+		if verr != nil {
+			return nil, verr
+		}
+		files = append(files, vfiles...)
+		logf("docker volume %s: %d files", vol, len(vfiles))
+	}
 	for _, f := range files {
-		if err := backupFile(client, sessionID, f.abs, f.rel, result, logf); err != nil {
+		// Read through the snapshot (a no-op passthrough unless VSS is active);
+		// the rel key is always the original so restore is layout-stable.
+		if err := backupFile(client, sessionID, snap.mapPath(f.abs), f.rel, result, logf); err != nil {
 			return nil, fmt.Errorf("back up %s: %w", f.rel, err)
 		}
 		result.Files++
