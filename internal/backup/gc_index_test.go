@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 // indexBytes builds a real binary .fidx (default) or .didx from hex digests —
@@ -26,13 +28,13 @@ func indexBytes(t *testing.T, hexDigests []string, ext string) []byte {
 	}
 	var buf bytes.Buffer
 	if ext == ".didx" {
-		var entries []DynamicEntry
+		var entries []chunkfmt.DynamicEntry
 		var off uint64
 		for _, d := range raws {
 			off += 1024
-			entries = append(entries, DynamicEntry{EndOffset: off, Digest: d})
+			entries = append(entries, chunkfmt.DynamicEntry{EndOffset: off, Digest: d})
 		}
-		if err := WriteDynamicIndex(&buf, entries); err != nil {
+		if err := chunkfmt.WriteDynamicIndex(&buf, entries); err != nil {
 			t.Fatal(err)
 		}
 	} else {

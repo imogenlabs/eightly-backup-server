@@ -270,12 +270,12 @@ func TestAllZero(t *testing.T) {
 func TestApplyRetention_KeepHourly(t *testing.T) {
 	base := time.Date(2026, 5, 5, 14, 0, 0, 0, time.UTC)
 	snapshots := []*snapshotEntry{
-		{time: base},                                    // 14:00
-		{time: base.Add(-30 * time.Minute)},             // 13:30
-		{time: base.Add(-1 * time.Hour)},                // 13:00
-		{time: base.Add(-90 * time.Minute)},             // 12:30
-		{time: base.Add(-2 * time.Hour)},                // 12:00
-		{time: base.Add(-3 * time.Hour)},                // 11:00
+		{time: base},                        // 14:00
+		{time: base.Add(-30 * time.Minute)}, // 13:30
+		{time: base.Add(-1 * time.Hour)},    // 13:00
+		{time: base.Add(-90 * time.Minute)}, // 12:30
+		{time: base.Add(-2 * time.Hour)},    // 12:00
+		{time: base.Add(-3 * time.Hour)},    // 11:00
 	}
 
 	policy := RetentionPolicy{KeepHourly: 3}

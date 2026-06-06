@@ -9,8 +9,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/imogenlabs/eightly-backup-server/internal/session"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/internal/session"
 )
 
 func setup(t *testing.T) (*Handler, *http.ServeMux) {
@@ -259,4 +259,3 @@ func TestUnknownSessionReturns404(t *testing.T) {
 		t.Fatalf("expected 404, got %d: %s", w.Code, w.Body.String())
 	}
 }
-

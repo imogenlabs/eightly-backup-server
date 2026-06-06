@@ -14,4 +14,4 @@ type snapshot interface {
 type passthrough struct{}
 
 func (passthrough) mapPath(orig string) string { return orig }
-func (passthrough) cleanup()                    {}
+func (passthrough) cleanup()                   {}

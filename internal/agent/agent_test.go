@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 func TestCollectFilesFlattensDir(t *testing.T) {
@@ -36,12 +36,12 @@ func TestCollectFilesFlattensDir(t *testing.T) {
 func TestDynamicIndexRoundTrip(t *testing.T) {
 	d1 := sha256.Sum256([]byte("chunk1"))
 	d2 := sha256.Sum256([]byte("chunk2"))
-	entries := []bkp.DynamicEntry{{EndOffset: 6, Digest: d1}, {EndOffset: 12, Digest: d2}}
+	entries := []chunkfmt.DynamicEntry{{EndOffset: 6, Digest: d1}, {EndOffset: 12, Digest: d2}}
 	encoded, err := encodeDynamicIndex(entries)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, got, err := bkp.ReadDynamicIndex(bytes.NewReader(encoded))
+	_, got, err := chunkfmt.ReadDynamicIndex(bytes.NewReader(encoded))
 	if err != nil {
 		t.Fatal(err)
 	}

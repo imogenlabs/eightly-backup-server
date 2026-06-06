@@ -7,17 +7,17 @@ import (
 	"path/filepath"
 	"strings"
 
-	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 type RestoreResult struct {
-	Files       int   `json:"files"`
+	Files        int   `json:"files"`
 	BytesWritten int64 `json:"bytes_written"`
 }
 
-func encodeDynamicIndex(entries []bkp.DynamicEntry) ([]byte, error) {
+func encodeDynamicIndex(entries []chunkfmt.DynamicEntry) ([]byte, error) {
 	var buf bytes.Buffer
-	if err := bkp.WriteDynamicIndex(&buf, entries); err != nil {
+	if err := chunkfmt.WriteDynamicIndex(&buf, entries); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -64,7 +64,7 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (*RestoreResu
 		if err != nil {
 			return nil, fmt.Errorf("download index %s: %w", mf.Filename, err)
 		}
-		_, entries, err := bkp.ReadDynamicIndex(bytes.NewReader(didx))
+		_, entries, err := chunkfmt.ReadDynamicIndex(bytes.NewReader(didx))
 		if err != nil {
 			return nil, fmt.Errorf("parse index %s: %w", mf.Filename, err)
 		}

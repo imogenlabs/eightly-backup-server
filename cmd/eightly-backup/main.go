@@ -10,12 +10,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/imogenlabs/eightly-backup-server/internal/session"
 	cfgstore "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/internal/mountwatch"
 	"github.com/imogenlabs/eightly-backup-server/internal/platform"
 	"github.com/imogenlabs/eightly-backup-server/internal/scheduler"
+	"github.com/imogenlabs/eightly-backup-server/internal/session"
 	"github.com/imogenlabs/eightly-backup-server/internal/shell"
 	"github.com/imogenlabs/eightly-backup-server/internal/watchdog"
 	pkgacl "github.com/imogenlabs/eightly-backup-server/pkg/api/acl"

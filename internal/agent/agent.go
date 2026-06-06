@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 // Config describes one backup/restore run.
@@ -168,7 +168,7 @@ func backupFile(c *client, sessionID, abs, rel string, result *BackupResult, log
 	}
 	defer f.Close()
 
-	infos, blobs, err := bkp.NewChunker(avgChunkSize).ScanReader(f)
+	infos, blobs, err := chunkfmt.NewChunker(avgChunkSize).ScanReader(f)
 	if err != nil {
 		return err
 	}
@@ -176,13 +176,13 @@ func backupFile(c *client, sessionID, abs, rel string, result *BackupResult, log
 	// Determine which chunks the server is missing, then upload only those
 	// (compressed; digest is over the plaintext, matching the chunk store).
 	var digests []string
-	entries := make([]bkp.DynamicEntry, 0, len(infos))
+	entries := make([]chunkfmt.DynamicEntry, 0, len(infos))
 	var end uint64
 	for _, info := range infos {
 		dig := hex.EncodeToString(info.Digest[:])
 		digests = append(digests, dig)
 		end += uint64(info.Length)
-		entries = append(entries, bkp.DynamicEntry{EndOffset: end, Digest: info.Digest})
+		entries = append(entries, chunkfmt.DynamicEntry{EndOffset: end, Digest: info.Digest})
 		result.BytesRead += info.Length
 	}
 	result.ChunksTotal += len(infos)
@@ -200,7 +200,7 @@ func backupFile(c *client, sessionID, abs, rel string, result *BackupResult, log
 		if !missingSet[dig] {
 			continue
 		}
-		compressed, cerr := bkp.CompressChunk(blobs[i])
+		compressed, cerr := chunkfmt.CompressChunk(blobs[i])
 		if cerr != nil {
 			return cerr
 		}

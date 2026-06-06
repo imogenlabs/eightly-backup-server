@@ -11,12 +11,13 @@ import (
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 type fakePuller struct {
 	groups    []Group
 	snaps     map[string][]string
-	manifests map[string]*bkp.Manifest
+	manifests map[string]*chunkfmt.Manifest
 	files     map[string][]byte
 	chunks    map[string][]byte
 	rawChunks map[string][]byte // verbatim on-disk bytes for encrypted snapshots
@@ -27,7 +28,7 @@ func (f *fakePuller) ListGroups(string) ([]Group, error) { return f.groups, nil 
 func (f *fakePuller) ListSnapshots(_, typ, id string) ([]string, error) {
 	return f.snaps[typ+"/"+id], nil
 }
-func (f *fakePuller) GetManifest(_, typ, id, ts string) (*bkp.Manifest, error) {
+func (f *fakePuller) GetManifest(_, typ, id, ts string) (*chunkfmt.Manifest, error) {
 	m := f.manifests[typ+"/"+id+"/"+ts]
 	if m == nil {
 		return nil, fmt.Errorf("no manifest")
@@ -79,15 +80,15 @@ func buildFake() (*fakePuller, []string) {
 	fidxSum := sha256.Sum256(fidxBytes)
 
 	ts := "2026-06-05T12:00:00Z"
-	m := &bkp.Manifest{
+	m := &chunkfmt.Manifest{
 		BackupType: "vm", BackupID: "100",
 		BackupTime: time.Date(2026, 6, 5, 12, 0, 0, 0, time.UTC),
-		Files:      []bkp.ManifestFile{{Filename: "disk.img.fidx", Size: int64(len(fidxBytes)), CSum: hex.EncodeToString(fidxSum[:])}},
+		Files:      []chunkfmt.ManifestFile{{Filename: "disk.img.fidx", Size: int64(len(fidxBytes)), CSum: hex.EncodeToString(fidxSum[:])}},
 	}
 	f := &fakePuller{
 		groups:    []Group{{BackupType: "vm", BackupID: "100"}},
 		snaps:     map[string][]string{"vm/100": {ts}},
-		manifests: map[string]*bkp.Manifest{"vm/100/" + ts: m},
+		manifests: map[string]*chunkfmt.Manifest{"vm/100/" + ts: m},
 		files:     map[string][]byte{"vm/100/" + ts + "/disk.img.fidx": fidxBytes},
 		chunks: map[string][]byte{
 			hex.EncodeToString(dA[:]): chunkA,

@@ -1,4 +1,4 @@
-package backup
+package chunkfmt
 
 import (
 	"crypto/sha256"

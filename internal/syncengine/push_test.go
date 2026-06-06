@@ -11,6 +11,7 @@ import (
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 type fakePusher struct {
@@ -81,8 +82,8 @@ func buildLocalSnapshot(t *testing.T, local string) []string {
 	if err := os.WriteFile(filepath.Join(snapDir, "disk.img.fidx"), fidx.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	m := &bkp.Manifest{BackupType: "vm", BackupID: "100", BackupTime: time.Date(2026, 6, 5, 12, 0, 0, 0, time.UTC)}
-	if err := bkp.WriteManifest(snapDir, m); err != nil {
+	m := &chunkfmt.Manifest{BackupType: "vm", BackupID: "100", BackupTime: time.Date(2026, 6, 5, 12, 0, 0, 0, time.UTC)}
+	if err := chunkfmt.WriteManifest(snapDir, m); err != nil {
 		t.Fatal(err)
 	}
 	return []string{hex.EncodeToString(dA[:]), hex.EncodeToString(dB[:])}
