@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 )
 
@@ -102,7 +103,7 @@ func (h *Handler) handleListSnapshots(w http.ResponseWriter, storePath, backupTy
 }
 
 func (h *Handler) handleListSnapshot(w http.ResponseWriter, snapDir string) {
-	m, err := bkp.ReadManifest(snapDir)
+	m, err := chunkfmt.ReadManifest(snapDir)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "snapshot not found or missing manifest")
 		return

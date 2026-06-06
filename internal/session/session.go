@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 )
 
@@ -125,7 +126,7 @@ func (sm *SessionManager) Get(sessionID string) *BackupSession {
 	return s
 }
 
-func (sm *SessionManager) Finish(sessionID string) (*bkp.Manifest, error) {
+func (sm *SessionManager) Finish(sessionID string) (*chunkfmt.Manifest, error) {
 	sm.mu.Lock()
 	s := sm.sessions[sessionID]
 	if s == nil {
@@ -140,11 +141,11 @@ func (sm *SessionManager) Finish(sessionID string) (*bkp.Manifest, error) {
 	chunks := s.chunks
 	s.mu.Unlock()
 
-	m, err := bkp.BuildManifest(s.SnapDir, s.BackupType, s.BackupID, s.BackupTime, chunks)
+	m, err := chunkfmt.BuildManifest(s.SnapDir, s.BackupType, s.BackupID, s.BackupTime, chunks)
 	if err != nil {
 		return nil, fmt.Errorf("build manifest: %w", err)
 	}
-	if err := bkp.WriteManifest(s.SnapDir, m); err != nil {
+	if err := chunkfmt.WriteManifest(s.SnapDir, m); err != nil {
 		return nil, fmt.Errorf("write manifest: %w", err)
 	}
 

@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 type VerifyResult struct {
@@ -106,7 +108,7 @@ func checkChunk(cs *ChunkStore, digest string, encrypted bool) error {
 }
 
 func verifySnapshot(snapPath string, cs *ChunkStore, result *VerifyResult, verified map[string]bool, repair RepairSource) {
-	manifest, err := ReadManifest(snapPath)
+	manifest, err := chunkfmt.ReadManifest(snapPath)
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("read manifest %s: %v", snapPath, err))
 		return

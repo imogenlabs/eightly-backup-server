@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 type ChunkStore struct {
@@ -88,7 +90,7 @@ func (cs *ChunkStore) PutChunk(hexDigest string, data []byte) (bool, error) {
 	}
 
 	// Compress before writing to disk
-	compressed, err := CompressChunk(data)
+	compressed, err := chunkfmt.CompressChunk(data)
 	if err != nil {
 		return false, fmt.Errorf("compress chunk: %w", err)
 	}
@@ -228,7 +230,7 @@ func (cs *ChunkStore) GetChunk(hexDigest string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return DecompressChunk(compressed)
+	return chunkfmt.DecompressChunk(compressed)
 }
 
 func (cs *ChunkStore) GetChunkVerified(hexDigest string) ([]byte, error) {

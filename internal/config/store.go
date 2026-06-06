@@ -81,8 +81,8 @@ type named interface {
 }
 
 func (r Remote) getName() string       { return r.Name }
-func (t TrafficRule) getName() string   { return t.Name }
-func (n Notification) getName() string  { return n.Name }
+func (t TrafficRule) getName() string  { return t.Name }
+func (n Notification) getName() string { return n.Name }
 
 // Store is a generic JSON-file-backed config store.
 type Store[T named] struct {

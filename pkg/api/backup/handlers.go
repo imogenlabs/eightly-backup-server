@@ -11,8 +11,9 @@ import (
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
-	"github.com/imogenlabs/eightly-backup-server/internal/session"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/internal/session"
 )
 
 type Handler struct {
@@ -286,7 +287,7 @@ func (h *Handler) handleKnownChunks(w http.ResponseWriter, r *http.Request) {
 				digestSet[fmt.Sprintf("%x", d)] = struct{}{}
 			}
 		} else {
-			_, entries, err := bkp.ReadDynamicIndex(f)
+			_, entries, err := chunkfmt.ReadDynamicIndex(f)
 			f.Close()
 			if err != nil {
 				continue

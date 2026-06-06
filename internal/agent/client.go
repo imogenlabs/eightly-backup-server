@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 // client is the agent's own minimal, portable EBS HTTP client (bearer-token +
@@ -207,8 +207,8 @@ func (c *client) ListSnapshots(datastore, typ, id string) ([]string, error) {
 	return out, nil
 }
 
-func (c *client) GetManifest(datastore, typ, id, ts string) (*bkp.Manifest, error) {
-	var m bkp.Manifest
+func (c *client) GetManifest(datastore, typ, id, ts string) (*chunkfmt.Manifest, error) {
+	var m chunkfmt.Manifest
 	p := fmt.Sprintf("/api/reader/%s/%s/%s/%s", url.PathEscape(datastore), url.PathEscape(typ), url.PathEscape(id), url.PathEscape(ts))
 	if err := c.getJSON(p, &m); err != nil {
 		return nil, err

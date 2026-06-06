@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 func setupVerifyStore(t *testing.T) (string, *ChunkStore) {
@@ -27,20 +29,20 @@ func createSnapshot(t *testing.T, dir, backupType, backupID, ts string, files ma
 	}
 
 	bt, _ := time.Parse("2006-01-02T15:04:05Z", ts)
-	var mfiles []ManifestFile
+	var mfiles []chunkfmt.ManifestFile
 	for name, data := range files {
 		if err := os.WriteFile(filepath.Join(snapDir, name), data, 0644); err != nil {
 			t.Fatalf("write %s: %v", name, err)
 		}
 		h := sha256.Sum256(data)
-		mfiles = append(mfiles, ManifestFile{
+		mfiles = append(mfiles, chunkfmt.ManifestFile{
 			Filename: name,
 			Size:     int64(len(data)),
 			CSum:     hex.EncodeToString(h[:]),
 		})
 	}
 
-	m := &Manifest{
+	m := &chunkfmt.Manifest{
 		BackupType: backupType,
 		BackupID:   backupID,
 		BackupTime: bt,
@@ -48,8 +50,8 @@ func createSnapshot(t *testing.T, dir, backupType, backupID, ts string, files ma
 		ChunkCount: chunkCount,
 		CreatedAt:  time.Now().UTC(),
 	}
-	if err := WriteManifest(snapDir, m); err != nil {
-		t.Fatalf("WriteManifest: %v", err)
+	if err := chunkfmt.WriteManifest(snapDir, m); err != nil {
+		t.Fatalf("chunkfmt.WriteManifest: %v", err)
 	}
 }
 

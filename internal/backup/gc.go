@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 type GCResult struct {
@@ -200,7 +202,7 @@ func digestsFromIndexFile(path string) ([]string, error) {
 			out = append(out, hex.EncodeToString(d[:]))
 		}
 	case strings.HasSuffix(lower, ".didx"):
-		_, entries, err := ReadDynamicIndex(f)
+		_, entries, err := chunkfmt.ReadDynamicIndex(f)
 		if err != nil {
 			return nil, err
 		}

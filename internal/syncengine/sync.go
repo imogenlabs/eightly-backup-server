@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 // RemotePuller is the read surface the engine needs from a remote EBS. The
@@ -17,7 +18,7 @@ import (
 type RemotePuller interface {
 	ListGroups(datastore string) ([]Group, error)
 	ListSnapshots(datastore, typ, id string) ([]string, error)
-	GetManifest(datastore, typ, id, ts string) (*bkp.Manifest, error)
+	GetManifest(datastore, typ, id, ts string) (*chunkfmt.Manifest, error)
 	GetFile(datastore, typ, id, ts, filename string) ([]byte, error)
 	GetChunk(datastore, digest string) ([]byte, error)
 	GetChunkRaw(datastore, digest string) ([]byte, error)
@@ -164,7 +165,7 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, puller RemotePuller, rem
 		result.ChunksPulled++
 	}
 
-	if err := bkp.WriteManifest(tmpDir, manifest); err != nil {
+	if err := chunkfmt.WriteManifest(tmpDir, manifest); err != nil {
 		return fmt.Errorf("write manifest: %w", err)
 	}
 
@@ -212,7 +213,7 @@ func digestsFromDir(dir string) ([]string, error) {
 				add(d)
 			}
 		case strings.HasSuffix(name, ".didx"):
-			_, entries, err := bkp.ReadDynamicIndex(bytes.NewReader(data))
+			_, entries, err := chunkfmt.ReadDynamicIndex(bytes.NewReader(data))
 			if err != nil {
 				return nil, fmt.Errorf("parse %s: %w", e.Name(), err)
 			}

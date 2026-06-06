@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 )
 
@@ -87,7 +88,7 @@ func RunPush(localPath string, pusher RemotePusher, remoteDatastore string, onPr
 
 func pushSnapshot(localPath string, cs *bkp.ChunkStore, pusher RemotePusher, remoteDatastore, typ, id, ts string, result *SyncResult) (err error) {
 	snapDir := filepath.Join(localPath, typ, id, ts)
-	manifest, mErr := bkp.ReadManifest(snapDir)
+	manifest, mErr := chunkfmt.ReadManifest(snapDir)
 	backupTime := ts
 	if mErr == nil && !manifest.BackupTime.IsZero() {
 		backupTime = manifest.BackupTime.UTC().Format("2006-01-02T15:04:05Z07:00")

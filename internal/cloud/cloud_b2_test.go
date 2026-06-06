@@ -14,6 +14,7 @@ import (
 	"github.com/minio/minio-go/v7"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 // TestB2RoundTrip is a live integration test against a real S3/B2 bucket. It is
@@ -67,9 +68,9 @@ func TestB2RoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(fidx.Bytes())
-	m := &bkp.Manifest{BackupType: "host", BackupID: "node1", BackupTime: time.Date(2026, 6, 6, 0, 0, 0, 0, time.UTC),
-		Files: []bkp.ManifestFile{{Filename: "disk.fidx", Size: int64(fidx.Len()), CSum: hex.EncodeToString(sum[:])}}}
-	if err := bkp.WriteManifest(snapDir, m); err != nil {
+	m := &chunkfmt.Manifest{BackupType: "host", BackupID: "node1", BackupTime: time.Date(2026, 6, 6, 0, 0, 0, 0, time.UTC),
+		Files: []chunkfmt.ManifestFile{{Filename: "disk.fidx", Size: int64(fidx.Len()), CSum: hex.EncodeToString(sum[:])}}}
+	if err := chunkfmt.WriteManifest(snapDir, m); err != nil {
 		t.Fatal(err)
 	}
 

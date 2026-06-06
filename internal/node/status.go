@@ -12,28 +12,28 @@ import (
 )
 
 type NodeStatus struct {
-	Hostname     string  `json:"hostname"`
-	Uptime       string  `json:"uptime"`
-	UptimeRaw    int64   `json:"uptime_raw"`
-	CPUCount     int     `json:"cpu_count"`
-	CPUModel     string  `json:"cpu_model"`
-	CPUUsage     float64 `json:"cpu_usage"`
-	IODelay      float64 `json:"io_delay"`
-	LoadAverage  string  `json:"load_average"`
-	MemTotal     uint64  `json:"mem_total"`
-	MemUsed      uint64  `json:"mem_used"`
-	MemFree      uint64  `json:"mem_free"`
-	MemPercent   float64 `json:"mem_percent"`
-	SwapTotal    uint64  `json:"swap_total"`
-	SwapUsed     uint64  `json:"swap_used"`
-	SwapPercent  float64 `json:"swap_percent"`
-	DiskTotal    uint64  `json:"disk_total"`
-	DiskUsed     uint64  `json:"disk_used"`
-	DiskFree     uint64  `json:"disk_free"`
-	DiskPercent  float64 `json:"disk_percent"`
-	KernelVersion string `json:"kernel_version"`
-	BootMode     string  `json:"boot_mode"`
-	Version      string  `json:"version"`
+	Hostname      string  `json:"hostname"`
+	Uptime        string  `json:"uptime"`
+	UptimeRaw     int64   `json:"uptime_raw"`
+	CPUCount      int     `json:"cpu_count"`
+	CPUModel      string  `json:"cpu_model"`
+	CPUUsage      float64 `json:"cpu_usage"`
+	IODelay       float64 `json:"io_delay"`
+	LoadAverage   string  `json:"load_average"`
+	MemTotal      uint64  `json:"mem_total"`
+	MemUsed       uint64  `json:"mem_used"`
+	MemFree       uint64  `json:"mem_free"`
+	MemPercent    float64 `json:"mem_percent"`
+	SwapTotal     uint64  `json:"swap_total"`
+	SwapUsed      uint64  `json:"swap_used"`
+	SwapPercent   float64 `json:"swap_percent"`
+	DiskTotal     uint64  `json:"disk_total"`
+	DiskUsed      uint64  `json:"disk_used"`
+	DiskFree      uint64  `json:"disk_free"`
+	DiskPercent   float64 `json:"disk_percent"`
+	KernelVersion string  `json:"kernel_version"`
+	BootMode      string  `json:"boot_mode"`
+	Version       string  `json:"version"`
 }
 
 func GetStatus() (*NodeStatus, error) {
