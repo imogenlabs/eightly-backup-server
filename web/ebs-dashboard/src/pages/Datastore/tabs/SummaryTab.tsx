@@ -47,9 +47,11 @@ export default function SummaryTab({ name }: { name: string }) {
   const [status, setStatus] = useState<DatastoreStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [running, setRunning] = useState<'gc' | 'verify' | null>(null);
+  const [running, setRunning] = useState<'gc' | 'verify' | 'cloud-push' | null>(null);
   const [task, setTask] = useState<Task | null>(null);
   const [result, setResult] = useState<string>('');
+  const [cloudTargets, setCloudTargets] = useState<{ name: string }[]>([]);
+  const [cloudTarget, setCloudTarget] = useState('');
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadStatus = () => {
@@ -63,12 +65,21 @@ export default function SummaryTab({ name }: { name: string }) {
   useEffect(() => {
     setLoading(true);
     loadStatus();
+    fetch('/api/config/s3-targets', { credentials: 'include' })
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.success && Array.isArray(d.data)) {
+          setCloudTargets(d.data);
+          if (d.data[0]) setCloudTarget(d.data[0].name);
+        }
+      })
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [name]);
 
   useEffect(() => () => { if (pollRef.current) clearInterval(pollRef.current); }, []);
 
-  const poll = (type: 'gc' | 'verify') => {
+  const poll = (type: string) => {
     fetch(`/api/datastores/${name}/tasks`, { credentials: 'include' })
       .then((r) => r.json())
       .then((d) => {
@@ -109,6 +120,36 @@ export default function SummaryTab({ name }: { name: string }) {
       setRunning(null);
       setTask(null);
       loadStatus();
+    }
+  };
+
+  const runCloudPush = async () => {
+    if (running || !cloudTarget) return;
+    setRunning('cloud-push');
+    setResult('');
+    setError('');
+    setTask(null);
+    pollRef.current = setInterval(() => poll('cloud-push'), 1000);
+    try {
+      const res = await fetch(`/api/datastores/${name}/cloud-push?target=${encodeURIComponent(cloudTarget)}`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+      const data = await res.json();
+      if (!data.success) {
+        setError(data.error || 'cloud push failed');
+      } else {
+        const p = data.data;
+        const errs = (p.errors ?? []).length;
+        setResult(`Pushed ${p.snapshots_pushed} snapshot(s) (${p.snapshots_skipped} already in cloud), ${p.chunks_pushed} chunk(s), ${formatBytes(p.bytes_pushed)}${errs ? `, ${errs} error(s)` : ''}.`);
+        if (errs) setError((p.errors as string[]).join('; '));
+      }
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'cloud push failed');
+    } finally {
+      if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
+      setRunning(null);
+      setTask(null);
     }
   };
 
@@ -229,6 +270,26 @@ export default function SummaryTab({ name }: { name: string }) {
             <span className="text-xs text-muted-foreground">Dedup Factor</span>
             <span className="text-xs text-foreground font-mono">{(status?.gc_status?.dedup_factor ?? 1).toFixed(2)}x</span>
           </div>
+
+          {cloudTargets.length > 0 && (
+            <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-3">
+              <span className="text-xs text-muted-foreground">Offsite</span>
+              <div className="flex items-center gap-2">
+                <select
+                  className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                  value={cloudTarget}
+                  onChange={(e) => setCloudTarget(e.target.value)}
+                  disabled={!!running}
+                >
+                  {cloudTargets.map((tg) => <option key={tg.name} value={tg.name}>{tg.name}</option>)}
+                </select>
+                <Button size="sm" variant="outline" className="h-7 gap-1.5" disabled={!!running} onClick={runCloudPush}>
+                  {running === 'cloud-push' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                  Push to cloud
+                </Button>
+              </div>
+            </div>
+          )}
         </CardContent>
       </Card>
     </div>

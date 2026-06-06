@@ -14,6 +14,7 @@ import {
   Driver,
   Box1,
   AddSquare,
+  Cloud,
 } from 'iconsax-react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -43,6 +44,7 @@ const navTree: NavItem[] = [
     children: [
       { to: '/configuration/access-control', label: 'Access Control', icon: ix(Key, '#f59e0b') },
       { to: '/configuration/remotes', label: 'Remotes', icon: ix(Monitor, '#06b6d4') },
+      { to: '/configuration/cloud-targets', label: 'Cloud Targets', icon: ix(Cloud, '#0ea5e9') },
       { to: '/configuration/traffic-control', label: 'Traffic Control', icon: ix(Activity, '#10b981') },
       { to: '/configuration/certificates', label: 'Certificates', icon: ix(ShieldTick, '#22c55e') },
       { to: '/configuration/notifications', label: 'Notifications', icon: ix(Notification, '#f97316') },

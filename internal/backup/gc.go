@@ -147,6 +147,37 @@ func collectReferencedDigests(datastorePath string) (map[string]struct{}, error)
 	return referenced, err
 }
 
+// SnapshotDigests returns the unique chunk digests referenced by one snapshot
+// directory's index files (used by GC, sync, and cloud push).
+func SnapshotDigests(snapDir string) ([]string, error) {
+	entries, err := os.ReadDir(snapDir)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := strings.ToLower(e.Name())
+		if !strings.HasSuffix(name, ".fidx") && !strings.HasSuffix(name, ".didx") {
+			continue
+		}
+		digs, derr := digestsFromIndexFile(filepath.Join(snapDir, e.Name()))
+		if derr != nil {
+			return nil, derr
+		}
+		for _, d := range digs {
+			if !seen[d] {
+				seen[d] = true
+				out = append(out, d)
+			}
+		}
+	}
+	return out, nil
+}
+
 // digestsFromIndexFile reads a .fidx or .didx in its real binary format and
 // returns the hex digests it references. (Replaces a text scanner that silently
 // missed digests in binary index files — a latent data-loss bug in GC + verify.)

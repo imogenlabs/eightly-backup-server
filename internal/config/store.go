@@ -30,6 +30,28 @@ type Remote struct {
 // HasToken reports whether a bearer token is stored, without exposing it.
 func (r Remote) HasToken() bool { return r.Token != "" }
 
+// S3Target is an S3-compatible cloud destination (AWS/B2/R2/Wasabi) that a
+// datastore can push an encrypted, deduplicated, optionally Object-Lock-immutable
+// offsite copy to.
+type S3Target struct {
+	Name           string    `json:"name"`
+	Endpoint       string    `json:"endpoint"` // host[:port], e.g. s3.us-west-004.backblazeb2.com
+	Bucket         string    `json:"bucket"`
+	Region         string    `json:"region"`
+	AccessKeyID    string    `json:"access_key_id"`
+	SecretKey      string    `json:"secret_key,omitempty"` // masked on read; never returned
+	Prefix         string    `json:"prefix"`               // optional key prefix within the bucket
+	UseSSL         bool      `json:"use_ssl"`
+	ObjectLockDays int       `json:"object_lock_days"` // >0 = write objects immutable for N days
+	Comment        string    `json:"comment"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+func (t S3Target) getName() string { return t.Name }
+
+// HasSecret reports whether a secret key is stored, without exposing it.
+func (t S3Target) HasSecret() bool { return t.SecretKey != "" }
+
 // TrafficRule defines bandwidth limits for backup traffic.
 type TrafficRule struct {
 	Name      string    `json:"name"`
@@ -192,6 +214,7 @@ func (s *Store[T]) Delete(name string) error {
 // Manager holds all config stores.
 type Manager struct {
 	Remotes        *Store[Remote]
+	S3Targets      *Store[S3Target]
 	TrafficControl *Store[TrafficRule]
 	Notifications  *Store[Notification]
 	APITokens      *Store[APIToken]
@@ -202,6 +225,10 @@ func NewManager() (*Manager, error) {
 	remotes, err := newStore[Remote]("remotes.json")
 	if err != nil {
 		return nil, fmt.Errorf("load remotes: %w", err)
+	}
+	s3targets, err := newStore[S3Target]("s3-targets.json")
+	if err != nil {
+		return nil, fmt.Errorf("load s3-targets: %w", err)
 	}
 	tc, err := newStore[TrafficRule]("traffic-control.json")
 	if err != nil {
@@ -221,6 +248,7 @@ func NewManager() (*Manager, error) {
 	}
 	return &Manager{
 		Remotes:        remotes,
+		S3Targets:      s3targets,
 		TrafficControl: tc,
 		Notifications:  notif,
 		APITokens:      tokens,

@@ -21,6 +21,8 @@ func NewHandler(mgr *cfg.Manager) *Handler {
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/config/remotes", h.handleRemotesList)
 	mux.HandleFunc("/api/config/remotes/", h.handleRemotesItem)
+	mux.HandleFunc("/api/config/s3-targets", h.handleS3List)
+	mux.HandleFunc("/api/config/s3-targets/", h.handleS3Item)
 	mux.HandleFunc("/api/config/traffic-control", h.handleTrafficList)
 	mux.HandleFunc("/api/config/traffic-control/", h.handleTrafficItem)
 	mux.HandleFunc("/api/config/notifications", h.handleNotificationsList)
@@ -75,6 +77,96 @@ func maskRemotes(rs []cfg.Remote) []map[string]interface{} {
 		out = append(out, maskRemote(r))
 	}
 	return out
+}
+
+// --- S3 cloud targets ---
+
+func maskS3(t cfg.S3Target) map[string]interface{} {
+	return map[string]interface{}{
+		"name":             t.Name,
+		"endpoint":         t.Endpoint,
+		"bucket":           t.Bucket,
+		"region":           t.Region,
+		"access_key_id":    t.AccessKeyID,
+		"prefix":           t.Prefix,
+		"use_ssl":          t.UseSSL,
+		"object_lock_days": t.ObjectLockDays,
+		"comment":          t.Comment,
+		"created_at":       t.CreatedAt,
+		"has_secret":       t.HasSecret(),
+	}
+}
+
+func (h *Handler) handleS3List(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		items := h.mgr.S3Targets.List()
+		out := make([]map[string]interface{}, 0, len(items))
+		for _, t := range items {
+			out = append(out, maskS3(t))
+		}
+		writeOK(w, out)
+	case http.MethodPost:
+		var req cfg.S3Target
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		req.CreatedAt = time.Now().UTC()
+		item, err := h.mgr.S3Targets.Create(req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeOK(w, maskS3(*item))
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (h *Handler) handleS3Item(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, "/api/config/s3-targets/")
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "name required")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		item := h.mgr.S3Targets.Get(name)
+		if item == nil {
+			writeErr(w, http.StatusNotFound, "s3 target not found")
+			return
+		}
+		writeOK(w, maskS3(*item))
+	case http.MethodPut:
+		var req cfg.S3Target
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		req.Name = name
+		// Preserve the secret + created_at if the edit didn't supply a new secret.
+		if existing := h.mgr.S3Targets.Get(name); existing != nil {
+			if req.SecretKey == "" {
+				req.SecretKey = existing.SecretKey
+			}
+			req.CreatedAt = existing.CreatedAt
+		}
+		item, err := h.mgr.S3Targets.Update(name, req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeOK(w, maskS3(*item))
+	case http.MethodDelete:
+		if err := h.mgr.S3Targets.Delete(name); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeOK(w, nil)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
 }
 
 func (h *Handler) handleRemotesItem(w http.ResponseWriter, r *http.Request) {

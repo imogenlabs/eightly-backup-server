@@ -1,0 +1,219 @@
+// Package cloud pushes an encrypted, deduplicated, optionally Object-Lock-
+// immutable copy of a datastore to an S3-compatible bucket (AWS/B2/R2/Wasabi).
+// Chunk bytes are uploaded verbatim (already compressed/encrypted on disk), so
+// client-side encryption is preserved end to end.
+package cloud
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
+
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+)
+
+// Target is the connection + policy for one S3-compatible destination.
+type Target struct {
+	Endpoint       string
+	Bucket         string
+	Region         string
+	AccessKeyID    string
+	SecretKey      string
+	Prefix         string
+	UseSSL         bool
+	ObjectLockDays int // >0 => write objects immutable (COMPLIANCE) for N days
+}
+
+type PushResult struct {
+	SnapshotsPushed  int      `json:"snapshots_pushed"`
+	SnapshotsSkipped int      `json:"snapshots_skipped"`
+	ChunksPushed     int      `json:"chunks_pushed"`
+	ChunksSkipped    int      `json:"chunks_skipped"`
+	BytesPushed      int64    `json:"bytes_pushed"`
+	Errors           []string `json:"errors"`
+}
+
+func newClient(t Target) (*minio.Client, error) {
+	return minio.New(t.Endpoint, &minio.Options{
+		Creds:  credentials.NewStaticV4(t.AccessKeyID, t.SecretKey, ""),
+		Secure: t.UseSSL,
+		Region: t.Region,
+	})
+}
+
+func (t Target) key(parts ...string) string {
+	all := append([]string{strings.Trim(t.Prefix, "/")}, parts...)
+	var nonEmpty []string
+	for _, p := range all {
+		if p != "" {
+			nonEmpty = append(nonEmpty, p)
+		}
+	}
+	return strings.Join(nonEmpty, "/")
+}
+
+func (t Target) putOpts(contentType string) minio.PutObjectOptions {
+	o := minio.PutObjectOptions{ContentType: contentType}
+	if t.ObjectLockDays > 0 {
+		o.Mode = minio.Compliance
+		o.RetainUntilDate = time.Now().UTC().AddDate(0, 0, t.ObjectLockDays)
+	}
+	return o
+}
+
+// Check verifies the bucket is reachable with the given credentials.
+func Check(ctx context.Context, t Target) error {
+	c, err := newClient(t)
+	if err != nil {
+		return err
+	}
+	ok, err := c.BucketExists(ctx, t.Bucket)
+	if err != nil {
+		return fmt.Errorf("reach bucket %q: %w", t.Bucket, err)
+	}
+	if !ok {
+		return fmt.Errorf("bucket %q not found (create it with Object Lock enabled)", t.Bucket)
+	}
+	return nil
+}
+
+// PushDatastore uploads every local snapshot that the bucket is missing: its
+// index/manifest files plus any referenced chunks not already present (HEAD
+// dedup), with Object-Lock retention when configured.
+func PushDatastore(ctx context.Context, localPath string, t Target, onProgress func(cur, total int, stage string)) (*PushResult, error) {
+	report := func(cur, total int, stage string) {
+		if onProgress != nil {
+			onProgress(cur, total, stage)
+		}
+	}
+	report(0, 0, "connecting to bucket")
+	c, err := newClient(t)
+	if err != nil {
+		return nil, err
+	}
+	if ok, berr := c.BucketExists(ctx, t.Bucket); berr != nil || !ok {
+		if berr != nil {
+			return nil, fmt.Errorf("reach bucket %q: %w", t.Bucket, berr)
+		}
+		return nil, fmt.Errorf("bucket %q not found", t.Bucket)
+	}
+	// If immutability is requested, fail fast with a clear message when the
+	// bucket can't honor it (Object Lock must be enabled at bucket creation),
+	// rather than letting every chunk PUT fail cryptically mid-run.
+	if t.ObjectLockDays > 0 {
+		if lock, _, _, _, lerr := c.GetObjectLockConfig(ctx, t.Bucket); lerr != nil || lock != "Enabled" {
+			return nil, fmt.Errorf("bucket %q does not have Object Lock enabled (required for immutable backups) — use an Object-Lock-enabled bucket or set object lock days to 0", t.Bucket)
+		}
+	}
+
+	groups, err := ds.ListContent(localPath)
+	if err != nil {
+		return nil, fmt.Errorf("list datastore: %w", err)
+	}
+	cs := bkp.NewChunkStore(localPath)
+
+	type snap struct{ typ, id, ts string }
+	var work []snap
+	for _, g := range groups {
+		entries, err := os.ReadDir(filepath.Join(localPath, g.BackupType, g.BackupID))
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				work = append(work, snap{g.BackupType, g.BackupID, e.Name()})
+			}
+		}
+	}
+
+	result := &PushResult{}
+	total := len(work)
+	report(0, total, "pushing to cloud")
+	for i, s := range work {
+		stage := fmt.Sprintf("%s/%s @ %s", s.typ, s.id, s.ts)
+		snapDir := filepath.Join(localPath, s.typ, s.id, s.ts)
+		manifestKey := t.key(s.typ, s.id, s.ts, "index.json")
+		if _, serr := c.StatObject(ctx, t.Bucket, manifestKey, minio.StatObjectOptions{}); serr == nil {
+			result.SnapshotsSkipped++
+			report(i+1, total, stage)
+			continue
+		}
+		if err := pushSnapshot(ctx, c, cs, t, snapDir, s.typ, s.id, s.ts, result); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", stage, err))
+		} else {
+			result.SnapshotsPushed++
+		}
+		report(i+1, total, stage)
+	}
+	return result, nil
+}
+
+func pushSnapshot(ctx context.Context, c *minio.Client, cs *bkp.ChunkStore, t Target, snapDir, typ, id, ts string, result *PushResult) error {
+	// Chunks first, so the manifest (its presence marks the snapshot complete)
+	// is only written after all its data is durably uploaded.
+	digests, err := bkp.SnapshotDigests(snapDir)
+	if err != nil {
+		return err
+	}
+	for _, dig := range digests {
+		chunkKey := t.key("chunks", dig)
+		if _, serr := c.StatObject(ctx, t.Bucket, chunkKey, minio.StatObjectOptions{}); serr == nil {
+			result.ChunksSkipped++
+			continue
+		}
+		data, rerr := cs.GetChunkEncrypted(dig) // raw on-disk bytes (compressed/encrypted)
+		if rerr != nil {
+			return fmt.Errorf("read chunk %s: %w", dig[:12], rerr)
+		}
+		if _, perr := c.PutObject(ctx, t.Bucket, chunkKey, bytes.NewReader(data), int64(len(data)), t.putOpts("application/octet-stream")); perr != nil {
+			return fmt.Errorf("upload chunk %s: %w", dig[:12], perr)
+		}
+		result.ChunksPushed++
+		result.BytesPushed += int64(len(data))
+	}
+
+	// Upload the snapshot's files (index.json last is fine — we key the
+	// skip-check on index.json, and all chunks are already up).
+	entries, err := os.ReadDir(snapDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		data, rerr := os.ReadFile(filepath.Join(snapDir, e.Name()))
+		if rerr != nil {
+			return rerr
+		}
+		key := t.key(typ, id, ts, e.Name())
+		if _, perr := c.PutObject(ctx, t.Bucket, key, bytes.NewReader(data), int64(len(data)), t.putOpts("application/octet-stream")); perr != nil {
+			return fmt.Errorf("upload %s: %w", e.Name(), perr)
+		}
+	}
+	return nil
+}
+
+// FetchChunk downloads a chunk's bytes from the bucket (for restore / integrity
+// checks). Returns the raw stored bytes.
+func FetchChunk(ctx context.Context, t Target, digest string) ([]byte, error) {
+	c, err := newClient(t)
+	if err != nil {
+		return nil, err
+	}
+	obj, err := c.GetObject(ctx, t.Bucket, t.key("chunks", digest), minio.GetObjectOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer obj.Close()
+	return io.ReadAll(obj)
+}

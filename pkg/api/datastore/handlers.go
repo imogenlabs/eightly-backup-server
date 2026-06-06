@@ -8,6 +8,7 @@ import (
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/cloud"
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/internal/syncengine"
@@ -115,6 +116,8 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 		h.handleVerify(w, r, name)
 	case "tasks":
 		h.handleTasks(w, r, name)
+	case "cloud-push":
+		h.handleCloudPush(w, r, name)
 	case "prune":
 		h.handlePrune(w, r, name)
 	case "prune-gc":
@@ -507,6 +510,44 @@ func (h *Handler) handleGC(w http.ResponseWriter, r *http.Request, name string) 
 	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, result)
+}
+
+// handleCloudPush pushes the datastore to a configured S3/B2 cloud target with
+// Object-Lock immutability, tracked as a "cloud-push" task.
+func (h *Handler) handleCloudPush(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	c := h.mgr.Get(name)
+	if c == nil {
+		writeErr(w, http.StatusNotFound, "datastore not found")
+		return
+	}
+	tgt := h.cfgMgr.S3Targets.Get(r.URL.Query().Get("target"))
+	if tgt == nil {
+		writeErr(w, http.StatusBadRequest, "unknown cloud target — configure one in Configuration > Cloud Targets")
+		return
+	}
+	if tgt.SecretKey == "" {
+		writeErr(w, http.StatusBadRequest, "cloud target '"+tgt.Name+"' has no secret key configured")
+		return
+	}
+	ct := cloud.Target{
+		Endpoint: tgt.Endpoint, Bucket: tgt.Bucket, Region: tgt.Region,
+		AccessKeyID: tgt.AccessKeyID, SecretKey: tgt.SecretKey, Prefix: tgt.Prefix,
+		UseSSL: tgt.UseSSL, ObjectLockDays: tgt.ObjectLockDays,
+	}
+	t := tasks.Default.Start(name, "cloud-push", time.Now())
+	result, err := cloud.PushDatastore(r.Context(), c.Path, ct, func(cur, total int, stage string) {
+		tasks.Default.Progress(t, cur, total, stage, time.Now())
+	})
+	tasks.Default.Finish(t, err, time.Now())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	writeOK(w, result)
