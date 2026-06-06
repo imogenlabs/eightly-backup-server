@@ -1,0 +1,13 @@
+services:
+  eightly-backup:
+    image: ghcr.io/imogenlabs/eightly-backup-server:latest
+    container_name: eightly-backup
+    restart: unless-stopped
+    ports:
+      - "8007:8007"
+    volumes:
+      - ebs-data:/var/lib/eightly-backup
+      - ebs-config:/etc/eightly-backup
+volumes:
+  ebs-data:
+  ebs-config:

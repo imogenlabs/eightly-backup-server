@@ -44,16 +44,34 @@
 
 ## Install
 
-```bash
-# Download the binary
-wget https://github.com/imogenlabs/eightly-backup-server/releases/latest/download/eightly-backup-linux-amd64
-sudo mv eightly-backup-linux-amd64 /usr/bin/eightly-backup && sudo chmod +x /usr/bin/eightly-backup
+### Docker (recommended)
 
-# Start
-sudo systemctl enable --now eightly-backup
+```bash
+docker run -d --name eightly-backup -p 8007:8007 \
+  -v ebs-data:/var/lib/eightly-backup \
+  -v ebs-config:/etc/eightly-backup \
+  ghcr.io/imogenlabs/eightly-backup-server:latest
 ```
 
-Open `https://your-server:8007`. Default login: set during first run.
+Or with Compose (a `docker-compose.yml` is in the repo root):
+
+```bash
+docker compose up -d
+```
+
+### Debian / Ubuntu (.deb)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/imogenlabs/eightly-backup-server/main/install.sh | sh
+```
+
+This pulls the latest `.deb` from GitHub Releases, installs the binary to
+`/usr/bin/eightly-backup`, drops the `eightly-backup` systemd unit, and starts it.
+To do it by hand, download `eightly-backup_<version>_amd64.deb` from the
+[latest release](https://github.com/imogenlabs/eightly-backup-server/releases/latest)
+and `sudo apt install ./eightly-backup_<version>_amd64.deb`.
+
+Then open `http://your-server:8007` and create the admin account on first run.
 
 ## Build
 
@@ -124,4 +142,6 @@ EBS integrates natively with Eight.ly OS:
 
 ## License
 
-Proprietary. All rights reserved.
+GNU Affero General Public License v3.0 (AGPLv3) - see [LICENSE](LICENSE). You may use, study, modify, and self-host EBS; if you run a modified version as a network service you must publish your changes. Copyright (C) 2026 Imogen Labs.
+
+Contributions are accepted under the [CLA](CLA.md) - see [CONTRIBUTING.md](CONTRIBUTING.md).
