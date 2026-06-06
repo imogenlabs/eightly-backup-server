@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/internal/session"
 )
@@ -257,5 +258,67 @@ func TestUnknownSessionReturns404(t *testing.T) {
 
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func uploadChunk(t *testing.T, mux *http.ServeMux, sid, digest, mode string, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/backup/"+sid+"/chunk", bytes.NewReader(body))
+	req.Header.Set("X-Chunk-Digest", digest)
+	if mode != "" {
+		req.Header.Set("X-Chunk-Mode", mode)
+	}
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	return w
+}
+
+func TestUploadChunkCompressedMode(t *testing.T) {
+	_, mux := setup(t)
+	sid := createSession(t, mux)
+
+	plain := []byte("compressed mode payload, repeated repeated repeated")
+	h := sha256.Sum256(plain)
+	digest := hex.EncodeToString(h[:])
+	comp, err := chunkfmt.CompressChunk(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if w := uploadChunk(t, mux, sid, digest, "compressed", comp); w.Code != http.StatusOK {
+		t.Fatalf("good compressed upload: want 200 got %d: %s", w.Code, w.Body.String())
+	}
+	// Wrong digest for the same compressed body must be rejected after decompress+verify.
+	wrong := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if w := uploadChunk(t, mux, sid, wrong, "compressed", comp); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad-digest compressed upload: want 400 got %d", w.Code)
+	}
+	// Garbage that is not valid zstd must be rejected, not stored blind. Use a
+	// fresh digest so dedup doesn't short-circuit before the decompress check.
+	fresh := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"[:64]
+	if w := uploadChunk(t, mux, sid, fresh, "compressed", []byte("not zstd")); w.Code != http.StatusBadRequest {
+		t.Fatalf("corrupt compressed upload: want 400 got %d", w.Code)
+	}
+}
+
+func TestUploadChunkEncryptedModeStoredAsIs(t *testing.T) {
+	_, mux := setup(t)
+	sid := createSession(t, mux)
+
+	// Encrypted chunks carry a plaintext digest the server cannot verify; the
+	// ciphertext is opaque, so any well-formed digest is accepted and stored as-is.
+	cipher := []byte("ciphertext-bytes-the-server-cannot-read")
+	digest := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	if w := uploadChunk(t, mux, sid, digest, "encrypted", cipher); w.Code != http.StatusOK {
+		t.Fatalf("encrypted upload: want 200 got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestUploadChunkUnknownModeRejected(t *testing.T) {
+	_, mux := setup(t)
+	sid := createSession(t, mux)
+	digest := "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"[:64]
+	if w := uploadChunk(t, mux, sid, digest, "bogus", []byte("x")); w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown mode: want 400 got %d", w.Code)
 	}
 }

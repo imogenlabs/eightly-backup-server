@@ -132,7 +132,35 @@ func (h *Handler) handleUploadChunk(w http.ResponseWriter, r *http.Request, sess
 	}
 
 	cs := bkp.NewChunkStore(cfg.Path)
-	dup, err := cs.PutChunkRaw(digest, data)
+
+	// X-Chunk-Mode tells the server what the body is, so it can verify the
+	// digest where possible:
+	//   plain      (default) body is the plaintext -> verify SHA256(body)==digest, store compressed
+	//   compressed body is zstd(plaintext)         -> decompress, verify, store as-is
+	//   encrypted  body is AES-GCM(plaintext)      -> stored as-is; the plaintext digest
+	//              cannot be verified server-side (no key). Integrity is enforced at
+	//              restore time via the GCM auth tag.
+	//   raw        opaque already-stored bytes (datastore-to-datastore sync) -> stored
+	//              as-is. Verification happened at the origin ingest; the relay can't
+	//              tell compressed from encrypted, so it doesn't re-verify.
+	mode := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Chunk-Mode")))
+	if mode == "" {
+		mode = "plain"
+	}
+	var dup bool
+	switch mode {
+	case "plain":
+		dup, err = cs.PutChunk(digest, data)
+	case "compressed":
+		dup, err = cs.PutChunkVerified(digest, data)
+	case "encrypted":
+		dup, err = cs.PutChunkEncrypted(digest, data)
+	case "raw":
+		dup, err = cs.PutChunkRaw(digest, data)
+	default:
+		writeErr(w, http.StatusBadRequest, "unknown X-Chunk-Mode: "+mode)
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
