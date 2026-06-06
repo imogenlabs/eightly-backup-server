@@ -117,8 +117,19 @@ Then open `http://your-server:8007` and create the admin account on first run.
 
 ### Backup agent (Linux / macOS / Windows hosts)
 
-Install the agent on each machine you want to back up. Grab the binary for your
-platform from the [latest release](https://github.com/imogenlabs/eightly-backup-server/releases/latest):
+Install the agent on each machine you want to back up.
+
+**Homebrew (macOS / Linux, recommended):**
+
+```bash
+brew install imogenlabs/tap/ebs-agent
+```
+
+Homebrew puts `ebs-agent` on your PATH and handles the macOS Gatekeeper
+quarantine for you.
+
+**Manual download** — grab the binary for your platform from the
+[latest release](https://github.com/imogenlabs/eightly-backup-server/releases/latest):
 
 | Platform | Asset |
 |----------|-------|
@@ -131,6 +142,9 @@ platform from the [latest release](https://github.com/imogenlabs/eightly-backup-
 ```bash
 chmod +x ebs-agent-linux-amd64 && sudo mv ebs-agent-linux-amd64 /usr/local/bin/ebs-agent
 ```
+
+On macOS, a manually-downloaded binary is quarantined by Gatekeeper — clear it
+with `xattr -d com.apple.quarantine ebs-agent-darwin-arm64` (or just use Homebrew).
 
 **Enroll the host** — mint a one-time enrollment token in the EBS UI (Security →
 Agents), then exchange it for a per-agent API token (the agent also pins the
