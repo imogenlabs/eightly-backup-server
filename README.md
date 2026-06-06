@@ -18,22 +18,52 @@
 
 ## What EBS does
 
-- **Buzhash content-defined chunking** for deduplication — only changed data is stored
-- **AES-256-GCM encryption** with PBKDF2 key derivation (600K iterations) — client-side, before transmission
-- **Zstd compression** — configurable compression level
-- **Incremental backups** — skip already-stored chunks
-- **Retention policies** — keep_last, hourly, daily, weekly, monthly, yearly
-- **Garbage collection** — scan index files, delete orphan chunks, report bytes freed
-- **Integrity verification** — validate every chunk's SHA256 against filename
-- **Web UI** — React dashboard for monitoring backup jobs, dedup stats, datastore management
+Clean-room Go implementation, content-addressed and deduplicating, with its own chunk and index formats.
+
+**Core engine**
+
+- **Buzhash content-defined chunking** — deduplicates across snapshots; only changed data is stored
+- **AES-256-GCM client-side encryption** (PBKDF2, 600K iterations) — encrypted before it leaves the host
+- **Zstd compression** — configurable level
+- **Incremental backups** — already-stored chunks are skipped
+- **Retention policies** — keep_last, hourly, daily, weekly, monthly, yearly, with a visual prune preview
+- **Integrity verification** — every chunk's SHA256 validated against its digest
+
+**Beyond a basic backup server**
+
+- **Cross-platform agent** — back up Linux, macOS, and Windows hosts (Windows uses VSS shadow-copy snapshots), Docker volumes, and run pre/post hooks for app-consistent dumps (pg_dump, mysqldump)
+- **Database-indexed reference-count GC** — garbage collection uses a SQLite refcount index, not filesystem access times, so there's no atime dependency or SSD/relatime assumption
+- **Self-healing verify** — corrupt chunks are detected and automatically re-fetched and repaired from a configured remote
+- **Immutable cloud offsite** — push a datastore to S3 / Backblaze B2 / Cloudflare R2 with Object-Lock retention, for ransomware-resistant write-once copies
+- **Datastore sync** — pull from or push to a remote EBS server; a raw-chunk reader lets encrypted datastores replicate without decryption
+- **Scheduled maintenance** — verify, prune-GC, and sync jobs on a cron schedule
+- **Zero-config alerting + missed-backup watchdog** — webhook / Gotify / SMTP; alerts when a backup group goes stale
+- **Operator UX** — datastore pre-flight guard, GC/restore/verify progress with ETA, removable-disk auto-run
+- **Web UI** — React dashboard for datastores, jobs, dedup stats, remotes, and everything above
 
 ## What you can back up
 
+- Any **Linux, macOS, or Windows host** — files + Docker volumes, via the cross-platform agent
 - KVM/QEMU virtual machines (disk images + config)
 - LXC containers
 - Docker volumes and Compose stacks (compose files, env, port mappings)
 - NAS configuration (SnapRAID, MergerFS, SMB/NFS shares)
 - System configuration
+
+
+EBS is a clean-room Go implementation, with its own chunk and index formats (content-addressed chunk store, `.fidx`/`.didx` indexes), and licensed AGPLv3.
+
+
+
+
+- A full web UI for remotes/sync, bandwidth limits, and prune scheduling
+- Progress bars and ETA on GC, restore, and verify
+- Visual prune/retention preview before you run it
+- Zero-config failure alerting and a missed-backup watchdog
+- Datastore pre-flight guard and removable-disk auto-run
+
+**Parity** (matched, not better): deduplication, client-side encryption, incremental backups, verify, prune/retention, scheduling.
+
 
 ## Environments
 
