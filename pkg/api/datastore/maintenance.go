@@ -1,0 +1,168 @@
+package datastore
+
+import (
+	"encoding/json"
+	"net/http"
+	"time"
+
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/cloud"
+	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/internal/syncengine"
+	"github.com/imogenlabs/eightly-backup-server/internal/tasks"
+)
+
+func (h *Handler) handleGC(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	c := h.mgr.Get(name)
+	if c == nil {
+		writeErr(w, http.StatusNotFound, "datastore not found")
+		return
+	}
+	t := tasks.Default.Start(name, "gc", time.Now())
+	result, err := bkp.RunGCWithProgress(c.Path, func(cur, total int, stage string) {
+		tasks.Default.Progress(t, cur, total, stage, time.Now())
+	})
+	tasks.Default.Finish(t, err, time.Now())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, result)
+}
+
+// handleCloudPush pushes the datastore to a configured S3/B2 cloud target with
+// Object-Lock immutability, tracked as a "cloud-push" task.
+func (h *Handler) handleCloudPush(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	c := h.mgr.Get(name)
+	if c == nil {
+		writeErr(w, http.StatusNotFound, "datastore not found")
+		return
+	}
+	tgt := h.cfgMgr.S3Targets.Get(r.URL.Query().Get("target"))
+	if tgt == nil {
+		writeErr(w, http.StatusBadRequest, "unknown cloud target — configure one in Configuration > Cloud Targets")
+		return
+	}
+	if tgt.SecretKey == "" {
+		writeErr(w, http.StatusBadRequest, "cloud target '"+tgt.Name+"' has no secret key configured")
+		return
+	}
+	ct := cloud.Target{
+		Endpoint: tgt.Endpoint, Bucket: tgt.Bucket, Region: tgt.Region,
+		AccessKeyID: tgt.AccessKeyID, SecretKey: tgt.SecretKey, Prefix: tgt.Prefix,
+		UseSSL: tgt.UseSSL, ObjectLockDays: tgt.ObjectLockDays,
+	}
+	t := tasks.Default.Start(name, "cloud-push", time.Now())
+	result, err := cloud.PushDatastore(r.Context(), c.Path, ct, func(cur, total int, stage string) {
+		tasks.Default.Progress(t, cur, total, stage, time.Now())
+	})
+	tasks.Default.Finish(t, err, time.Now())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeOK(w, result)
+}
+
+// handleTasks returns the live progress of GC/verify operations for a
+// datastore, so the UI can show a progress bar + ETA while a sync request runs.
+func (h *Handler) handleTasks(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	writeOK(w, tasks.Default.List(name))
+}
+
+func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	c := h.mgr.Get(name)
+	if c == nil {
+		writeErr(w, http.StatusNotFound, "datastore not found")
+		return
+	}
+	t := tasks.Default.Start(name, "verify", time.Now())
+	result, err := bkp.RunVerifyWithRepair(c.Path, h.repairSourceFor(name), func(cur, total int, stage string) {
+		tasks.Default.Progress(t, cur, total, stage, time.Now())
+	})
+	tasks.Default.Finish(t, err, time.Now())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, result)
+}
+
+// repairSourceFor builds a self-healing repair source from the datastore's first
+// sync job remote (a copy to re-fetch corrupt/missing chunks from), or nil if
+// none is configured.
+func (h *Handler) repairSourceFor(name string) bkp.RepairSource {
+	jm, err := ds.NewJobManager(name)
+	if err != nil {
+		return nil
+	}
+	for _, sj := range jm.SyncJobs.List() {
+		rem := h.cfgMgr.Remotes.Get(sj.Remote)
+		if rem != nil && rem.Token != "" {
+			client := syncengine.NewClient(rem.Host, rem.Port, rem.Token, rem.Fingerprint, 0)
+			return client.RepairSource(sj.RemoteDatastore)
+		}
+	}
+	return nil
+}
+
+func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	c := h.mgr.Get(name)
+	if c == nil {
+		writeErr(w, http.StatusNotFound, "datastore not found")
+		return
+	}
+	var req struct {
+		BackupType  string `json:"backup_type"`
+		BackupID    string `json:"backup_id"`
+		KeepLast    int    `json:"keep_last"`
+		KeepHourly  int    `json:"keep_hourly"`
+		KeepDaily   int    `json:"keep_daily"`
+		KeepWeekly  int    `json:"keep_weekly"`
+		KeepMonthly int    `json:"keep_monthly"`
+		KeepYearly  int    `json:"keep_yearly"`
+		DryRun      bool   `json:"dry_run"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if req.BackupType == "" || req.BackupID == "" {
+		writeErr(w, http.StatusBadRequest, "backup_type and backup_id are required")
+		return
+	}
+	policy := bkp.RetentionPolicy{
+		KeepLast:    req.KeepLast,
+		KeepHourly:  req.KeepHourly,
+		KeepDaily:   req.KeepDaily,
+		KeepWeekly:  req.KeepWeekly,
+		KeepMonthly: req.KeepMonthly,
+		KeepYearly:  req.KeepYearly,
+	}
+	result, err := bkp.RunPrune(c.Path, req.BackupType, req.BackupID, policy, req.DryRun)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, result)
+}
