@@ -19,6 +19,7 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/internal/shell"
 	"github.com/imogenlabs/eightly-backup-server/internal/watchdog"
 	pkgacl "github.com/imogenlabs/eightly-backup-server/pkg/api/acl"
+	pkgagents "github.com/imogenlabs/eightly-backup-server/pkg/api/agents"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 	pkgbackup "github.com/imogenlabs/eightly-backup-server/pkg/api/backup"
 	pkgcfg "github.com/imogenlabs/eightly-backup-server/pkg/api/config"
@@ -83,6 +84,9 @@ func main() {
 
 	aclHandler := pkgacl.NewHandler(cfgMgr)
 	aclHandler.RegisterRoutes(http.DefaultServeMux)
+
+	agentsHandler := pkgagents.NewHandler(cfgMgr)
+	agentsHandler.RegisterRoutes(http.DefaultServeMux)
 
 	sessionMgr := session.NewSessionManager(dsMgr)
 	backupHandler := pkgbackup.NewHandler(sessionMgr, dsMgr)

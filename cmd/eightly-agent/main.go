@@ -31,6 +31,7 @@ func main() {
 	ts := fs.String("ts", "", "snapshot timestamp to restore (default: latest)")
 	pre := fs.String("pre", "", "comma-separated pre-backup hook commands")
 	post := fs.String("post", "", "comma-separated post-backup hook commands")
+	out := fs.String("out", "", "file to write the issued API token to (enroll mode)")
 	snapshot := fs.Bool("snapshot", false, "take a point-in-time snapshot (VSS on Windows)")
 	var volumes stringList
 	fs.Var(&volumes, "volume", "docker volume to back up (repeatable)")
@@ -71,6 +72,23 @@ func main() {
 			log.Fatalf("restore failed: %v", err)
 		}
 		fmt.Printf("OK: restored %d files, %d bytes to %s\n", res.Files, res.BytesWritten, *dest)
+	case "enroll":
+		if *token == "" {
+			fmt.Fprintln(os.Stderr, "error: enroll needs -token (the enrollment token)")
+			os.Exit(2)
+		}
+		apiTok, err := agent.Enroll(cfg)
+		if err != nil {
+			log.Fatalf("enroll failed: %v", err)
+		}
+		if *out != "" {
+			if err := os.WriteFile(*out, []byte(apiTok+"\n"), 0o600); err != nil {
+				log.Fatalf("write token: %v", err)
+			}
+			fmt.Printf("OK: enrolled; API token written to %s (mode 0600)\n", *out)
+		} else {
+			fmt.Printf("OK: enrolled. Save this API token and pass it as -token for backup/restore:\n%s\n", apiTok)
+		}
 	default:
 		usage()
 	}

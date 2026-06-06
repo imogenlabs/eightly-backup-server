@@ -12,6 +12,7 @@ func NewTestManager(dir string) *Manager {
 	notif := &Store[Notification]{filePath: filepath.Join(dir, "notifications.json")}
 	notif.load()
 	tokens := &Store[APIToken]{filePath: filepath.Join(dir, "api-tokens.json")}
+	enrolltokens := &Store[EnrollToken]{filePath: filepath.Join(dir, "enroll-tokens.json")}
 	tokens.load()
 	perms := &Store[Permission]{filePath: filepath.Join(dir, "permissions.json")}
 	perms.load()
@@ -20,6 +21,7 @@ func NewTestManager(dir string) *Manager {
 		TrafficControl: tc,
 		Notifications:  notif,
 		APITokens:      tokens,
+		EnrollTokens:   enrolltokens,
 		Permissions:    perms,
 	}
 }

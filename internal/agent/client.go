@@ -237,3 +237,18 @@ func (c *client) GetChunk(datastore, digest string) ([]byte, error) {
 	defer resp.Body.Close()
 	return io.ReadAll(resp.Body)
 }
+
+// enroll exchanges a single-use enrollment token for a per-agent API token via
+// the public /api/agents/enroll endpoint (no Authorization header needed).
+func (c *client) enroll(enrollToken, agentName string) (string, error) {
+	var out struct {
+		Token string `json:"token"`
+	}
+	if err := c.postJSON("/api/agents/enroll", map[string]string{"token": enrollToken, "agent": agentName}, &out); err != nil {
+		return "", err
+	}
+	if out.Token == "" {
+		return "", fmt.Errorf("server returned no token")
+	}
+	return out.Token, nil
+}
