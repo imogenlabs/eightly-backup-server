@@ -106,6 +106,14 @@ func PushDatastore(ctx context.Context, localPath string, t Target, onProgress f
 		}
 		return nil, fmt.Errorf("bucket %q not found", t.Bucket)
 	}
+	// If immutability is requested, fail fast with a clear message when the
+	// bucket can't honor it (Object Lock must be enabled at bucket creation),
+	// rather than letting every chunk PUT fail cryptically mid-run.
+	if t.ObjectLockDays > 0 {
+		if lock, _, _, _, lerr := c.GetObjectLockConfig(ctx, t.Bucket); lerr != nil || lock != "Enabled" {
+			return nil, fmt.Errorf("bucket %q does not have Object Lock enabled (required for immutable backups) — use an Object-Lock-enabled bucket or set object lock days to 0", t.Bucket)
+		}
+	}
 
 	groups, err := ds.ListContent(localPath)
 	if err != nil {
