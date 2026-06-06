@@ -11,21 +11,35 @@ import (
 )
 
 type VerifyResult struct {
-	SnapshotsChecked int      `json:"snapshots_checked"`
-	ChunksVerified   int      `json:"chunks_verified"`
-	ChunksOK         int      `json:"chunks_ok"`
-	ChunksMissing    int      `json:"chunks_missing"`
-	ChunksCorrupt    int      `json:"chunks_corrupt"`
-	Errors           []string `json:"errors"`
+	SnapshotsChecked   int      `json:"snapshots_checked"`
+	ChunksVerified     int      `json:"chunks_verified"`
+	ChunksOK           int      `json:"chunks_ok"`
+	ChunksMissing      int      `json:"chunks_missing"`
+	ChunksCorrupt      int      `json:"chunks_corrupt"`
+	ChunksRepaired     int      `json:"chunks_repaired"`
+	ChunksUnrepairable int      `json:"chunks_unrepairable"`
+	Errors             []string `json:"errors"`
+}
+
+// RepairSource fetches a chunk's raw on-disk bytes from another copy (a remote
+// EBS or cloud), so verify can self-heal a missing/corrupt chunk instead of
+// letting it poison every backup that references it.
+type RepairSource interface {
+	FetchChunk(digest string) ([]byte, error)
 }
 
 func RunVerify(datastorePath string) (*VerifyResult, error) {
 	return RunVerifyWithProgress(datastorePath, nil)
 }
 
-// RunVerifyWithProgress is RunVerify with a progress reporter (current, total,
-// stage). onProgress may be nil.
+// RunVerifyWithProgress verifies without self-healing (repair source nil).
 func RunVerifyWithProgress(datastorePath string, onProgress func(cur, total int, stage string)) (*VerifyResult, error) {
+	return RunVerifyWithRepair(datastorePath, nil, onProgress)
+}
+
+// RunVerifyWithRepair verifies every snapshot and, when a repair source is
+// given, auto re-fetches any missing/corrupt chunk from it (self-healing).
+func RunVerifyWithRepair(datastorePath string, repair RepairSource, onProgress func(cur, total int, stage string)) (*VerifyResult, error) {
 	report := func(cur, total int, stage string) {
 		if onProgress != nil {
 			onProgress(cur, total, stage)
@@ -41,7 +55,6 @@ func RunVerifyWithProgress(datastorePath string, onProgress func(cur, total int,
 	result := &VerifyResult{}
 	verifiedChunks := make(map[string]bool)
 
-	// Collect snapshot paths first so progress is determinate.
 	var snapPaths []string
 	for _, typeName := range []string{"vm", "ct", "host"} {
 		typePath := filepath.Join(datastorePath, typeName)
@@ -69,23 +82,36 @@ func RunVerifyWithProgress(datastorePath string, onProgress func(cur, total int,
 	total := len(snapPaths)
 	report(0, total, "verifying snapshots")
 	for i, snapPath := range snapPaths {
-		verifySnapshot(snapPath, cs, result, verifiedChunks)
+		verifySnapshot(snapPath, cs, result, verifiedChunks, repair)
 		result.SnapshotsChecked++
 		report(i+1, total, "verifying snapshots")
 	}
 
-	log.Printf("[verify] complete: %d snapshots, %d chunks verified (%d ok, %d missing, %d corrupt, %d errors)",
-		result.SnapshotsChecked, result.ChunksVerified,
-		result.ChunksOK, result.ChunksMissing, result.ChunksCorrupt, len(result.Errors))
+	log.Printf("[verify] complete: %d snapshots, %d verified (%d ok, %d missing, %d corrupt, %d repaired, %d unrepairable, %d errors)",
+		result.SnapshotsChecked, result.ChunksVerified, result.ChunksOK, result.ChunksMissing,
+		result.ChunksCorrupt, result.ChunksRepaired, result.ChunksUnrepairable, len(result.Errors))
 	return result, nil
 }
 
-func verifySnapshot(snapPath string, cs *ChunkStore, result *VerifyResult, verified map[string]bool) {
+// checkChunk confirms a chunk is intact. Encrypted chunks can't be decrypt-
+// verified without the key, so presence is the strongest available check.
+func checkChunk(cs *ChunkStore, digest string, encrypted bool) error {
+	if encrypted {
+		if !cs.HasChunk(digest) {
+			return os.ErrNotExist
+		}
+		return nil
+	}
+	return cs.VerifyChunk(digest)
+}
+
+func verifySnapshot(snapPath string, cs *ChunkStore, result *VerifyResult, verified map[string]bool, repair RepairSource) {
 	manifest, err := ReadManifest(snapPath)
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("read manifest %s: %v", snapPath, err))
 		return
 	}
+	encrypted := manifest.Encrypted
 
 	for _, mf := range manifest.Files {
 		filePath := filepath.Join(snapPath, mf.Filename)
@@ -98,41 +124,75 @@ func verifySnapshot(snapPath string, cs *ChunkStore, result *VerifyResult, verif
 
 		if mf.CSum != "" {
 			h := sha256.Sum256(data)
-			actualSum := hex.EncodeToString(h[:])
-			if actualSum != mf.CSum {
+			if actualSum := hex.EncodeToString(h[:]); actualSum != mf.CSum {
 				result.Errors = append(result.Errors,
 					fmt.Sprintf("checksum mismatch %s: expected %s, got %s", mf.Filename, mf.CSum[:12], actualSum[:12]))
 			}
 		}
 
 		name := strings.ToLower(mf.Filename)
-		if strings.HasSuffix(name, ".fidx") || strings.HasSuffix(name, ".didx") {
-			digests, derr := digestsFromIndexFile(filePath)
-			if derr != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("read index %s: %v", mf.Filename, derr))
+		if !strings.HasSuffix(name, ".fidx") && !strings.HasSuffix(name, ".didx") {
+			continue
+		}
+		digests, derr := digestsFromIndexFile(filePath)
+		if derr != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("read index %s: %v", mf.Filename, derr))
+			continue
+		}
+		for _, dig := range digests {
+			if verified[dig] {
+				result.ChunksVerified++
+				result.ChunksOK++
 				continue
 			}
-			for _, dig := range digests {
-				if verified[dig] {
-					result.ChunksVerified++
-					result.ChunksOK++
-					continue
-				}
-				result.ChunksVerified++
-				err := cs.VerifyChunk(dig)
-				if err != nil {
-					if os.IsNotExist(err) {
-						result.ChunksMissing++
-						result.Errors = append(result.Errors, fmt.Sprintf("missing chunk %s", dig[:12]))
-					} else {
-						result.ChunksCorrupt++
-						result.Errors = append(result.Errors, fmt.Sprintf("corrupt chunk %s: %v", dig[:12], err))
-					}
-				} else {
-					result.ChunksOK++
-					verified[dig] = true
-				}
+			result.ChunksVerified++
+			cerr := checkChunk(cs, dig, encrypted)
+			if cerr == nil {
+				result.ChunksOK++
+				verified[dig] = true
+				continue
+			}
+			missing := os.IsNotExist(cerr)
+
+			// Self-heal: re-fetch the chunk's bytes from the repair source.
+			if repair != nil && tryRepair(cs, dig, encrypted, repair) {
+				result.ChunksRepaired++
+				result.ChunksOK++
+				verified[dig] = true
+				log.Printf("[verify] repaired chunk %s from remote", dig[:12])
+				continue
+			}
+
+			if missing {
+				result.ChunksMissing++
+			} else {
+				result.ChunksCorrupt++
+			}
+			if repair != nil {
+				result.ChunksUnrepairable++
+				result.Errors = append(result.Errors, fmt.Sprintf("unrepairable chunk %s: %v", dig[:12], cerr))
+			} else if missing {
+				result.Errors = append(result.Errors, fmt.Sprintf("missing chunk %s", dig[:12]))
+			} else {
+				result.Errors = append(result.Errors, fmt.Sprintf("corrupt chunk %s: %v", dig[:12], cerr))
 			}
 		}
 	}
+}
+
+// tryRepair fetches the chunk from the repair source and replaces the local
+// copy, returning true if the chunk is intact afterward. A corrupt local file
+// is removed first so PutChunkRaw actually overwrites it.
+func tryRepair(cs *ChunkStore, digest string, encrypted bool, repair RepairSource) bool {
+	data, err := repair.FetchChunk(digest)
+	if err != nil {
+		log.Printf("[verify] repair fetch %s failed: %v", digest[:12], err)
+		return false
+	}
+	_ = cs.DeleteChunk(digest) // ignore: may not exist (missing chunk)
+	if _, err := cs.PutChunkRaw(digest, data); err != nil {
+		log.Printf("[verify] repair store %s failed: %v", digest[:12], err)
+		return false
+	}
+	return checkChunk(cs, digest, encrypted) == nil
 }

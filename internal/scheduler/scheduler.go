@@ -6,6 +6,7 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/internal/notify"
 	"github.com/imogenlabs/eightly-backup-server/internal/syncengine"
 	"github.com/imogenlabs/eightly-backup-server/internal/tasks"
 )
@@ -152,12 +154,50 @@ func scheduleInterval(schedule string) time.Duration {
 
 func (s *Scheduler) runVerify(store ds.Config) {
 	t := tasks.Default.Start(store.Name, "verify", time.Now())
-	_, err := bkp.RunVerifyWithProgress(store.Path, func(cur, total int, stage string) {
+	res, err := bkp.RunVerifyWithRepair(store.Path, s.repairSourceFor(store.Name), func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
 	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
 		log.Printf("[scheduler] %s: verify failed: %v", store.Name, err)
+		return
+	}
+	if res.ChunksRepaired > 0 {
+		log.Printf("[scheduler] %s: verify self-healed %d chunk(s)", store.Name, res.ChunksRepaired)
+	}
+	if res.ChunksUnrepairable > 0 {
+		s.alert(fmt.Sprintf("Verify found unrepairable chunks: %s", store.Name),
+			fmt.Sprintf("Datastore %q has %d chunk(s) that are missing/corrupt and could not be repaired from a remote. %d were self-healed.",
+				store.Name, res.ChunksUnrepairable, res.ChunksRepaired))
+	}
+}
+
+// repairSourceFor builds a self-healing repair source from the datastore's first
+// sync job remote, or nil if none is configured.
+func (s *Scheduler) repairSourceFor(name string) bkp.RepairSource {
+	jm, err := ds.NewJobManager(name)
+	if err != nil {
+		return nil
+	}
+	for _, sj := range jm.SyncJobs.List() {
+		rem := s.cfgMgr.Remotes.Get(sj.Remote)
+		if rem != nil && rem.Token != "" {
+			client := syncengine.NewClient(rem.Host, rem.Port, rem.Token, rem.Fingerprint, 0)
+			return client.RepairSource(sj.RemoteDatastore)
+		}
+	}
+	return nil
+}
+
+// alert sends a notification to every enabled target (best-effort).
+func (s *Scheduler) alert(subject, body string) {
+	for _, n := range s.cfgMgr.Notifications.List() {
+		if !n.Enabled {
+			continue
+		}
+		if err := notify.Send(n.Type, n.Endpoint, subject, body); err != nil {
+			log.Printf("[scheduler] alert to %q failed: %v", n.Name, err)
+		}
 	}
 }
 
