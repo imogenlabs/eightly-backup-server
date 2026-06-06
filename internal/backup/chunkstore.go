@@ -77,6 +77,29 @@ func (cs *ChunkStore) HasChunk(hexDigest string) bool {
 	return err == nil
 }
 
+// writeChunkFile writes data to a fresh file at path, fsyncs it to durable
+// storage, and closes it, returning the first error from write, fsync, or close.
+// The Close() error is checked deliberately: a discarded close can hide a failed
+// flush and let a truncated/corrupt chunk be renamed into the store (CWE-252).
+func writeChunkFile(path string, data []byte) (retErr error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		return fmt.Errorf("create tmp: %w", err)
+	}
+	defer func() {
+		if cerr := f.Close(); retErr == nil && cerr != nil {
+			retErr = fmt.Errorf("close chunk: %w", cerr)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		return fmt.Errorf("write chunk: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("fsync chunk: %w", err)
+	}
+	return nil
+}
+
 func (cs *ChunkStore) PutChunk(hexDigest string, data []byte) (bool, error) {
 	if cs.HasChunk(hexDigest) {
 		return true, nil
@@ -102,21 +125,10 @@ func (cs *ChunkStore) PutChunk(hexDigest string, data []byte) (bool, error) {
 
 	// Race-safe: unique tmp name per writer
 	tmp := p + ".tmp." + randomSuffix()
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
-	if err != nil {
-		return false, fmt.Errorf("create tmp: %w", err)
-	}
-	if _, err := f.Write(compressed); err != nil {
-		f.Close()
+	if err := writeChunkFile(tmp, compressed); err != nil {
 		os.Remove(tmp)
-		return false, fmt.Errorf("write chunk: %w", err)
+		return false, err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return false, fmt.Errorf("fsync chunk: %w", err)
-	}
-	f.Close()
 
 	if err := os.Rename(tmp, p); err != nil {
 		// Another writer may have placed it between HasChunk and now
@@ -143,21 +155,10 @@ func (cs *ChunkStore) PutChunkRaw(hexDigest string, compressedData []byte) (bool
 	}
 
 	tmp := p + ".tmp." + randomSuffix()
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
-	if err != nil {
-		return false, fmt.Errorf("create tmp: %w", err)
-	}
-	if _, err := f.Write(compressedData); err != nil {
-		f.Close()
+	if err := writeChunkFile(tmp, compressedData); err != nil {
 		os.Remove(tmp)
-		return false, fmt.Errorf("write chunk: %w", err)
+		return false, err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return false, fmt.Errorf("fsync chunk: %w", err)
-	}
-	f.Close()
 
 	if err := os.Rename(tmp, p); err != nil {
 		os.Remove(tmp)
@@ -204,21 +205,10 @@ func (cs *ChunkStore) PutChunkEncrypted(hexDigest string, encryptedData []byte) 
 	}
 
 	tmp := p + ".tmp." + randomSuffix()
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
-	if err != nil {
-		return false, fmt.Errorf("create tmp: %w", err)
-	}
-	if _, err := f.Write(encryptedData); err != nil {
-		f.Close()
+	if err := writeChunkFile(tmp, encryptedData); err != nil {
 		os.Remove(tmp)
-		return false, fmt.Errorf("write chunk: %w", err)
+		return false, err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return false, fmt.Errorf("fsync chunk: %w", err)
-	}
-	f.Close()
 
 	if err := os.Rename(tmp, p); err != nil {
 		os.Remove(tmp)
