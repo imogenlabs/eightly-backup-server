@@ -1,7 +1,7 @@
-// Command eightly-agent is the cross-platform Eight.ly backup agent CLI.
+// Command ebs-agent is the cross-platform Eight.ly backup agent CLI.
 //
-//	eightly-agent backup  -server HOST -token TOK -datastore DS [-id NAME] [PATH...]
-//	eightly-agent restore -server HOST -token TOK -datastore DS [-id NAME] -dest DIR [-ts TIMESTAMP]
+//	ebs-agent backup  -server HOST -token TOK -datastore DS [-id NAME] [PATH...]
+//	ebs-agent restore -server HOST -token TOK -datastore DS [-id NAME] -dest DIR [-ts TIMESTAMP]
 package main
 
 import (
@@ -117,6 +117,6 @@ func splitHooks(s string) []string {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage:\n  eightly-agent backup  -server HOST -token TOK -datastore DS [-id NAME] [-pre CMD] [-post CMD] PATH...\n  eightly-agent restore -server HOST -token TOK -datastore DS [-id NAME] -dest DIR [-ts TS]")
+	fmt.Fprintln(os.Stderr, "usage:\n  ebs-agent backup  -server HOST -token TOK -datastore DS [-id NAME] [-pre CMD] [-post CMD] PATH...\n  ebs-agent restore -server HOST -token TOK -datastore DS [-id NAME] -dest DIR [-ts TS]")
 	os.Exit(2)
 }
