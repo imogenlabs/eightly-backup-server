@@ -98,7 +98,9 @@ export default function SummaryTab({ name }: { name: string }) {
         setResult(`Removed ${data.data.chunks_removed} chunk${data.data.chunks_removed === 1 ? '' : 's'}, freed ${data.data.bytes_freed_human}.`);
       } else if (type === 'verify' && data.data) {
         const v = data.data;
-        setResult(`Checked ${v.snapshots_checked} snapshot${v.snapshots_checked === 1 ? '' : 's'}, ${v.chunks_ok} chunks OK, ${v.chunks_missing} missing, ${v.chunks_corrupt} corrupt.`);
+        const repaired = (v.chunks_repaired ?? 0) > 0 ? `, ${v.chunks_repaired} repaired` : '';
+        const unrep = (v.chunks_unrepairable ?? 0) > 0 ? `, ${v.chunks_unrepairable} unrepairable` : '';
+        setResult(`Checked ${v.snapshots_checked} snapshot${v.snapshots_checked === 1 ? '' : 's'}, ${v.chunks_ok} chunks OK, ${v.chunks_missing} missing, ${v.chunks_corrupt} corrupt${repaired}${unrep}.`);
       }
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : `${type} failed`);

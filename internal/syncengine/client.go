@@ -83,6 +83,21 @@ func normalizeFingerprint(fp string) string {
 	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(fp), ":", ""))
 }
 
+// RepairSource adapts the client to backup.RepairSource for self-healing verify:
+// it fetches a chunk's raw bytes from remoteDatastore on the remote.
+func (c *Client) RepairSource(remoteDatastore string) bkp.RepairSource {
+	return &repairSource{client: c, ds: remoteDatastore}
+}
+
+type repairSource struct {
+	client *Client
+	ds     string
+}
+
+func (r *repairSource) FetchChunk(digest string) ([]byte, error) {
+	return r.client.GetChunkRaw(r.ds, digest)
+}
+
 // throttle wraps a response body with the run-wide bandwidth limiter when one
 // is configured, so large chunk/file transfers honor the per-job cap.
 func (c *Client) throttle(r io.Reader) io.Reader {

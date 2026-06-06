@@ -67,6 +67,13 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		if err := cs.Init(); err != nil {
 			log.Printf("[datastore] chunk store init failed for %s: %v", c.Name, err)
 		}
+		// Verify-on-by-default: provision a daily verify job so the scheduler
+		// runs self-healing verify without the user having to configure one.
+		if jm, jerr := ds.NewJobManager(c.Name); jerr == nil {
+			if _, cerr := jm.VerifyJobs.Create(ds.VerifyJob{Name: "default", Schedule: "daily", Comment: "auto-created"}); cerr != nil {
+				log.Printf("[datastore] default verify job for %s: %v", c.Name, cerr)
+			}
+		}
 		writeOK(w, c)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -526,7 +533,7 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request, name stri
 		return
 	}
 	t := tasks.Default.Start(name, "verify", time.Now())
-	result, err := bkp.RunVerifyWithProgress(c.Path, func(cur, total int, stage string) {
+	result, err := bkp.RunVerifyWithRepair(c.Path, h.repairSourceFor(name), func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
 	tasks.Default.Finish(t, err, time.Now())
@@ -535,6 +542,24 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request, name stri
 		return
 	}
 	writeOK(w, result)
+}
+
+// repairSourceFor builds a self-healing repair source from the datastore's first
+// sync job remote (a copy to re-fetch corrupt/missing chunks from), or nil if
+// none is configured.
+func (h *Handler) repairSourceFor(name string) bkp.RepairSource {
+	jm, err := ds.NewJobManager(name)
+	if err != nil {
+		return nil
+	}
+	for _, sj := range jm.SyncJobs.List() {
+		rem := h.cfgMgr.Remotes.Get(sj.Remote)
+		if rem != nil && rem.Token != "" {
+			client := syncengine.NewClient(rem.Host, rem.Port, rem.Token, rem.Fingerprint, 0)
+			return client.RepairSource(sj.RemoteDatastore)
+		}
+	}
+	return nil
 }
 
 func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name string) {
