@@ -18,7 +18,14 @@ interface VerifyJob {
   name: string;
   schedule: string;
   outdated_after: string;
+  next_run: string;
   comment: string;
+}
+
+function formatNextRun(s: string): string {
+  if (!s) return '—';
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? s : d.toLocaleString();
 }
 
 const emptyForm = {
@@ -85,7 +92,7 @@ export default function VerifyJobsTab({ name }: { name: string }) {
           <CardTitle className="text-sm">Verify Jobs</CardTitle>
         </CardHeader>
         <CardContent>
-          {loading ? <SkeletonTable cols={5} /> : (
+          {loading ? <SkeletonTable cols={6} /> : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
@@ -93,6 +100,7 @@ export default function VerifyJobsTab({ name }: { name: string }) {
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Name</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Schedule</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Outdated After</th>
+                  <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Next Run</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Comment</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground w-20">Actions</th>
                 </tr>
@@ -103,6 +111,7 @@ export default function VerifyJobsTab({ name }: { name: string }) {
                     <td className="py-2 px-3 text-foreground font-mono">{job.name}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.schedule}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.outdated_after}</td>
+                    <td className="py-2 px-3 text-xs text-muted-foreground">{formatNextRun(job.next_run)}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.comment || '--'}</td>
                     <td className="py-2 px-3">
                       <Button
@@ -119,7 +128,7 @@ export default function VerifyJobsTab({ name }: { name: string }) {
                 ))}
                 {jobs.length === 0 && (
                   <tr>
-                    <td colSpan={5} className="py-8 text-center text-sm text-muted-foreground">
+                    <td colSpan={6} className="py-8 text-center text-sm text-muted-foreground">
                       No verify jobs configured.
                     </td>
                   </tr>

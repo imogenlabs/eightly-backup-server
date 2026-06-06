@@ -1,18 +1,23 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
-	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/session"
 	cfgstore "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/internal/mountwatch"
 	"github.com/imogenlabs/eightly-backup-server/internal/platform"
+	"github.com/imogenlabs/eightly-backup-server/internal/scheduler"
 	"github.com/imogenlabs/eightly-backup-server/internal/shell"
+	"github.com/imogenlabs/eightly-backup-server/internal/watchdog"
 	pkgacl "github.com/imogenlabs/eightly-backup-server/pkg/api/acl"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 	pkgbackup "github.com/imogenlabs/eightly-backup-server/pkg/api/backup"
@@ -51,16 +56,35 @@ func main() {
 	if err != nil {
 		log.Fatalf("config manager init failed: %v", err)
 	}
+
+	// Allow programmatic/inter-server access via "Authorization: Bearer <token>"
+	// using the hashed API tokens, alongside the cookie session.
+	authService.TokenVerifier = func(bearer string) (string, bool) {
+		return cfgMgr.VerifyAPIToken(bearer, time.Now())
+	}
+
 	dsHandler := pkgds.NewHandler(dsMgr, cfgMgr)
 	dsHandler.RegisterRoutes(http.DefaultServeMux)
 
 	cfgHandler := pkgcfg.NewHandler(cfgMgr)
 	cfgHandler.RegisterRoutes(http.DefaultServeMux)
 
+	// Stale-backup watchdog: alert configured targets when a group misses its
+	// expected backup window (a failed/missed backup shows up as a stale group).
+	go watchdog.New(dsMgr, cfgMgr).Start(context.Background())
+
+	// Removable-disk watcher: run pending verify/prune/GC jobs when a rotation
+	// disk is reconnected, and alert when one hasn't been seen in a while.
+	go mountwatch.New(dsMgr, cfgMgr).Start(context.Background())
+
+	// Job scheduler: run verify/prune-GC/sync jobs when their configured
+	// schedule (hourly/daily/weekly/monthly) comes due.
+	go scheduler.New(dsMgr, cfgMgr).Start(context.Background())
+
 	aclHandler := pkgacl.NewHandler(cfgMgr)
 	aclHandler.RegisterRoutes(http.DefaultServeMux)
 
-	sessionMgr := bkp.NewSessionManager(dsMgr)
+	sessionMgr := session.NewSessionManager(dsMgr)
 	backupHandler := pkgbackup.NewHandler(sessionMgr, dsMgr)
 	backupHandler.RegisterRoutes(http.DefaultServeMux)
 

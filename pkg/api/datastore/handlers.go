@@ -8,8 +8,11 @@ import (
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/cloud"
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/internal/syncengine"
+	"github.com/imogenlabs/eightly-backup-server/internal/tasks"
 )
 
 type Handler struct {
@@ -23,7 +26,23 @@ func NewHandler(mgr *ds.Manager, cfgMgr *cfg.Manager) *Handler {
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/datastores", h.handleList)
+	mux.HandleFunc("/api/datastores/probe", h.handleProbe)
 	mux.HandleFunc("/api/datastores/", h.handleRouter)
+}
+
+// handleProbe inspects a prospective datastore path and returns storage
+// warnings (network share, HDD, low space) before the user commits.
+func (h *Handler) handleProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
+	path := r.URL.Query().Get("path")
+	if path == "" {
+		writeErr(w, http.StatusBadRequest, "path is required")
+		return
+	}
+	writeOK(w, ds.Probe(path))
 }
 
 func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
@@ -48,6 +67,13 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		cs := bkp.NewChunkStore(c.Path)
 		if err := cs.Init(); err != nil {
 			log.Printf("[datastore] chunk store init failed for %s: %v", c.Name, err)
+		}
+		// Verify-on-by-default: provision a daily verify job so the scheduler
+		// runs self-healing verify without the user having to configure one.
+		if jm, jerr := ds.NewJobManager(c.Name); jerr == nil {
+			if _, cerr := jm.VerifyJobs.Create(ds.VerifyJob{Name: "default", Schedule: "daily", Comment: "auto-created"}); cerr != nil {
+				log.Printf("[datastore] default verify job for %s: %v", c.Name, cerr)
+			}
 		}
 		writeOK(w, c)
 	default:
@@ -88,6 +114,10 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 		h.handleGC(w, r, name)
 	case "verify":
 		h.handleVerify(w, r, name)
+	case "tasks":
+		h.handleTasks(w, r, name)
+	case "cloud-push":
+		h.handleCloudPush(w, r, name)
 	case "prune":
 		h.handlePrune(w, r, name)
 	case "prune-gc":
@@ -209,6 +239,17 @@ func (h *Handler) handleSyncJobs(w http.ResponseWriter, r *http.Request, dsName,
 		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
+
+	// /sync-jobs/{jobName}/run — trigger an immediate sync.
+	if parts := strings.SplitN(jobName, "/", 2); len(parts) == 2 && parts[1] == "run" {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		h.runSyncJob(w, *c, parts[0])
+		return
+	}
+
 	jm, err := ds.NewJobManager(dsName)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -230,6 +271,23 @@ func (h *Handler) handleSyncJobs(w http.ResponseWriter, r *http.Request, dsName,
 			return
 		}
 		writeOK(w, created)
+	case http.MethodPut:
+		if jobName == "" {
+			writeErr(w, http.StatusBadRequest, "job name required")
+			return
+		}
+		var job ds.SyncJob
+		if err := json.NewDecoder(r.Body).Decode(&job); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		job.Name = jobName
+		updated, err := jm.SyncJobs.Update(jobName, job)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeOK(w, updated)
 	case http.MethodDelete:
 		if jobName == "" {
 			writeErr(w, http.StatusBadRequest, "job name required")
@@ -243,6 +301,65 @@ func (h *Handler) handleSyncJobs(w http.ResponseWriter, r *http.Request, dsName,
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+// runSyncJob resolves the job's remote, builds a token-authed + fingerprint-
+// pinned client, and pulls missing snapshots into the local datastore. Progress
+// is tracked as a "sync" task; the synchronous response carries the result.
+func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string) {
+	jm, err := ds.NewJobManager(c.Name)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var job *ds.SyncJob
+	for _, j := range jm.SyncJobs.List() {
+		if j.Name == jobName {
+			jc := j
+			job = &jc
+			break
+		}
+	}
+	if job == nil {
+		writeErr(w, http.StatusNotFound, "sync job not found")
+		return
+	}
+	remote := h.cfgMgr.Remotes.Get(job.Remote)
+	if remote == nil {
+		writeErr(w, http.StatusBadRequest, "sync job references remote '"+job.Remote+"', which is not configured")
+		return
+	}
+	if remote.Token == "" {
+		writeErr(w, http.StatusBadRequest, "remote '"+remote.Name+"' has no API token — add one in Configuration > Remotes before syncing")
+		return
+	}
+
+	client := syncengine.NewClient(remote.Host, remote.Port, remote.Token, remote.Fingerprint, syncengine.ParseRate(job.BandwidthLimit))
+	t := tasks.Default.Start(c.Name, "sync", time.Now())
+	progress := func(cur, total int, stage string) {
+		tasks.Default.Progress(t, cur, total, stage, time.Now())
+	}
+	var result interface{}
+	if job.Direction == "push" {
+		result, err = syncengine.RunPush(c.Path, client, job.RemoteDatastore, progress)
+	} else {
+		result, err = syncengine.RunSync(c.Path, client, job.RemoteDatastore, progress)
+	}
+	tasks.Default.Finish(t, err, time.Now())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	// TOFU enrollment: record the remote's fingerprint on first successful sync.
+	if remote.Fingerprint == "" && client.Fingerprint != "" {
+		updated := *remote
+		updated.Fingerprint = client.Fingerprint
+		if _, uerr := h.cfgMgr.Remotes.Update(remote.Name, updated); uerr != nil {
+			log.Printf("[sync] failed to record fingerprint for remote %s: %v", remote.Name, uerr)
+		}
+	}
+	writeOK(w, result)
 }
 
 func (h *Handler) handleVerifyJobs(w http.ResponseWriter, r *http.Request, dsName, jobName string) {
@@ -296,10 +413,11 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request, name str
 
 	switch r.Method {
 	case http.MethodGet:
-		writeOK(w, c)
+		writeOK(w, optionsResponse(*c))
 	case http.MethodPut:
 		var req struct {
-			Comment string `json:"comment"`
+			Comment   string `json:"comment"`
+			Removable *bool  `json:"removable"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
@@ -310,9 +428,30 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request, name str
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeOK(w, updated)
+		if req.Removable != nil {
+			updated, err = h.mgr.SetRemovable(name, *req.Removable)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		writeOK(w, optionsResponse(*updated))
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+// optionsResponse augments the stored config with the live mount state, so the
+// UI can show whether a removable disk is currently connected.
+func optionsResponse(c ds.Config) map[string]interface{} {
+	return map[string]interface{}{
+		"name":       c.Name,
+		"path":       c.Path,
+		"comment":    c.Comment,
+		"created_at": c.CreatedAt,
+		"removable":  c.Removable,
+		"last_seen":  c.LastSeen,
+		"mounted":    ds.IsMountpoint(c.Path),
 	}
 }
 
@@ -364,12 +503,64 @@ func (h *Handler) handleGC(w http.ResponseWriter, r *http.Request, name string) 
 		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
-	result, err := bkp.RunGC(c.Path)
+	t := tasks.Default.Start(name, "gc", time.Now())
+	result, err := bkp.RunGCWithProgress(c.Path, func(cur, total int, stage string) {
+		tasks.Default.Progress(t, cur, total, stage, time.Now())
+	})
+	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeOK(w, result)
+}
+
+// handleCloudPush pushes the datastore to a configured S3/B2 cloud target with
+// Object-Lock immutability, tracked as a "cloud-push" task.
+func (h *Handler) handleCloudPush(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	c := h.mgr.Get(name)
+	if c == nil {
+		writeErr(w, http.StatusNotFound, "datastore not found")
+		return
+	}
+	tgt := h.cfgMgr.S3Targets.Get(r.URL.Query().Get("target"))
+	if tgt == nil {
+		writeErr(w, http.StatusBadRequest, "unknown cloud target — configure one in Configuration > Cloud Targets")
+		return
+	}
+	if tgt.SecretKey == "" {
+		writeErr(w, http.StatusBadRequest, "cloud target '"+tgt.Name+"' has no secret key configured")
+		return
+	}
+	ct := cloud.Target{
+		Endpoint: tgt.Endpoint, Bucket: tgt.Bucket, Region: tgt.Region,
+		AccessKeyID: tgt.AccessKeyID, SecretKey: tgt.SecretKey, Prefix: tgt.Prefix,
+		UseSSL: tgt.UseSSL, ObjectLockDays: tgt.ObjectLockDays,
+	}
+	t := tasks.Default.Start(name, "cloud-push", time.Now())
+	result, err := cloud.PushDatastore(r.Context(), c.Path, ct, func(cur, total int, stage string) {
+		tasks.Default.Progress(t, cur, total, stage, time.Now())
+	})
+	tasks.Default.Finish(t, err, time.Now())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeOK(w, result)
+}
+
+// handleTasks returns the live progress of GC/verify operations for a
+// datastore, so the UI can show a progress bar + ETA while a sync request runs.
+func (h *Handler) handleTasks(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	writeOK(w, tasks.Default.List(name))
 }
 
 func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request, name string) {
@@ -382,12 +573,34 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request, name stri
 		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
-	result, err := bkp.RunVerify(c.Path)
+	t := tasks.Default.Start(name, "verify", time.Now())
+	result, err := bkp.RunVerifyWithRepair(c.Path, h.repairSourceFor(name), func(cur, total int, stage string) {
+		tasks.Default.Progress(t, cur, total, stage, time.Now())
+	})
+	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeOK(w, result)
+}
+
+// repairSourceFor builds a self-healing repair source from the datastore's first
+// sync job remote (a copy to re-fetch corrupt/missing chunks from), or nil if
+// none is configured.
+func (h *Handler) repairSourceFor(name string) bkp.RepairSource {
+	jm, err := ds.NewJobManager(name)
+	if err != nil {
+		return nil
+	}
+	for _, sj := range jm.SyncJobs.List() {
+		rem := h.cfgMgr.Remotes.Get(sj.Remote)
+		if rem != nil && rem.Token != "" {
+			client := syncengine.NewClient(rem.Host, rem.Port, rem.Token, rem.Fingerprint, 0)
+			return client.RepairSource(sj.RemoteDatastore)
+		}
+	}
+	return nil
 }
 
 func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name string) {
@@ -409,6 +622,7 @@ func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name strin
 		KeepWeekly  int    `json:"keep_weekly"`
 		KeepMonthly int    `json:"keep_monthly"`
 		KeepYearly  int    `json:"keep_yearly"`
+		DryRun      bool   `json:"dry_run"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
@@ -426,7 +640,7 @@ func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name strin
 		KeepMonthly: req.KeepMonthly,
 		KeepYearly:  req.KeepYearly,
 	}
-	result, err := bkp.RunPrune(c.Path, req.BackupType, req.BackupID, policy)
+	result, err := bkp.RunPrune(c.Path, req.BackupType, req.BackupID, policy, req.DryRun)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

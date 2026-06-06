@@ -7,6 +7,7 @@ import (
 	"time"
 
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
 
 type Handler struct {
@@ -29,7 +30,12 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 func (h *Handler) handleTokensList(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		writeOK(w, h.mgr.APITokens.List())
+		// Never expose stored hashes over the API.
+		tokens := h.mgr.APITokens.List()
+		for i := range tokens {
+			tokens[i].SecretHash = ""
+		}
+		writeOK(w, tokens)
 	case http.MethodPost:
 		var req cfg.APIToken
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -40,12 +46,32 @@ func (h *Handler) handleTokensList(w http.ResponseWriter, r *http.Request) {
 		if req.TokenID == "" {
 			req.TokenID = req.Name
 		}
+		// Scope the token to the authenticated user so it inherits their role.
+		if u := auth.CurrentUser(r); u != nil {
+			req.UserID = u.ID
+		}
+		req.Enabled = true
+
+		plaintext, hash, err := cfg.GenerateAPIToken()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to generate token")
+			return
+		}
+		req.SecretHash = hash
+
 		item, err := h.mgr.APITokens.Create(req)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeOK(w, item)
+		// Return the plaintext token exactly once; it is never persisted or
+		// retrievable again. The stored item carries only the hash.
+		writeOK(w, map[string]interface{}{
+			"token":    plaintext,
+			"name":     item.Name,
+			"token_id": item.TokenID,
+			"userid":   item.UserID,
+		})
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}

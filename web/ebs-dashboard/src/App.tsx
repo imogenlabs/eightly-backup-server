@@ -13,6 +13,7 @@ const Dashboard = lazy(() => import('./pages/Dashboard/Dashboard'));
 const Notes = lazy(() => import('./pages/Notes/Notes'));
 const AccessControl = lazy(() => import('./pages/Configuration/AccessControl'));
 const Remotes = lazy(() => import('./pages/Configuration/Remotes'));
+const CloudTargets = lazy(() => import('./pages/Configuration/CloudTargets'));
 const TrafficControl = lazy(() => import('./pages/Configuration/TrafficControl'));
 const Certificates = lazy(() => import('./pages/Configuration/Certificates'));
 const Notifications = lazy(() => import('./pages/Configuration/Notifications'));
@@ -69,6 +70,7 @@ export default function App() {
                 <Route path="notes" element={<Notes />} />
                 <Route path="configuration/access-control" element={<AccessControl />} />
                 <Route path="configuration/remotes" element={<Remotes />} />
+                <Route path="configuration/cloud-targets" element={<CloudTargets />} />
                 <Route path="configuration/traffic-control" element={<TrafficControl />} />
                 <Route path="configuration/certificates" element={<Certificates />} />
                 <Route path="configuration/notifications" element={<Notifications />} />

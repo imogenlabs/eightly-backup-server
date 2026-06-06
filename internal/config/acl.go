@@ -3,14 +3,17 @@ package config
 import "time"
 
 // APIToken represents a user-scoped API token for programmatic access.
+// The token secret itself is never stored — only its SHA256 hash. The
+// plaintext token is shown to the caller once, at creation time.
 type APIToken struct {
-	Name      string    `json:"name"`
-	UserID    string    `json:"userid"`
-	TokenID   string    `json:"token_id"`
-	Expire    string    `json:"expire"`
-	Comment   string    `json:"comment"`
-	Enabled   bool      `json:"enabled"`
-	CreatedAt time.Time `json:"created_at"`
+	Name       string    `json:"name"`
+	UserID     string    `json:"userid"`
+	TokenID    string    `json:"token_id"`
+	SecretHash string    `json:"secret_hash,omitempty"`
+	Expire     string    `json:"expire"`
+	Comment    string    `json:"comment"`
+	Enabled    bool      `json:"enabled"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 func (t APIToken) getName() string { return t.Name }

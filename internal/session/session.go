@@ -1,4 +1,7 @@
-package backup
+// Package session manages in-progress backup upload sessions on the server.
+// It lives outside internal/backup so that package stays free of the
+// server-only datastore dependency (and thus stays portable for the agent).
+package session
 
 import (
 	"fmt"
@@ -9,6 +12,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 )
 
@@ -83,7 +88,7 @@ func (sm *SessionManager) Create(storeName, backupType, backupID string, backupT
 		return nil, fmt.Errorf("create snapshot dir: %w", err)
 	}
 
-	cs := NewChunkStore(cfg.Path)
+	cs := bkp.NewChunkStore(cfg.Path)
 	if !cs.IsInitialized() {
 		if err := cs.Init(); err != nil {
 			return nil, fmt.Errorf("init chunk store: %w", err)
@@ -120,7 +125,7 @@ func (sm *SessionManager) Get(sessionID string) *BackupSession {
 	return s
 }
 
-func (sm *SessionManager) Finish(sessionID string) (*Manifest, error) {
+func (sm *SessionManager) Finish(sessionID string) (*bkp.Manifest, error) {
 	sm.mu.Lock()
 	s := sm.sessions[sessionID]
 	if s == nil {
@@ -135,11 +140,11 @@ func (sm *SessionManager) Finish(sessionID string) (*Manifest, error) {
 	chunks := s.chunks
 	s.mu.Unlock()
 
-	m, err := BuildManifest(s.SnapDir, s.BackupType, s.BackupID, s.BackupTime, chunks)
+	m, err := bkp.BuildManifest(s.SnapDir, s.BackupType, s.BackupID, s.BackupTime, chunks)
 	if err != nil {
 		return nil, fmt.Errorf("build manifest: %w", err)
 	}
-	if err := WriteManifest(s.SnapDir, m); err != nil {
+	if err := bkp.WriteManifest(s.SnapDir, m); err != nil {
 		return nil, fmt.Errorf("write manifest: %w", err)
 	}
 

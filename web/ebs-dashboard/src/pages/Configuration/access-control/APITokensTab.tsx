@@ -27,8 +27,10 @@ export default function APITokensTab() {
   const [tokens, setTokens] = useState<TokenRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAdd, setShowAdd] = useState(false);
-  const [form, setForm] = useState({ name: '', userid: '', expire: '', comment: '' });
+  const [form, setForm] = useState({ name: '', expire: '', comment: '' });
   const [error, setError] = useState('');
+  const [createdToken, setCreatedToken] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
 
   const loadTokens = () => {
     setLoading(true);
@@ -53,7 +55,9 @@ export default function APITokensTab() {
       const data = await res.json();
       if (!data.success) { setError(data.error); return; }
       setShowAdd(false);
-      setForm({ name: '', userid: '', expire: '', comment: '' });
+      setForm({ name: '', expire: '', comment: '' });
+      setCopied(false);
+      setCreatedToken(data.data?.token ?? null);
       loadTokens();
     } catch (e: any) {
       setError(e.message);
@@ -135,10 +139,7 @@ export default function APITokensTab() {
             <div className="space-y-2">
               <Label>Token Name</Label>
               <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-            </div>
-            <div className="space-y-2">
-              <Label>User ID</Label>
-              <Input value={form.userid} onChange={(e) => setForm({ ...form, userid: e.target.value })} />
+              <p className="text-xs text-muted-foreground">The token is scoped to your user and shown once on creation.</p>
             </div>
             <div className="space-y-2">
               <Label>Expire</Label>
@@ -153,6 +154,31 @@ export default function APITokensTab() {
           <DialogFooter>
             <Button variant="outline" onClick={() => setShowAdd(false)}>Cancel</Button>
             <Button onClick={handleCreate}>Create</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={createdToken !== null} onOpenChange={(o) => { if (!o) setCreatedToken(null); }}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Copy your API token</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <p className="text-sm text-muted-foreground">
+              This is the only time the token is shown. Copy it now — it cannot be retrieved again.
+            </p>
+            <div className="flex gap-2">
+              <Input readOnly value={createdToken ?? ''} className="font-mono text-xs" onFocus={(e) => e.currentTarget.select()} />
+              <Button
+                variant="outline"
+                onClick={() => { if (createdToken) { navigator.clipboard?.writeText(createdToken); setCopied(true); } }}
+              >
+                {copied ? 'Copied' : 'Copy'}
+              </Button>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button onClick={() => setCreatedToken(null)}>Done</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
