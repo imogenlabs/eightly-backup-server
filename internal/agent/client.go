@@ -152,6 +152,7 @@ func (c *client) UploadChunk(sessionID, digest string, data []byte) error {
 	req, _ := http.NewRequest(http.MethodPost, c.baseURL+"/api/backup/"+url.PathEscape(sessionID)+"/chunk", bytes.NewReader(data))
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Chunk-Digest", digest)
+	req.Header.Set("X-Chunk-Mode", "compressed") // agent compresses before upload
 	resp, err := c.do(req)
 	if err != nil {
 		return err
