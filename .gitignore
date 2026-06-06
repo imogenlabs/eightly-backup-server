@@ -14,3 +14,7 @@ web/static/
 # OS
 .DS_Store
 Thumbs.db
+
+# local working notes, never committed
+CLAUDE.md
+HANDOFF.md
