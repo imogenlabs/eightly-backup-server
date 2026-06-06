@@ -1,0 +1,219 @@
+// Package agent is the cross-platform Eight.ly backup agent: it chunks and
+// uploads files (and Docker volumes) from a Linux/macOS/Windows host to an EBS
+// server over its token-authed API, and restores them back. Snapshotting is
+// pluggable (passthrough everywhere; VSS on Windows) and pre/post hooks enable
+// app-consistent dumps.
+package agent
+
+import (
+	"encoding/hex"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+)
+
+// Config describes one backup/restore run.
+type Config struct {
+	Host        string   // EBS server host
+	Port        int      // EBS server port
+	Token       string   // bearer API token
+	Fingerprint string   // pinned TLS fingerprint (TOFU when empty)
+	Datastore   string   // target datastore on the server
+	BackupID    string   // group id (defaults to hostname)
+	Paths       []string // files/dirs to back up
+	PreHooks    []string // shell commands run before backup (app-consistent dumps)
+	PostHooks   []string // shell commands run after backup
+}
+
+type BackupResult struct {
+	BackupID     string `json:"backup_id"`
+	Timestamp    string `json:"timestamp"`
+	Files        int    `json:"files"`
+	ChunksTotal  int    `json:"chunks_total"`
+	ChunksPushed int    `json:"chunks_pushed"`
+	BytesRead    int64  `json:"bytes_read"`
+}
+
+const avgChunkSize = 1 << 20 // 1 MiB average (power of two)
+
+func hostname() string {
+	if h, err := os.Hostname(); err == nil && h != "" {
+		return h
+	}
+	return "host"
+}
+
+// Backup snapshots the configured paths and uploads them to the EBS server as a
+// new "host" backup. Chunks already on the server are skipped (dedup); each file
+// becomes a .didx index referencing its chunks.
+func Backup(cfg Config, log func(string)) (*BackupResult, error) {
+	logf := func(f string, a ...interface{}) {
+		if log != nil {
+			log(fmt.Sprintf(f, a...))
+		}
+	}
+	id := cfg.BackupID
+	if id == "" {
+		id = hostname()
+	}
+
+	if err := runHooks("pre", cfg.PreHooks, logf); err != nil {
+		return nil, err
+	}
+
+	client := newClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint)
+	ts := time.Now().UTC().Format("2006-01-02T15:04:05Z07:00")
+	sessionID, err := client.CreateSession(cfg.Datastore, "host", id, ts)
+	if err != nil {
+		return nil, fmt.Errorf("open backup session: %w", err)
+	}
+
+	result := &BackupResult{BackupID: id, Timestamp: ts}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = client.CancelSession(sessionID)
+		}
+	}()
+
+	files, err := collectFiles(cfg.Paths)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range files {
+		if err := backupFile(client, sessionID, f.abs, f.rel, result, logf); err != nil {
+			return nil, fmt.Errorf("back up %s: %w", f.rel, err)
+		}
+		result.Files++
+	}
+
+	if err := client.FinishSession(sessionID); err != nil {
+		return nil, fmt.Errorf("finish session: %w", err)
+	}
+	committed = true
+
+	if err := runHooks("post", cfg.PostHooks, logf); err != nil {
+		return result, err
+	}
+	logf("backup %s @ %s complete: %d files, %d/%d chunks uploaded, %d bytes",
+		id, ts, result.Files, result.ChunksPushed, result.ChunksTotal, result.BytesRead)
+	return result, nil
+}
+
+type fileEntry struct{ abs, rel string }
+
+// collectFiles expands the configured paths into a flat list of regular files
+// with forward-slash relative keys (stable across OSes).
+func collectFiles(paths []string) ([]fileEntry, error) {
+	var out []fileEntry
+	for _, p := range paths {
+		info, err := os.Stat(p)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			out = append(out, fileEntry{abs: p, rel: filepath.Base(p)})
+			continue
+		}
+		root := p
+		err = filepath.Walk(p, func(path string, fi os.FileInfo, werr error) error {
+			if werr != nil {
+				return werr
+			}
+			if fi.IsDir() || !fi.Mode().IsRegular() {
+				return nil
+			}
+			rel, rerr := filepath.Rel(root, path)
+			if rerr != nil {
+				return rerr
+			}
+			out = append(out, fileEntry{abs: path, rel: filepath.ToSlash(rel)})
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func backupFile(c *client, sessionID, abs, rel string, result *BackupResult, logf func(string, ...interface{})) error {
+	f, err := os.Open(abs)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	infos, blobs, err := bkp.NewChunker(avgChunkSize).ScanReader(f)
+	if err != nil {
+		return err
+	}
+
+	// Determine which chunks the server is missing, then upload only those
+	// (compressed; digest is over the plaintext, matching the chunk store).
+	var digests []string
+	entries := make([]bkp.DynamicEntry, 0, len(infos))
+	var end uint64
+	for _, info := range infos {
+		dig := hex.EncodeToString(info.Digest[:])
+		digests = append(digests, dig)
+		end += uint64(info.Length)
+		entries = append(entries, bkp.DynamicEntry{EndOffset: end, Digest: info.Digest})
+		result.BytesRead += info.Length
+	}
+	result.ChunksTotal += len(infos)
+
+	missing, err := c.CheckChunks(sessionID, digests)
+	if err != nil {
+		return err
+	}
+	missingSet := map[string]bool{}
+	for _, m := range missing {
+		missingSet[m] = true
+	}
+	for i := range infos {
+		dig := digests[i]
+		if !missingSet[dig] {
+			continue
+		}
+		compressed, cerr := bkp.CompressChunk(blobs[i])
+		if cerr != nil {
+			return cerr
+		}
+		if uerr := c.UploadChunk(sessionID, dig, compressed); uerr != nil {
+			return uerr
+		}
+		result.ChunksPushed++
+	}
+
+	// Upload the file's dynamic index. Slashes in rel are kept as a flat name.
+	var didx []byte
+	didx, err = encodeDynamicIndex(entries)
+	if err != nil {
+		return err
+	}
+	name := strings.ReplaceAll(rel, "/", "__") + ".didx"
+	return c.UploadFile(sessionID, "dynamic-index", name, didx)
+}
+
+func runHooks(phase string, hooks []string, logf func(string, ...interface{})) error {
+	for _, h := range hooks {
+		logf("%s-hook: %s", phase, h)
+		var cmd *exec.Cmd
+		if runtime.GOOS == "windows" {
+			cmd = exec.Command("cmd", "/C", h)
+		} else {
+			cmd = exec.Command("sh", "-c", h)
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("%s-hook %q failed: %v: %s", phase, h, err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
