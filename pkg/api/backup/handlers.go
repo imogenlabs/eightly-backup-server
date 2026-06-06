@@ -11,15 +11,16 @@ import (
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/session"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 )
 
 type Handler struct {
-	sessions *bkp.SessionManager
+	sessions *session.SessionManager
 	stores   *ds.Manager
 }
 
-func NewHandler(sessions *bkp.SessionManager, stores *ds.Manager) *Handler {
+func NewHandler(sessions *session.SessionManager, stores *ds.Manager) *Handler {
 	return &Handler{sessions: sessions, stores: stores}
 }
 
@@ -101,7 +102,7 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Handler) handleUploadChunk(w http.ResponseWriter, r *http.Request, session *bkp.BackupSession) {
+func (h *Handler) handleUploadChunk(w http.ResponseWriter, r *http.Request, session *session.BackupSession) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -144,7 +145,7 @@ func (h *Handler) handleUploadChunk(w http.ResponseWriter, r *http.Request, sess
 	})
 }
 
-func (h *Handler) handleUploadBlob(w http.ResponseWriter, r *http.Request, session *bkp.BackupSession) {
+func (h *Handler) handleUploadBlob(w http.ResponseWriter, r *http.Request, session *session.BackupSession) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -157,7 +158,7 @@ func (h *Handler) handleUploadBlob(w http.ResponseWriter, r *http.Request, sessi
 	h.saveFile(w, r, session, filename, 128*1024*1024)
 }
 
-func (h *Handler) handleUploadFile(w http.ResponseWriter, r *http.Request, session *bkp.BackupSession, ext string) {
+func (h *Handler) handleUploadFile(w http.ResponseWriter, r *http.Request, session *session.BackupSession, ext string) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -170,7 +171,7 @@ func (h *Handler) handleUploadFile(w http.ResponseWriter, r *http.Request, sessi
 	h.saveFile(w, r, session, filename, 128*1024*1024)
 }
 
-func (h *Handler) saveFile(w http.ResponseWriter, r *http.Request, session *bkp.BackupSession, filename string, maxSize int64) {
+func (h *Handler) saveFile(w http.ResponseWriter, r *http.Request, session *session.BackupSession, filename string, maxSize int64) {
 	limited := http.MaxBytesReader(w, r.Body, maxSize)
 	data, err := io.ReadAll(limited)
 	if err != nil {
@@ -303,7 +304,7 @@ func (h *Handler) handleKnownChunks(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, result)
 }
 
-func (h *Handler) handleCheckChunks(w http.ResponseWriter, r *http.Request, session *bkp.BackupSession) {
+func (h *Handler) handleCheckChunks(w http.ResponseWriter, r *http.Request, session *session.BackupSession) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return

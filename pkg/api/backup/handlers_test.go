@@ -9,7 +9,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/session"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 )
 
@@ -17,7 +17,7 @@ func setup(t *testing.T) (*Handler, *http.ServeMux) {
 	t.Helper()
 	dir := t.TempDir()
 	mgr := ds.NewTestManager(ds.TestConfig("test-store", dir))
-	sessions := bkp.NewSessionManager(mgr)
+	sessions := session.NewSessionManager(mgr)
 	h := NewHandler(sessions, mgr)
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)

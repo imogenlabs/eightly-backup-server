@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/session"
 	cfgstore "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/internal/mountwatch"
@@ -84,7 +84,7 @@ func main() {
 	aclHandler := pkgacl.NewHandler(cfgMgr)
 	aclHandler.RegisterRoutes(http.DefaultServeMux)
 
-	sessionMgr := bkp.NewSessionManager(dsMgr)
+	sessionMgr := session.NewSessionManager(dsMgr)
 	backupHandler := pkgbackup.NewHandler(sessionMgr, dsMgr)
 	backupHandler.RegisterRoutes(http.DefaultServeMux)
 
