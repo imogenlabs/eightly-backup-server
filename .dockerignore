@@ -1,0 +1,6 @@
+.git
+web/static
+web/ebs-dashboard/node_modules
+web/ebs-dashboard/dist
+*.deb
+eightly-backup
