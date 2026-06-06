@@ -12,6 +12,7 @@ import (
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/cloud"
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/internal/notify"
@@ -224,6 +225,29 @@ func (s *Scheduler) runPruneGC(store ds.Config, job ds.PruneGCJob) {
 }
 
 func (s *Scheduler) runSync(store ds.Config, job ds.SyncJob) {
+	if job.Direction == "cloud" {
+		tgt := s.cfgMgr.S3Targets.Get(job.Target)
+		if tgt == nil || tgt.SecretKey == "" {
+			log.Printf("[scheduler] %s/%s: cloud target %q missing or unconfigured", store.Name, job.Name, job.Target)
+			s.alert("Cloud push skipped: "+store.Name, "Cloud target '"+job.Target+"' is missing or has no secret key.")
+			return
+		}
+		ct := cloud.Target{
+			Endpoint: tgt.Endpoint, Bucket: tgt.Bucket, Region: tgt.Region,
+			AccessKeyID: tgt.AccessKeyID, SecretKey: tgt.SecretKey, Prefix: tgt.Prefix,
+			UseSSL: tgt.UseSSL, ObjectLockDays: tgt.ObjectLockDays,
+		}
+		t := tasks.Default.Start(store.Name, "cloud-push", time.Now())
+		_, err := cloud.PushDatastore(context.Background(), store.Path, ct, func(cur, total int, stage string) {
+			tasks.Default.Progress(t, cur, total, stage, time.Now())
+		})
+		tasks.Default.Finish(t, err, time.Now())
+		if err != nil {
+			log.Printf("[scheduler] %s/%s: cloud push failed: %v", store.Name, job.Name, err)
+			s.alert("Cloud push failed: "+store.Name, err.Error())
+		}
+		return
+	}
 	remote := s.cfgMgr.Remotes.Get(job.Remote)
 	if remote == nil {
 		log.Printf("[scheduler] %s/%s: remote %q not configured", store.Name, job.Name, job.Remote)

@@ -31,7 +31,8 @@ type SyncJob struct {
 	Name            string `json:"name"`
 	Remote          string `json:"remote"`
 	RemoteDatastore string `json:"remote_datastore"`
-	Direction       string `json:"direction"` // "pull" (default) or "push"
+	Direction       string `json:"direction"`        // "pull" (default), "push", or "cloud"
+	Target          string `json:"target,omitempty"` // S3 target name; used when Direction=="cloud"
 	Schedule        string `json:"schedule"`
 	BandwidthLimit  string `json:"bandwidth_limit"` // e.g. "10M"; empty = unlimited
 	Owner           string `json:"owner"`
