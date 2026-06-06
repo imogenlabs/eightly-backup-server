@@ -341,7 +341,14 @@ func TestNotifications_DuplicateName(t *testing.T) {
 func TestNotifications_Test(t *testing.T) {
 	_, mux := setup(t)
 
-	body := `{"name":"test-target","type":"gotify","endpoint":"http://gotify:8080","enabled":true}`
+	// Local stand-in for the target so the test never depends on a real host
+	// resolving — passes identically on hosted and self-hosted CI.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	body := `{"name":"test-target","type":"gotify","endpoint":"` + srv.URL + `","enabled":true}`
 	req := httptest.NewRequest(http.MethodPost, "/api/config/notifications", bytes.NewBufferString(body))
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
