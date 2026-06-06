@@ -1,0 +1,29 @@
+name: eightly-backup
+arch: amd64
+platform: linux
+version: ${VERSION}
+section: utils
+priority: optional
+maintainer: Imogen Labs <security@eight.ly>
+description: |
+  Eight.ly Backup Server - deduplicating backup server with
+  client-side encryption, cross-platform agents, and immutable cloud offsite.
+homepage: https://eight.ly
+license: Proprietary
+contents:
+  - src: ./eightly-backup
+    dst: /usr/bin/eightly-backup
+    file_info: { mode: 0755 }
+  - src: ./web/static
+    dst: /usr/share/eightly-backup/web/static
+  - src: ./deploy/eightly-backup.service
+    dst: /lib/systemd/system/eightly-backup.service
+  - dst: /var/lib/eightly-backup
+    type: dir
+    file_info: { mode: 0750 }
+  - dst: /etc/eightly-backup
+    type: dir
+    file_info: { mode: 0750 }
+scripts:
+  postinstall: ./deploy/postinstall.sh
+  preremove: ./deploy/preremove.sh
