@@ -11,6 +11,12 @@ type User struct {
 	MustChangePassword bool      `json:"must_change_password"`
 	CreatedAt          time.Time `json:"created_at"`
 	LastLoginAt        time.Time `json:"last_login_at,omitempty"`
+	// TokenVersion is bumped on logout, password change, role change and on
+	// other security-sensitive mutations. It is embedded in the signed session
+	// cookie at issue time; the middleware rejects any cookie whose version no
+	// longer matches the user's current version, making sessions revocable
+	// server-side without a session store (SA-018).
+	TokenVersion int `json:"token_version"`
 }
 
 type PublicUser struct {
