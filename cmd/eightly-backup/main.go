@@ -60,7 +60,7 @@ func main() {
 
 	// Allow programmatic/inter-server access via "Authorization: Bearer <token>"
 	// using the hashed API tokens, alongside the cookie session.
-	authService.TokenVerifier = func(bearer string) (string, bool) {
+	authService.TokenVerifier = func(bearer string) (string, string, bool) {
 		return cfgMgr.VerifyAPIToken(bearer, time.Now())
 	}
 
@@ -88,7 +88,12 @@ func main() {
 	agentsHandler := pkgagents.NewHandler(cfgMgr)
 	agentsHandler.RegisterRoutes(http.DefaultServeMux)
 
+	// The session manager runs a background cleanup goroutine; sessionMgr.Close()
+	// stops it. The server runs for the process lifetime (ListenAndServe below
+	// never returns normally), so the OS reclaims it on exit — but repeated
+	// construction (tests) must Close to avoid leaking a goroutine per instance.
 	sessionMgr := session.NewSessionManager(dsMgr)
+	defer sessionMgr.Close()
 	backupHandler := pkgbackup.NewHandler(sessionMgr, dsMgr)
 	backupHandler.RegisterRoutes(http.DefaultServeMux)
 

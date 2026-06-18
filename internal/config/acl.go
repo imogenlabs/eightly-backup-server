@@ -6,9 +6,13 @@ import "time"
 // The token secret itself is never stored — only its SHA256 hash. The
 // plaintext token is shown to the caller once, at creation time.
 type APIToken struct {
-	Name       string    `json:"name"`
-	UserID     string    `json:"userid"`
-	TokenID    string    `json:"token_id"`
+	Name    string `json:"name"`
+	UserID  string `json:"userid"`
+	TokenID string `json:"token_id"`
+	// Role is the privilege the token grants. It is stamped at creation time
+	// from the minting user's role and must never exceed it. An empty Role is
+	// treated as the least-privileged ("user") by the authorization layer.
+	Role       string    `json:"role,omitempty"`
 	SecretHash string    `json:"secret_hash,omitempty"`
 	Expire     string    `json:"expire"`
 	Comment    string    `json:"comment"`

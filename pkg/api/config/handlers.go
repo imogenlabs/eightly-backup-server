@@ -365,7 +365,7 @@ func (h *Handler) handleNotificationTest(w http.ResponseWriter, r *http.Request,
 		writeErr(w, http.StatusNotFound, "notification target not found")
 		return
 	}
-	if err := notify.Send(item.Type, item.Endpoint, "Eight.ly Backup Server — test notification",
+	if err := notify.Send(item.Type, item.Endpoint, item.AllowPrivate, "Eight.ly Backup Server — test notification",
 		"This is a test notification from Eight.ly Backup Server. If you received it, alerts are working."); err != nil {
 		writeErr(w, http.StatusBadGateway, "delivery failed: "+err.Error())
 		return

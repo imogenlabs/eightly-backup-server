@@ -36,7 +36,7 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (*RestoreResu
 	if id == "" {
 		id = hostname()
 	}
-	client := newClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint)
+	client := newClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
 
 	if timestamp == "" {
 		snaps, err := client.ListSnapshots(cfg.Datastore, "host", id)

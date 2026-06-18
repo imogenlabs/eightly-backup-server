@@ -114,7 +114,7 @@ func (h *Handler) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	at := cfg.APIToken{
-		Name: "agent-" + req.Agent, UserID: uid, Enabled: true, SecretHash: hash,
+		Name: "agent-" + req.Agent, UserID: uid, Role: "user", Enabled: true, SecretHash: hash,
 		Comment: "enrolled agent " + req.Agent, CreatedAt: time.Now().UTC(),
 	}
 	if _, err := h.mgr.APITokens.Create(at); err != nil {

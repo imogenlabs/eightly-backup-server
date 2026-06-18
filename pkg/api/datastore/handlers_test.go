@@ -11,7 +11,16 @@ import (
 
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
+
+// adminCtx wraps a handler to inject an admin user into the request context,
+// emulating the auth middleware so ownership checks have a user to evaluate.
+func adminCtx(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, auth.WithUser(r, &auth.User{ID: "admin-test", Role: "admin"}))
+	})
+}
 
 type apiResp struct {
 	Success bool            `json:"success"`
@@ -28,7 +37,7 @@ func decode(t *testing.T, rec *httptest.ResponseRecorder) apiResp {
 	return resp
 }
 
-func setup(t *testing.T) (*Handler, *http.ServeMux, string) {
+func setup(t *testing.T) (*Handler, http.Handler, string) {
 	t.Helper()
 	dir := t.TempDir()
 	cfgDir := t.TempDir()
@@ -38,10 +47,10 @@ func setup(t *testing.T) (*Handler, *http.ServeMux, string) {
 	h := NewHandler(dsMgr, cfgMgr)
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
-	return h, mux, dir
+	return h, adminCtx(mux), dir
 }
 
-func setupWithStore(t *testing.T, storeName, storePath string) (*Handler, *http.ServeMux) {
+func setupWithStore(t *testing.T, storeName, storePath string) (*Handler, http.Handler) {
 	t.Helper()
 	dir := t.TempDir()
 	cfgDir := t.TempDir()
@@ -52,7 +61,7 @@ func setupWithStore(t *testing.T, storeName, storePath string) (*Handler, *http.
 	h := NewHandler(dsMgr, cfgMgr)
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
-	return h, mux
+	return h, adminCtx(mux)
 }
 
 func TestDatastores_EmptyList(t *testing.T) {
@@ -361,8 +370,9 @@ func TestDatastores_PruneGC_CRUD(t *testing.T) {
 	dsMgr := ds.NewTestManagerWithPath(configFile, c)
 	cfgMgr := cfg.NewTestManager(cfgDir)
 	h := NewHandler(dsMgr, cfgMgr)
-	mux := http.NewServeMux()
-	h.RegisterRoutes(mux)
+	innerMux := http.NewServeMux()
+	h.RegisterRoutes(innerMux)
+	mux := adminCtx(innerMux)
 
 	// GET empty list
 	req := httptest.NewRequest(http.MethodGet, "/api/datastores/"+dsName+"/prune-gc", nil)
@@ -420,6 +430,91 @@ func TestDatastores_PruneGC_CRUD(t *testing.T) {
 	json.Unmarshal(resp.Data, &jobs)
 	if len(jobs) != 0 {
 		t.Fatalf("expected 0 after delete, got %d", len(jobs))
+	}
+}
+
+// userCtx injects a specific non-admin user into the request context.
+func userCtx(next http.Handler, userID string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, auth.WithUser(r, &auth.User{ID: userID, Role: "user"}))
+	})
+}
+
+// SA-002: list is filtered to owned datastores; a non-owner cannot read another
+// tenant's datastore item.
+func TestDatastores_OwnershipIsolation(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "s")
+	os.MkdirAll(storePath, 0755)
+	cfgDir := t.TempDir()
+	configFile := filepath.Join(dir, "datastores.json")
+	c := ds.Config{Name: "alicestore", Path: storePath, Owner: "alice"}
+	dsMgr := ds.NewTestManagerWithPath(configFile, c)
+	cfgMgr := cfg.NewTestManager(cfgDir)
+	h := NewHandler(dsMgr, cfgMgr)
+	innerMux := http.NewServeMux()
+	h.RegisterRoutes(innerMux)
+
+	// Owner sees the store in the list and can GET it.
+	reqList := httptest.NewRequest(http.MethodGet, "/api/datastores", nil)
+	recList := httptest.NewRecorder()
+	userCtx(innerMux, "alice").ServeHTTP(recList, reqList)
+	var list []ds.Config
+	json.Unmarshal(decode(t, recList).Data, &list)
+	if len(list) != 1 {
+		t.Fatalf("owner should see 1 store, got %d", len(list))
+	}
+
+	// Non-owner sees an empty list and gets 404 on the item.
+	reqList2 := httptest.NewRequest(http.MethodGet, "/api/datastores", nil)
+	recList2 := httptest.NewRecorder()
+	userCtx(innerMux, "mallory").ServeHTTP(recList2, reqList2)
+	var list2 []ds.Config
+	json.Unmarshal(decode(t, recList2).Data, &list2)
+	if len(list2) != 0 {
+		t.Fatalf("non-owner should see 0 stores, got %d", len(list2))
+	}
+
+	reqItem := httptest.NewRequest(http.MethodGet, "/api/datastores/alicestore", nil)
+	recItem := httptest.NewRecorder()
+	userCtx(innerMux, "mallory").ServeHTTP(recItem, reqItem)
+	if recItem.Code != http.StatusNotFound {
+		t.Fatalf("non-owner GET item must be 404, got %d", recItem.Code)
+	}
+
+	// Owner GET item works.
+	reqItem2 := httptest.NewRequest(http.MethodGet, "/api/datastores/alicestore", nil)
+	recItem2 := httptest.NewRecorder()
+	userCtx(innerMux, "alice").ServeHTTP(recItem2, reqItem2)
+	if recItem2.Code != http.StatusOK {
+		t.Fatalf("owner GET item must be 200, got %d", recItem2.Code)
+	}
+}
+
+// SA-002: Create stamps the creating user as Owner.
+func TestDatastores_CreateStampsOwner(t *testing.T) {
+	dir := t.TempDir()
+	cfgDir := t.TempDir()
+	configFile := filepath.Join(dir, "datastores.json")
+	dsMgr := ds.NewTestManagerWithPath(configFile)
+	cfgMgr := cfg.NewTestManager(cfgDir)
+	h := NewHandler(dsMgr, cfgMgr)
+	innerMux := http.NewServeMux()
+	h.RegisterRoutes(innerMux)
+
+	body, _ := json.Marshal(map[string]string{"name": "owned", "path": filepath.Join(dir, "owned")})
+	req := httptest.NewRequest(http.MethodPost, "/api/datastores", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	// Create via an admin whose ID we can assert as owner.
+	http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		innerMux.ServeHTTP(w, auth.WithUser(r, &auth.User{ID: "creator-1", Role: "admin"}))
+	}).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create failed: %d %s", rec.Code, rec.Body.String())
+	}
+	got := dsMgr.Get("owned")
+	if got == nil || got.Owner != "creator-1" {
+		t.Fatalf("expected Owner=creator-1, got %+v", got)
 	}
 }
 

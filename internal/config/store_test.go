@@ -23,13 +23,14 @@ func TestRemoteCRUD(t *testing.T) {
 
 	// Create
 	r := Remote{
-		Name:        "backup-target",
-		Host:        "192.168.1.100",
-		Port:        8007,
-		AuthID:      "root@local",
-		Fingerprint: "aa:bb:cc",
-		Comment:     "test remote",
-		CreatedAt:   time.Now().UTC(),
+		Name:         "backup-target",
+		Host:         "192.168.1.100",
+		Port:         8007,
+		AuthID:       "root@local",
+		Fingerprint:  "aa:bb:cc",
+		Comment:      "test remote",
+		AllowPrivate: true, // LAN remote: opt out of the SSRF egress guard
+		CreatedAt:    time.Now().UTC(),
 	}
 	created, err := s.Create(r)
 	if err != nil {
@@ -108,12 +109,13 @@ func TestNotificationCRUD(t *testing.T) {
 	s := testStore[Notification](t, "notifications.json")
 
 	notif := Notification{
-		Name:      "email-alert",
-		Type:      "smtp",
-		Endpoint:  "smtp://mail.example.com",
-		Comment:   "email notifications",
-		Enabled:   true,
-		CreatedAt: time.Now().UTC(),
+		Name:         "email-alert",
+		Type:         "smtp",
+		Endpoint:     "smtp://mail.example.com",
+		Comment:      "email notifications",
+		Enabled:      true,
+		AllowPrivate: true, // test host may not resolve: skip the egress guard
+		CreatedAt:    time.Now().UTC(),
 	}
 	_, err := s.Create(notif)
 	if err != nil {
@@ -148,9 +150,10 @@ func TestDuplicateNameRejection(t *testing.T) {
 	s := testStore[Remote](t, "remotes.json")
 
 	r := Remote{
-		Name:      "target",
-		Host:      "10.0.0.1",
-		CreatedAt: time.Now().UTC(),
+		Name:         "target",
+		Host:         "10.0.0.1",
+		AllowPrivate: true,
+		CreatedAt:    time.Now().UTC(),
 	}
 	_, err := s.Create(r)
 	if err != nil {
@@ -168,7 +171,7 @@ func TestInvalidName(t *testing.T) {
 
 	cases := []string{"", "-bad", "_bad", "has space", "has/slash", ".dot"}
 	for _, name := range cases {
-		r := Remote{Name: name, Host: "x", CreatedAt: time.Now().UTC()}
+		r := Remote{Name: name, Host: "x", AllowPrivate: true, CreatedAt: time.Now().UTC()}
 		_, err := s.Create(r)
 		if err == nil {
 			t.Fatalf("expected error for invalid name %q", name)
@@ -181,7 +184,7 @@ func TestValidNames(t *testing.T) {
 
 	cases := []string{"a", "A1", "test-remote", "backup_01", "My2Server"}
 	for _, name := range cases {
-		r := Remote{Name: name, Host: "x", CreatedAt: time.Now().UTC()}
+		r := Remote{Name: name, Host: "x", AllowPrivate: true, CreatedAt: time.Now().UTC()}
 		_, err := s.Create(r)
 		if err != nil {
 			t.Fatalf("expected valid name %q to succeed: %v", name, err)
@@ -212,8 +215,8 @@ func TestPersistence(t *testing.T) {
 	// Create a store and add data
 	s1 := &Store[Remote]{filePath: path}
 	s1.load()
-	s1.Create(Remote{Name: "server1", Host: "10.0.0.1", CreatedAt: time.Now().UTC()})
-	s1.Create(Remote{Name: "server2", Host: "10.0.0.2", CreatedAt: time.Now().UTC()})
+	s1.Create(Remote{Name: "server1", Host: "10.0.0.1", AllowPrivate: true, CreatedAt: time.Now().UTC()})
+	s1.Create(Remote{Name: "server2", Host: "10.0.0.2", AllowPrivate: true, CreatedAt: time.Now().UTC()})
 
 	// Create a new store from the same file
 	s2 := &Store[Remote]{filePath: path}
@@ -323,10 +326,10 @@ func TestPermissionCRUD(t *testing.T) {
 func TestUpdate(t *testing.T) {
 	s := testStore[Remote](t, "remotes.json")
 
-	r := Remote{Name: "server", Host: "10.0.0.1", Port: 8007, CreatedAt: time.Now().UTC()}
+	r := Remote{Name: "server", Host: "10.0.0.1", Port: 8007, AllowPrivate: true, CreatedAt: time.Now().UTC()}
 	s.Create(r)
 
-	updated := Remote{Name: "server", Host: "10.0.0.2", Port: 9007, CreatedAt: r.CreatedAt}
+	updated := Remote{Name: "server", Host: "10.0.0.2", Port: 9007, AllowPrivate: true, CreatedAt: r.CreatedAt}
 	result, err := s.Update("server", updated)
 	if err != nil {
 		t.Fatal(err)
@@ -341,7 +344,7 @@ func TestUpdate(t *testing.T) {
 
 func TestListReturnsCopy(t *testing.T) {
 	s := testStore[Remote](t, "remotes.json")
-	s.Create(Remote{Name: "server", Host: "10.0.0.1", CreatedAt: time.Now().UTC()})
+	s.Create(Remote{Name: "server", Host: "10.0.0.1", AllowPrivate: true, CreatedAt: time.Now().UTC()})
 
 	list := s.List()
 	list[0].Host = "modified"
@@ -354,7 +357,7 @@ func TestListReturnsCopy(t *testing.T) {
 
 func TestGetReturnsCopy(t *testing.T) {
 	s := testStore[Remote](t, "remotes.json")
-	s.Create(Remote{Name: "server", Host: "10.0.0.1", CreatedAt: time.Now().UTC()})
+	s.Create(Remote{Name: "server", Host: "10.0.0.1", AllowPrivate: true, CreatedAt: time.Now().UTC()})
 
 	got := s.Get("server")
 	got.Host = "modified"

@@ -42,9 +42,35 @@ Eight.ly Backup Server is a self-hosted appliance. Key properties:
 - HMAC-SHA256 signed-cookie authentication
 - RBAC enforced on all API endpoints
 - Bearer token auth for EOS-to-EBS connections
-- AES-256-GCM encryption for backup data at rest
+- AES-256-GCM encryption for backup data at rest (enabled by default — see Encryption at rest)
 - Content-defined chunking with deduplication
 - PBKDF2 with 600K iterations for password hashing
+
+## Encryption at rest
+
+Every datastore is encrypted at rest with AES-256-GCM by default. On first use a
+32-byte master key is generated with `crypto/rand` and stored at
+`{datastore}/.ebs-key` with `0600` permissions; it never appears in a manifest
+or any API response in cleartext.
+
+Two independent subkeys are derived from the master key with HKDF-SHA256 using
+distinct info labels — a chunk-encryption key (`ebs/chunk-encryption/v1`) and a
+manifest-MAC key (`ebs/manifest-hmac/v1`) — so no single key serves two
+primitives. Chunks are compressed then AES-256-GCM encrypted (fresh nonce per
+write) before they touch disk; on restore they are decrypted and the SHA-256 of
+the recovered plaintext is verified against the chunk's content address. Backup
+manifests are signed with the manifest-MAC key and that signature is verified
+(constant-time) on every read, restore, and verify — a tampered manifest is
+rejected.
+
+Operational notes:
+
+- The master key is the single secret protecting a datastore's contents at rest.
+  Guarding `{datastore}/.ebs-key` (file permissions and host access) is the
+  operator's responsibility; back it up out of band, because losing it makes the
+  datastore unrecoverable.
+- Rotating a key requires re-encrypting the datastore. A manifest records the
+  key fingerprint, so a restore detects a key mismatch up front.
 
 ## Disclosure Policy
 

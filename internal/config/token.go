@@ -29,11 +29,14 @@ func HashToken(plaintext string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// VerifyAPIToken resolves a plaintext bearer token to its owning user ID.
-// Returns ok=false for malformed, unknown, disabled, or expired tokens.
-func (m *Manager) VerifyAPIToken(plaintext string, now time.Time) (userID string, ok bool) {
+// VerifyAPIToken resolves a plaintext bearer token to its owning user ID and
+// the role the token grants. Returns ok=false for malformed, unknown, disabled,
+// or expired tokens. The returned role is the token's stamped scope (defaulting
+// to "user" when unset); the caller must additionally clamp it to the live
+// owner's role so a token can never out-rank its owner.
+func (m *Manager) VerifyAPIToken(plaintext string, now time.Time) (userID, role string, ok bool) {
 	if !strings.HasPrefix(plaintext, TokenPrefix) {
-		return "", false
+		return "", "", false
 	}
 	want := HashToken(plaintext)
 	for _, t := range m.APITokens.List() {
@@ -45,10 +48,14 @@ func (m *Manager) VerifyAPIToken(plaintext string, now time.Time) (userID string
 		}
 		if t.Expire != "" {
 			if exp, err := time.Parse(time.RFC3339, t.Expire); err == nil && now.After(exp) {
-				return "", false
+				return "", "", false
 			}
 		}
-		return t.UserID, true
+		r := t.Role
+		if r == "" {
+			r = "user"
+		}
+		return t.UserID, r, true
 	}
-	return "", false
+	return "", "", false
 }

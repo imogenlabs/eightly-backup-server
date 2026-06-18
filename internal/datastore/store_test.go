@@ -20,22 +20,22 @@ func TestCreateAndGet(t *testing.T) {
 	// and in-memory behavior. For full integration we'd need the path override.
 
 	// Test name validation
-	_, err := m.Create("", datastorePath, "test")
+	_, err := m.Create("", datastorePath, "test", "")
 	if err == nil {
 		t.Fatal("expected error for empty name")
 	}
 
-	_, err = m.Create("-invalid", datastorePath, "test")
+	_, err = m.Create("-invalid", datastorePath, "test", "")
 	if err == nil {
 		t.Fatal("expected error for name starting with dash")
 	}
 
-	_, err = m.Create("has space", datastorePath, "test")
+	_, err = m.Create("has space", datastorePath, "test", "")
 	if err == nil {
 		t.Fatal("expected error for name with space")
 	}
 
-	_, err = m.Create("validname", "", "test")
+	_, err = m.Create("validname", "", "test", "")
 	if err == nil {
 		t.Fatal("expected error for empty path")
 	}

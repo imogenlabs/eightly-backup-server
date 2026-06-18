@@ -17,6 +17,11 @@ import (
 type ChunkStore struct {
 	basePath   string
 	chunksPath string
+	// encKey, when non-nil, is the AES-256-GCM key chunks are encrypted with at
+	// rest. It is the encryption SUBKEY derived from the datastore master key
+	// (HKDF), never the master key itself. Nil means plaintext-at-rest (legacy /
+	// explicit opt-out); the default server path always sets it.
+	encKey *[32]byte
 }
 
 type ChunkStats struct {
@@ -32,12 +37,66 @@ func NewChunkStore(datastorePath string) *ChunkStore {
 	}
 }
 
-func (cs *ChunkStore) Init() error {
-	for i := 0; i < 65536; i++ {
-		dir := filepath.Join(cs.chunksPath, fmt.Sprintf("%04x", i))
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return fmt.Errorf("create chunk dir %s: %w", dir, err)
+// NewEncryptedChunkStore returns a chunk store that encrypts chunks at rest with
+// the datastore's master key. It loads (or, on first use, generates) the
+// per-datastore master key and uses its HKDF-derived encryption subkey. This is
+// the default ingest/restore path (SA-004).
+func NewEncryptedChunkStore(datastorePath string) (*ChunkStore, error) {
+	mk, err := chunkfmt.LoadOrCreateMasterKey(datastorePath)
+	if err != nil {
+		return nil, fmt.Errorf("load datastore key: %w", err)
+	}
+	cs := NewChunkStore(datastorePath)
+	cs.SetEncryptionKey(mk.EncryptionKey())
+	return cs, nil
+}
+
+// SetEncryptionKey turns on at-rest encryption with the given AES-256-GCM key.
+// Pass the HKDF-derived encryption subkey, not the master key.
+func (cs *ChunkStore) SetEncryptionKey(key [32]byte) {
+	k := key
+	cs.encKey = &k
+}
+
+// Encrypted reports whether this store encrypts chunks at rest.
+func (cs *ChunkStore) Encrypted() bool { return cs.encKey != nil }
+
+// sealForDisk produces the bytes to persist for plaintext: zstd-compress, then
+// (if a key is set) AES-256-GCM encrypt. Encryption is applied last so the
+// on-disk bytes are indistinguishable from random.
+func (cs *ChunkStore) sealForDisk(plaintext []byte) ([]byte, error) {
+	compressed, err := chunkfmt.CompressChunk(plaintext)
+	if err != nil {
+		return nil, fmt.Errorf("compress chunk: %w", err)
+	}
+	if cs.encKey == nil {
+		return compressed, nil
+	}
+	return chunkfmt.EncryptChunk(*cs.encKey, compressed)
+}
+
+// openFromDisk reverses sealForDisk: (if a key is set) decrypt, then decompress.
+func (cs *ChunkStore) openFromDisk(stored []byte) ([]byte, error) {
+	data := stored
+	if cs.encKey != nil {
+		dec, err := chunkfmt.DecryptChunk(*cs.encKey, stored)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt chunk: %w", err)
 		}
+		data = dec
+	}
+	return chunkfmt.DecompressChunk(data)
+}
+
+// Init creates the chunk-store root. Bucket directories (one per 2-byte digest
+// prefix, 65536 total) are created lazily on first write via ensureBucket rather
+// than eagerly here: eager creation cost ~5s of mkdir syscalls per datastore
+// (and dominated test time), while the read/GC/verify paths already tolerate a
+// missing bucket by skipping it. The lazy path keeps the on-disk layout
+// identical, just deferred.
+func (cs *ChunkStore) Init() error {
+	if err := os.MkdirAll(cs.chunksPath, 0755); err != nil {
+		return fmt.Errorf("create chunk root %s: %w", cs.chunksPath, err)
 	}
 	return nil
 }
@@ -52,6 +111,13 @@ func (cs *ChunkStore) chunkPath(hexDigest string) (string, error) {
 		return "", fmt.Errorf("invalid digest: %s", hexDigest)
 	}
 	return filepath.Join(cs.chunksPath, hexDigest[:4], hexDigest), nil
+}
+
+// ensureBucket creates the 2-byte-prefix bucket directory for a chunk path if it
+// does not yet exist. Cheap and idempotent; called on the write path so a chunk
+// can be renamed into place without Init having pre-created all 65536 buckets.
+func ensureBucket(chunkFilePath string) error {
+	return os.MkdirAll(filepath.Dir(chunkFilePath), 0755)
 }
 
 // recordChunk best-effort registers a newly-written chunk in the DB index so GC
@@ -112,20 +178,28 @@ func (cs *ChunkStore) PutChunk(hexDigest string, data []byte) (bool, error) {
 		return false, fmt.Errorf("chunk digest mismatch: expected %s, got %s", hexDigest, actualHex)
 	}
 
-	// Compress before writing to disk
-	compressed, err := chunkfmt.CompressChunk(data)
+	// Compress (and, if a key is set, encrypt) before writing to disk.
+	stored, err := cs.sealForDisk(data)
 	if err != nil {
-		return false, fmt.Errorf("compress chunk: %w", err)
+		return false, err
 	}
+	return cs.writeStored(hexDigest, stored)
+}
 
+// writeStored atomically persists already-sealed bytes under hexDigest. Callers
+// MUST have verified the bytes correspond to hexDigest first.
+func (cs *ChunkStore) writeStored(hexDigest string, stored []byte) (bool, error) {
 	p, err := cs.chunkPath(hexDigest)
 	if err != nil {
 		return false, err
 	}
+	if err := ensureBucket(p); err != nil {
+		return false, fmt.Errorf("create chunk bucket: %w", err)
+	}
 
 	// Race-safe: unique tmp name per writer
 	tmp := p + ".tmp." + randomSuffix()
-	if err := writeChunkFile(tmp, compressed); err != nil {
+	if err := writeChunkFile(tmp, stored); err != nil {
 		os.Remove(tmp)
 		return false, err
 	}
@@ -138,43 +212,48 @@ func (cs *ChunkStore) PutChunk(hexDigest string, data []byte) (bool, error) {
 		}
 		return false, fmt.Errorf("rename chunk: %w", err)
 	}
-	cs.recordChunk(hexDigest, int64(len(compressed)))
+	cs.recordChunk(hexDigest, int64(len(stored)))
 	return false, nil
 }
 
-// PutChunkRaw stores pre-compressed data without re-compressing.
-// Use this when the client has already compressed the chunk.
-func (cs *ChunkStore) PutChunkRaw(hexDigest string, compressedData []byte) (bool, error) {
+// PutChunkRaw stores already-sealed on-disk bytes verbatim under hexDigest. It
+// is the INTERNAL, trusted relay path: a same-key local copy (verify-repair) or
+// a cross-key encrypted sync where the bytes are opaque ciphertext from another
+// EBS and cannot be opened here. The digest comes from the origin's index, not
+// from an untrusted client, so no content check is possible or needed.
+//
+// This path is NOT reachable from the HTTP ingest handler — the attacker-facing
+// upload modes (plain/compressed) all hash-verify before storing (SA-005). Do
+// not wire PutChunkRaw to any client-supplied digest.
+func (cs *ChunkStore) PutChunkRaw(hexDigest string, storedData []byte) (bool, error) {
 	if cs.HasChunk(hexDigest) {
 		return true, nil
 	}
+	return cs.writeStored(hexDigest, storedData)
+}
 
-	p, err := cs.chunkPath(hexDigest)
+// verifyStored confirms on-disk bytes reconstruct to hexDigest: open (decrypt if
+// keyed, decompress) and compare the plaintext SHA256. This is the SA-005 guard
+// applied to every client-reachable "trust the bytes" write path.
+func (cs *ChunkStore) verifyStored(hexDigest string, storedData []byte) error {
+	plain, err := cs.openFromDisk(storedData)
 	if err != nil {
-		return false, err
+		return fmt.Errorf("verify chunk %s: %w", hexDigest, err)
 	}
-
-	tmp := p + ".tmp." + randomSuffix()
-	if err := writeChunkFile(tmp, compressedData); err != nil {
-		os.Remove(tmp)
-		return false, err
+	actual := sha256.Sum256(plain)
+	actualHex := hex.EncodeToString(actual[:])
+	if actualHex != hexDigest {
+		return fmt.Errorf("chunk digest mismatch: expected %s, got %s", hexDigest, actualHex)
 	}
-
-	if err := os.Rename(tmp, p); err != nil {
-		os.Remove(tmp)
-		if cs.HasChunk(hexDigest) {
-			return true, nil
-		}
-		return false, fmt.Errorf("rename chunk: %w", err)
-	}
-	cs.recordChunk(hexDigest, int64(len(compressedData)))
-	return false, nil
+	return nil
 }
 
 // PutChunkVerified stores client-compressed data after decompressing it and
 // confirming the plaintext hashes to hexDigest. Use for the "compressed" upload
 // mode, where the client compressed the chunk but the digest is over the
-// plaintext. Rejects both corrupt compression and digest mismatch.
+// plaintext. The chunk is re-sealed for disk (re-compressed and, if the store is
+// keyed, encrypted), so it is never persisted as plaintext. Rejects both corrupt
+// compression and digest mismatch.
 func (cs *ChunkStore) PutChunkVerified(hexDigest string, compressedData []byte) (bool, error) {
 	if cs.HasChunk(hexDigest) {
 		return true, nil
@@ -183,46 +262,12 @@ func (cs *ChunkStore) PutChunkVerified(hexDigest string, compressedData []byte) 
 	if err != nil {
 		return false, fmt.Errorf("decompress chunk for verification: %w", err)
 	}
-	actual := sha256.Sum256(plain)
-	actualHex := hex.EncodeToString(actual[:])
-	if actualHex != hexDigest {
-		return false, fmt.Errorf("chunk digest mismatch: expected %s, got %s", hexDigest, actualHex)
-	}
-	return cs.PutChunkRaw(hexDigest, compressedData)
+	return cs.PutChunk(hexDigest, plain)
 }
 
-// PutChunkEncrypted stores pre-encrypted data without compression or digest verification.
-// The hexDigest is the SHA256 of the original plaintext, provided by the client.
-// Encrypted data is incompressible, so it's stored as-is.
-func (cs *ChunkStore) PutChunkEncrypted(hexDigest string, encryptedData []byte) (bool, error) {
-	if cs.HasChunk(hexDigest) {
-		return true, nil
-	}
-
-	p, err := cs.chunkPath(hexDigest)
-	if err != nil {
-		return false, err
-	}
-
-	tmp := p + ".tmp." + randomSuffix()
-	if err := writeChunkFile(tmp, encryptedData); err != nil {
-		os.Remove(tmp)
-		return false, err
-	}
-
-	if err := os.Rename(tmp, p); err != nil {
-		os.Remove(tmp)
-		if cs.HasChunk(hexDigest) {
-			return true, nil
-		}
-		return false, fmt.Errorf("rename chunk: %w", err)
-	}
-	cs.recordChunk(hexDigest, int64(len(encryptedData)))
-	return false, nil
-}
-
-// GetChunkEncrypted returns raw stored data without decompression.
-// Use this for encrypted chunks that were stored via PutChunkEncrypted.
+// GetChunkEncrypted returns the verbatim on-disk bytes (sealed: compressed and,
+// if keyed, encrypted) without opening them. Used by sync/cloud push to relay a
+// chunk to another store intact.
 func (cs *ChunkStore) GetChunkEncrypted(hexDigest string) ([]byte, error) {
 	p, err := cs.chunkPath(hexDigest)
 	if err != nil {
@@ -236,11 +281,11 @@ func (cs *ChunkStore) GetChunk(hexDigest string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	compressed, err := os.ReadFile(p)
+	stored, err := os.ReadFile(p)
 	if err != nil {
 		return nil, err
 	}
-	return chunkfmt.DecompressChunk(compressed)
+	return cs.openFromDisk(stored)
 }
 
 func (cs *ChunkStore) GetChunkVerified(hexDigest string) ([]byte, error) {

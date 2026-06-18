@@ -17,9 +17,8 @@ func (h *Handler) handleGC(w http.ResponseWriter, r *http.Request, name string) 
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	c := h.mgr.Get(name)
+	c := h.authorizedGet(w, r, name)
 	if c == nil {
-		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 	t := tasks.Default.Start(name, "gc", time.Now())
@@ -41,9 +40,8 @@ func (h *Handler) handleCloudPush(w http.ResponseWriter, r *http.Request, name s
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	c := h.mgr.Get(name)
+	c := h.authorizedGet(w, r, name)
 	if c == nil {
-		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 	tgt := h.cfgMgr.S3Targets.Get(r.URL.Query().Get("target"))
@@ -58,7 +56,7 @@ func (h *Handler) handleCloudPush(w http.ResponseWriter, r *http.Request, name s
 	ct := cloud.Target{
 		Endpoint: tgt.Endpoint, Bucket: tgt.Bucket, Region: tgt.Region,
 		AccessKeyID: tgt.AccessKeyID, SecretKey: tgt.SecretKey, Prefix: tgt.Prefix,
-		UseSSL: tgt.UseSSL, ObjectLockDays: tgt.ObjectLockDays,
+		UseSSL: tgt.UseSSL, ObjectLockDays: tgt.ObjectLockDays, AllowPrivate: tgt.AllowPrivate,
 	}
 	t := tasks.Default.Start(name, "cloud-push", time.Now())
 	result, err := cloud.PushDatastore(r.Context(), c.Path, ct, func(cur, total int, stage string) {
@@ -87,9 +85,8 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request, name stri
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	c := h.mgr.Get(name)
+	c := h.authorizedGet(w, r, name)
 	if c == nil {
-		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 	t := tasks.Default.Start(name, "verify", time.Now())
@@ -115,7 +112,7 @@ func (h *Handler) repairSourceFor(name string) bkp.RepairSource {
 	for _, sj := range jm.SyncJobs.List() {
 		rem := h.cfgMgr.Remotes.Get(sj.Remote)
 		if rem != nil && rem.Token != "" {
-			client := syncengine.NewClient(rem.Host, rem.Port, rem.Token, rem.Fingerprint, 0)
+			client := syncengine.NewClient(rem.Host, rem.Port, rem.Token, rem.Fingerprint, 0, rem.AllowPrivate)
 			return client.RepairSource(sj.RemoteDatastore)
 		}
 	}
@@ -127,9 +124,8 @@ func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name strin
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	c := h.mgr.Get(name)
+	c := h.authorizedGet(w, r, name)
 	if c == nil {
-		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 	var req struct {

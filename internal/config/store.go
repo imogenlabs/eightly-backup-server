@@ -17,14 +17,15 @@ var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 
 // Remote represents a remote EBS server connection.
 type Remote struct {
-	Name        string    `json:"name"`
-	Host        string    `json:"host"`
-	Port        int       `json:"port"`
-	AuthID      string    `json:"auth_id"`
-	Token       string    `json:"token,omitempty"` // bearer API token for inter-server sync; masked on read
-	Fingerprint string    `json:"fingerprint"`
-	Comment     string    `json:"comment"`
-	CreatedAt   time.Time `json:"created_at"`
+	Name         string    `json:"name"`
+	Host         string    `json:"host"`
+	Port         int       `json:"port"`
+	AuthID       string    `json:"auth_id"`
+	Token        string    `json:"token,omitempty"` // bearer API token for inter-server sync; masked on read
+	Fingerprint  string    `json:"fingerprint"`
+	Comment      string    `json:"comment"`
+	AllowPrivate bool      `json:"allow_private"` // opt-in: permit loopback/RFC1918/link-local targets
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 // HasToken reports whether a bearer token is stored, without exposing it.
@@ -44,6 +45,7 @@ type S3Target struct {
 	UseSSL         bool      `json:"use_ssl"`
 	ObjectLockDays int       `json:"object_lock_days"` // >0 = write objects immutable for N days
 	Comment        string    `json:"comment"`
+	AllowPrivate   bool      `json:"allow_private"` // opt-in: permit loopback/RFC1918/link-local endpoints
 	CreatedAt      time.Time `json:"created_at"`
 }
 
@@ -67,17 +69,33 @@ type TrafficRule struct {
 
 // Notification defines a notification target (SMTP, webhook, gotify).
 type Notification struct {
-	Name      string    `json:"name"`
-	Type      string    `json:"type"`
-	Endpoint  string    `json:"endpoint"`
-	Comment   string    `json:"comment"`
-	Enabled   bool      `json:"enabled"`
-	CreatedAt time.Time `json:"created_at"`
+	Name         string    `json:"name"`
+	Type         string    `json:"type"`
+	Endpoint     string    `json:"endpoint"`
+	Comment      string    `json:"comment"`
+	Enabled      bool      `json:"enabled"`
+	AllowPrivate bool      `json:"allow_private"` // opt-in: permit loopback/RFC1918/link-local targets
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 // named is the interface that all config items must satisfy.
 type named interface {
 	getName() string
+}
+
+// validator is optionally implemented by config items to validate themselves on
+// save (e.g. SSRF egress checks on stored endpoints). Items that don't
+// implement it are saved as-is.
+type validator interface {
+	validate() error
+}
+
+// runValidate invokes an item's validate() if it implements validator.
+func runValidate(item any) error {
+	if v, ok := item.(validator); ok {
+		return v.validate()
+	}
+	return nil
 }
 
 func (r Remote) getName() string       { return r.Name }
@@ -149,6 +167,9 @@ func (s *Store[T]) Create(item T) (*T, error) {
 	if !validName.MatchString(name) {
 		return nil, fmt.Errorf("invalid name: must start with alphanumeric and contain only alphanumerics, dashes, underscores")
 	}
+	if err := runValidate(item); err != nil {
+		return nil, err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -169,6 +190,10 @@ func (s *Store[T]) Create(item T) (*T, error) {
 }
 
 func (s *Store[T]) Update(name string, item T) (*T, error) {
+	if err := runValidate(item); err != nil {
+		return nil, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

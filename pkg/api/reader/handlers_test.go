@@ -1,6 +1,7 @@
 package reader
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,24 +12,39 @@ import (
 	"testing"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
 
-func setup(t *testing.T) (*http.ServeMux, string) {
+// adminCtx wraps a handler to inject an admin user into the request context,
+// emulating what the auth middleware does in production. Reader/datastore
+// ownership checks rely on a user being present.
+func adminCtx(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, auth.WithUser(r, &auth.User{ID: "admin-test", Role: "admin"}))
+	})
+}
+
+func setup(t *testing.T) (http.Handler, string) {
 	t.Helper()
 	dir := t.TempDir()
 	mgr := ds.NewTestManager(ds.TestConfig("mystore", dir))
 	h := NewHandler(mgr)
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
-	return mux, dir
+	return adminCtx(mux), dir
 }
 
 func TestDownloadChunkFound(t *testing.T) {
 	mux, dir := setup(t)
 
-	// Put a chunk in the chunk store
-	cs := bkp.NewChunkStore(dir)
+	// Put a chunk in the chunk store the way the server does: encrypted at rest
+	// with the datastore key. The reader's default (non-raw) path decrypts it.
+	cs, err := bkp.NewEncryptedChunkStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cs.Init()
 
 	data := []byte("test chunk payload")
@@ -137,6 +153,120 @@ func TestDownloadFilePathTraversal(t *testing.T) {
 
 	if w2.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for path traversal, got %d: %s", w2.Code, w2.Body.String())
+	}
+}
+
+// userCtx injects a specific non-admin user into the request context.
+func userCtx(next http.Handler, userID string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, auth.WithUser(r, &auth.User{ID: userID, Role: "user"}))
+	})
+}
+
+// SA-002: a non-owner reading another tenant's datastore must get 404, not 200.
+func TestReader_CrossTenantReadDenied(t *testing.T) {
+	dir := t.TempDir()
+	// Datastore owned by "alice"; "mallory" is a different non-admin user.
+	mgr := ds.NewTestManager(ds.Config{Name: "victimstore", Path: dir, Owner: "alice"})
+	h := NewHandler(mgr)
+	innerMux := http.NewServeMux()
+	h.RegisterRoutes(innerMux)
+
+	// Plant a chunk alice owns. The reader opens chunks through the encrypted
+	// store (decrypt-on-read), so it must be sealed with the datastore key — a
+	// plaintext NewChunkStore write would not be decryptable on read.
+	cs, err := bkp.NewEncryptedChunkStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs.Init()
+	data := []byte("VICTIM-BACKUP-PLAINTEXT-SECRET")
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	if _, err := cs.PutChunk(digest, data); err != nil {
+		t.Fatal(err)
+	}
+
+	path := "/api/reader/victimstore/chunk/" + digest
+
+	// Owner can read.
+	reqOwner := httptest.NewRequest(http.MethodGet, path, nil)
+	recOwner := httptest.NewRecorder()
+	userCtx(innerMux, "alice").ServeHTTP(recOwner, reqOwner)
+	if recOwner.Code != http.StatusOK {
+		t.Fatalf("owner should read own chunk: got %d", recOwner.Code)
+	}
+
+	// Non-owner must be denied with 404.
+	reqMallory := httptest.NewRequest(http.MethodGet, path, nil)
+	recMallory := httptest.NewRecorder()
+	userCtx(innerMux, "mallory").ServeHTTP(recMallory, reqMallory)
+	if recMallory.Code != http.StatusNotFound {
+		t.Fatalf("non-owner must get 404, got %d body=%s", recMallory.Code, recMallory.Body.String())
+	}
+	if recMallory.Body.String() == "VICTIM-BACKUP-PLAINTEXT-SECRET" {
+		t.Fatal("cross-tenant secret leaked")
+	}
+
+	// Admin may read everything.
+	reqAdmin := httptest.NewRequest(http.MethodGet, path, nil)
+	recAdmin := httptest.NewRecorder()
+	adminCtx(innerMux).ServeHTTP(recAdmin, reqAdmin)
+	if recAdmin.Code != http.StatusOK {
+		t.Fatalf("admin should read any chunk: got %d", recAdmin.Code)
+	}
+}
+
+// SA-006: the reader fails closed on a manifest whose HMAC does not verify.
+func TestReadManifest_RejectsTampered(t *testing.T) {
+	mux, dir := setup(t)
+
+	snapDir := filepath.Join(dir, "vm", "100", "2026-01-01T00:00:00Z")
+	if err := os.MkdirAll(snapDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	mk, err := chunkfmt.LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &chunkfmt.Manifest{
+		BackupType: "vm", BackupID: "100", Encrypted: true,
+		Files: []chunkfmt.ManifestFile{{Filename: "disk.fidx", Size: 3, CSum: "abc"}},
+	}
+	if err := chunkfmt.SignManifestStruct(m, mk.HMACKey()); err != nil {
+		t.Fatal(err)
+	}
+	if err := chunkfmt.WriteManifest(snapDir, m); err != nil {
+		t.Fatal(err)
+	}
+
+	// A valid signed manifest is served.
+	req := httptest.NewRequest(http.MethodGet, "/api/reader/mystore/vm/100/2026-01-01T00:00:00Z", nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("valid signed manifest: want 200 got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Tamper the persisted manifest body while keeping the old signature.
+	raw, err := os.ReadFile(filepath.Join(snapDir, "index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := bytes.Replace(raw, []byte("disk.fidx"), []byte("evil.fidx"), 1)
+	if bytes.Equal(tampered, raw) {
+		t.Fatal("tamper substitution did not apply")
+	}
+	if err := os.WriteFile(filepath.Join(snapDir, "index.json"), tampered, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	req2 := httptest.NewRequest(http.MethodGet, "/api/reader/mystore/vm/100/2026-01-01T00:00:00Z", nil)
+	w2 := httptest.NewRecorder()
+	mux.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusConflict {
+		t.Fatalf("tampered manifest: want 409 got %d: %s", w2.Code, w2.Body.String())
 	}
 }
 

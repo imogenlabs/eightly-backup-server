@@ -10,6 +10,7 @@ import (
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
 
 type Handler struct {
@@ -42,10 +43,44 @@ func (h *Handler) handleProbe(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, ds.Probe(path))
 }
 
+// caller returns the authenticated user's ID and whether they are an admin.
+func caller(r *http.Request) (userID string, isAdmin bool) {
+	u := auth.CurrentUser(r)
+	if u == nil {
+		return "", false
+	}
+	return u.ID, u.Role == "admin"
+}
+
+// authorizedGet fetches a datastore and enforces per-datastore ownership.
+// Returns nil after writing a 404 if the store is missing or the caller may not
+// access it (404, not 403, to avoid leaking which datastores exist — SA-002).
+func (h *Handler) authorizedGet(w http.ResponseWriter, r *http.Request, name string) *ds.Config {
+	c := h.mgr.Get(name)
+	if c == nil {
+		writeErr(w, http.StatusNotFound, "datastore not found")
+		return nil
+	}
+	uid, isAdmin := caller(r)
+	if !c.AccessibleBy(uid, isAdmin) {
+		writeErr(w, http.StatusNotFound, "datastore not found")
+		return nil
+	}
+	return c
+}
+
 func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		writeOK(w, h.mgr.List())
+		uid, isAdmin := caller(r)
+		all := h.mgr.List()
+		out := make([]ds.Config, 0, len(all))
+		for i := range all {
+			if all[i].AccessibleBy(uid, isAdmin) {
+				out = append(out, all[i])
+			}
+		}
+		writeOK(w, out)
 	case http.MethodPost:
 		var req struct {
 			Name    string `json:"name"`
@@ -56,7 +91,8 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
 			return
 		}
-		c, err := h.mgr.Create(req.Name, req.Path, req.Comment)
+		owner, _ := caller(r)
+		c, err := h.mgr.Create(req.Name, req.Path, req.Comment, owner)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -135,9 +171,8 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleItem(w http.ResponseWriter, r *http.Request, name string) {
 	switch r.Method {
 	case http.MethodGet:
-		c := h.mgr.Get(name)
+		c := h.authorizedGet(w, r, name)
 		if c == nil {
-			writeErr(w, http.StatusNotFound, "datastore not found")
 			return
 		}
 		writeOK(w, c)
@@ -157,9 +192,8 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request, name stri
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	c := h.mgr.Get(name)
+	c := h.authorizedGet(w, r, name)
 	if c == nil {
-		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 	status, err := ds.GetStatus(c.Path)
@@ -175,9 +209,8 @@ func (h *Handler) handleContent(w http.ResponseWriter, r *http.Request, name str
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	c := h.mgr.Get(name)
+	c := h.authorizedGet(w, r, name)
 	if c == nil {
-		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 	groups, err := ds.ListContent(c.Path)
@@ -189,9 +222,8 @@ func (h *Handler) handleContent(w http.ResponseWriter, r *http.Request, name str
 }
 
 func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request, name string) {
-	c := h.mgr.Get(name)
+	c := h.authorizedGet(w, r, name)
 	if c == nil {
-		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 
@@ -240,9 +272,8 @@ func optionsResponse(c ds.Config) map[string]interface{} {
 }
 
 func (h *Handler) handlePermissions(w http.ResponseWriter, r *http.Request, name string) {
-	c := h.mgr.Get(name)
+	c := h.authorizedGet(w, r, name)
 	if c == nil {
-		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 
