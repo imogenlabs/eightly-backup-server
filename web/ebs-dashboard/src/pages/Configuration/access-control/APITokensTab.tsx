@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/dialog';
 import { SkeletonTable } from '@/components/ui/skeletons';
 import { Plus, Trash2 } from 'lucide-react';
+import { apiFetch } from '../../../services/api';
 
 interface TokenRow {
   name: string;
@@ -46,9 +47,8 @@ export default function APITokensTab() {
   const handleCreate = async () => {
     setError('');
     try {
-      const res = await fetch('/api/config/acl/tokens', {
+      const res = await apiFetch('/api/config/acl/tokens', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...form, enabled: true }),
       });
@@ -66,7 +66,7 @@ export default function APITokensTab() {
 
   const handleDelete = async (name: string) => {
     if (!confirm('Delete this API token?')) return;
-    await fetch(`/api/config/acl/tokens/${name}`, { method: 'DELETE', credentials: 'include' });
+    await apiFetch(`/api/config/acl/tokens/${name}`, { method: 'DELETE' });
     loadTokens();
   };
 

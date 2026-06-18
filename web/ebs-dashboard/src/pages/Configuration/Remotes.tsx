@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/dialog';
 import { SkeletonTable } from '@/components/ui/skeletons';
 import { Plus, Trash2, Server, Pencil } from 'lucide-react';
+import { apiFetch } from '../../services/api';
 
 interface Remote {
   id: string;
@@ -57,9 +58,8 @@ export default function Remotes() {
     setError('');
     try {
       const url = editing ? `/api/config/remotes/${editing}` : '/api/config/remotes';
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method: editing ? 'PUT' : 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...form, port: parseInt(form.port) }),
       });
@@ -74,7 +74,7 @@ export default function Remotes() {
 
   const handleDelete = async (id: string) => {
     if (!confirm('Remove this remote?')) return;
-    await fetch(`/api/config/remotes/${id}`, { method: 'DELETE', credentials: 'include' });
+    await apiFetch(`/api/config/remotes/${id}`, { method: 'DELETE' });
     load();
   };
 

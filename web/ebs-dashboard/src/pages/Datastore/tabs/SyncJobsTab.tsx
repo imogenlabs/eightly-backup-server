@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/dialog';
 import { SkeletonTable } from '@/components/ui/skeletons';
 import { Plus, Trash2, Play, Loader2, Pencil } from 'lucide-react';
+import { apiFetch } from '../../../services/api';
 
 interface SyncJob {
   id: string;
@@ -94,9 +95,8 @@ export default function SyncJobsTab({ name }: { name: string }) {
     setTask(null);
     pollRef.current = setInterval(pollTask, 1000);
     try {
-      const res = await fetch(`/api/datastores/${name}/sync-jobs/${jobName}/run`, {
+      const res = await apiFetch(`/api/datastores/${name}/sync-jobs/${jobName}/run`, {
         method: 'POST',
-        credentials: 'include',
       });
       const data = await res.json();
       if (!data.success) {
@@ -154,9 +154,8 @@ export default function SyncJobsTab({ name }: { name: string }) {
       const url = editing
         ? `/api/datastores/${name}/sync-jobs/${editing}`
         : `/api/datastores/${name}/sync-jobs`;
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method: editing ? 'PUT' : 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(form),
       });
@@ -173,7 +172,7 @@ export default function SyncJobsTab({ name }: { name: string }) {
 
   const handleDelete = async (id: string) => {
     if (!confirm('Delete this sync job?')) return;
-    await fetch(`/api/datastores/${name}/sync-jobs/${id}`, { method: 'DELETE', credentials: 'include' });
+    await apiFetch(`/api/datastores/${name}/sync-jobs/${id}`, { method: 'DELETE' });
     loadJobs();
   };
 

@@ -13,6 +13,7 @@ import {
 } from '@/components/ui/dialog';
 import { SkeletonTable } from '@/components/ui/skeletons';
 import { Plus, Trash2, Bell, TestTube } from 'lucide-react';
+import { apiFetch } from '../../services/api';
 
 interface NotificationTarget {
   name: string;
@@ -43,9 +44,8 @@ export default function Notifications() {
   const handleCreate = async () => {
     setError('');
     try {
-      const res = await fetch('/api/config/notifications', {
+      const res = await apiFetch('/api/config/notifications', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...form, enabled: true }),
       });
@@ -59,13 +59,13 @@ export default function Notifications() {
 
   const handleDelete = async (name: string) => {
     if (!confirm('Remove this notification target?')) return;
-    await fetch(`/api/config/notifications/${name}`, { method: 'DELETE', credentials: 'include' });
+    await apiFetch(`/api/config/notifications/${name}`, { method: 'DELETE' });
     load();
   };
 
   const handleTest = async (name: string) => {
     try {
-      const res = await fetch(`/api/config/notifications/${name}/test`, { method: 'POST', credentials: 'include' });
+      const res = await apiFetch(`/api/config/notifications/${name}/test`, { method: 'POST' });
       const data = await res.json();
       alert(data.success ? 'Test notification sent.' : `Failed: ${data.error}`);
     } catch { alert('Failed to send test notification.'); }

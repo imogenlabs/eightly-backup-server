@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/dialog';
 import { SkeletonTable } from '@/components/ui/skeletons';
 import { Plus, Trash2, Cloud, Pencil } from 'lucide-react';
+import { apiFetch } from '../../services/api';
 
 interface S3Target {
   name: string;
@@ -65,9 +66,8 @@ export default function CloudTargets() {
     setError('');
     try {
       const url = editing ? `/api/config/s3-targets/${editing}` : '/api/config/s3-targets';
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method: editing ? 'PUT' : 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...form, object_lock_days: Number(form.object_lock_days) || 0 }),
       });
@@ -82,7 +82,7 @@ export default function CloudTargets() {
 
   const handleDelete = async (name: string) => {
     if (!confirm('Remove this cloud target?')) return;
-    await fetch(`/api/config/s3-targets/${name}`, { method: 'DELETE', credentials: 'include' });
+    await apiFetch(`/api/config/s3-targets/${name}`, { method: 'DELETE' });
     load();
   };
 

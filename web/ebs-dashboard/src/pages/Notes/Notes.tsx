@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Save } from 'lucide-react';
+import { apiFetch } from '../../services/api';
 
 export default function Notes() {
   const [notes, setNotes] = useState('');
@@ -18,9 +19,8 @@ export default function Notes() {
   const handleSave = async () => {
     setSaving(true);
     try {
-      await fetch('/api/node/notes', {
+      await apiFetch('/api/node/notes', {
         method: 'PUT',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ notes }),
       });

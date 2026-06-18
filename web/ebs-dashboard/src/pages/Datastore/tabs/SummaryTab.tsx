@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { SkeletonCard } from '@/components/ui/skeletons';
 import { formatBytes, formatDate } from '@/lib/utils';
 import { Loader2, Play } from 'lucide-react';
+import { apiFetch } from '../../../services/api';
 
 interface DatastoreStatus {
   total: number;
@@ -98,9 +99,8 @@ export default function SummaryTab({ name }: { name: string }) {
     setTask(null);
     pollRef.current = setInterval(() => poll(type), 1000);
     try {
-      const res = await fetch(`/api/datastores/${name}/${type}`, {
+      const res = await apiFetch(`/api/datastores/${name}/${type}`, {
         method: 'POST',
-        credentials: 'include',
       });
       const data = await res.json();
       if (!data.success) {
@@ -131,9 +131,8 @@ export default function SummaryTab({ name }: { name: string }) {
     setTask(null);
     pollRef.current = setInterval(() => poll('cloud-push'), 1000);
     try {
-      const res = await fetch(`/api/datastores/${name}/cloud-push?target=${encodeURIComponent(cloudTarget)}`, {
+      const res = await apiFetch(`/api/datastores/${name}/cloud-push?target=${encodeURIComponent(cloudTarget)}`, {
         method: 'POST',
-        credentials: 'include',
       });
       const data = await res.json();
       if (!data.success) {

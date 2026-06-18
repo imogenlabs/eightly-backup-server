@@ -6,6 +6,7 @@ import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { SkeletonCard } from '@/components/ui/skeletons';
 import { formatDate } from '@/lib/utils';
+import { apiFetch } from '../../../services/api';
 
 interface DatastoreOptions {
   name: string;
@@ -45,9 +46,8 @@ export default function OptionsTab({ name }: { name: string }) {
     setSuccess('');
     setSaving(true);
     try {
-      const res = await fetch(`/api/datastores/${name}/options`, {
+      const res = await apiFetch(`/api/datastores/${name}/options`, {
         method: 'PUT',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ comment, removable }),
       });

@@ -13,6 +13,7 @@ import {
 } from '@/components/ui/dialog';
 import { SkeletonTable } from '@/components/ui/skeletons';
 import { Plus, Trash2 } from 'lucide-react';
+import { apiFetch } from '../../../services/api';
 
 interface PermissionRow {
   name: string;
@@ -44,9 +45,8 @@ export default function PermissionsTab() {
   const handleCreate = async () => {
     setError('');
     try {
-      const res = await fetch('/api/config/acl/permissions', {
+      const res = await apiFetch('/api/config/acl/permissions', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(form),
       });
@@ -62,7 +62,7 @@ export default function PermissionsTab() {
 
   const handleDelete = async (name: string) => {
     if (!confirm('Delete this permission?')) return;
-    await fetch(`/api/config/acl/permissions/${name}`, { method: 'DELETE', credentials: 'include' });
+    await apiFetch(`/api/config/acl/permissions/${name}`, { method: 'DELETE' });
     loadPerms();
   };
 

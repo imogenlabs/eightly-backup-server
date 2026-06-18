@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/dialog';
 import { SkeletonCard } from '@/components/ui/skeletons';
 import { ShieldCheck, Upload, RefreshCw } from 'lucide-react';
+import { apiFetch } from '../../services/api';
 
 interface CertInfo {
   subject: string;
@@ -44,9 +45,8 @@ export default function Certificates() {
   const handleUpload = async () => {
     setError('');
     try {
-      const res = await fetch('/api/config/certificates', {
+      const res = await apiFetch('/api/config/certificates', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ cert: certPem, key: keyPem }),
       });

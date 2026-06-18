@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Archive, AlertTriangle, Info } from 'lucide-react';
+import { apiFetch } from '../../services/api';
 
 interface PreflightWarning { level: 'warning' | 'info'; message: string }
 interface Preflight {
@@ -41,9 +42,8 @@ export default function AddDatastore() {
     if (!form.path.trim()) { setError('Path is required'); return; }
     setCreating(true);
     try {
-      const res = await fetch('/api/datastores', {
+      const res = await apiFetch('/api/datastores', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(form),
       });

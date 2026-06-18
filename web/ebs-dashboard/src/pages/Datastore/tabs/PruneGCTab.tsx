@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/dialog';
 import { SkeletonTable } from '@/components/ui/skeletons';
 import { Plus, Trash2 } from 'lucide-react';
+import { apiFetch } from '../../../services/api';
 
 interface PruneJob {
   id: string;
@@ -83,8 +84,8 @@ export default function PruneGCTab({ name }: { name: string }) {
       let kept = 0, removed = 0;
       const removedSnapshots: string[] = [];
       for (const g of groups) {
-        const r = await (await fetch(`/api/datastores/${name}/prune`, {
-          method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+        const r = await (await apiFetch(`/api/datastores/${name}/prune`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ backup_type: g.backup_type, backup_id: g.backup_id, ...keepFields(form), dry_run: true }),
         })).json();
         if (r.success && r.data) {
@@ -115,9 +116,8 @@ export default function PruneGCTab({ name }: { name: string }) {
   const handleCreate = async () => {
     setError('');
     try {
-      const res = await fetch(`/api/datastores/${name}/prune-gc`, {
+      const res = await apiFetch(`/api/datastores/${name}/prune-gc`, {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(form),
       });
@@ -133,7 +133,7 @@ export default function PruneGCTab({ name }: { name: string }) {
 
   const handleDelete = async (id: string) => {
     if (!confirm('Delete this prune job?')) return;
-    await fetch(`/api/datastores/${name}/prune-gc/${id}`, { method: 'DELETE', credentials: 'include' });
+    await apiFetch(`/api/datastores/${name}/prune-gc/${id}`, { method: 'DELETE' });
     loadJobs();
   };
 
