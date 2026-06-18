@@ -78,14 +78,21 @@ jobs:
       - name: Setup SSH
         run: |
           mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
           echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
+          # Pin the deploy target's host key(s) instead of blindly trusting on
+          # first connect. DEPLOY_KNOWN_HOSTS holds the known_hosts line(s) for
+          # ssh-backup-dev.eight.ly (generate with: ssh-keyscan ssh-backup-dev.eight.ly).
+          echo "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
           cat >> ~/.ssh/config << 'EOF'
           Host ebs-dev
             HostName ssh-backup-dev.eight.ly
             User ${{ secrets.DEPLOY_USER }}
             IdentityFile ~/.ssh/deploy_key
-            StrictHostKeyChecking no
+            UserKnownHostsFile ~/.ssh/known_hosts
+            StrictHostKeyChecking yes
             ProxyCommand cloudflared access ssh --hostname %h
           EOF
 
@@ -127,14 +134,21 @@ jobs:
       - name: Setup SSH
         run: |
           mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
           echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
+          # Pin the deploy target's host key(s) instead of blindly trusting on
+          # first connect. DEPLOY_KNOWN_HOSTS holds the known_hosts line(s) for
+          # ssh-backup.eight.ly (generate with: ssh-keyscan ssh-backup.eight.ly).
+          echo "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
           cat >> ~/.ssh/config << 'EOF'
           Host ebs-prod
             HostName ssh-backup.eight.ly
             User ${{ secrets.DEPLOY_USER }}
             IdentityFile ~/.ssh/deploy_key
-            StrictHostKeyChecking no
+            UserKnownHostsFile ~/.ssh/known_hosts
+            StrictHostKeyChecking yes
             ProxyCommand cloudflared access ssh --hostname %h
           EOF
 
