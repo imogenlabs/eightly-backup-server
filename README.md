@@ -23,7 +23,7 @@ Clean-room Go implementation, content-addressed and deduplicating, with its own 
 **Core engine**
 
 - **Buzhash content-defined chunking** — deduplicates across snapshots; only changed data is stored
-- **AES-256-GCM client-side encryption** (PBKDF2, 600K iterations) — encrypted before it leaves the host
+- **AES-256-GCM encryption at rest** — chunks are encrypted on the server by default with a per-datastore key (random 32-byte master, HKDF-derived sub-keys for chunk encryption and manifest HMAC); fresh nonce per chunk
 - **Zstd compression** — configurable level
 - **Incremental backups** — already-stored chunks are skipped
 - **Retention policies** — keep_last, hourly, daily, weekly, monthly, yearly, with a visual prune preview
@@ -190,24 +190,26 @@ cd web/ebs-dashboard && npm install && npm run build
 |-------|-----------|
 | Backend | Go (single binary) |
 | Frontend | React 19 + TypeScript + Vite + shadcn/ui + Tailwind CSS |
-| Auth | HMAC-SHA256 signed cookies, bcrypt user store, RBAC |
+| Auth | HMAC-SHA256 signed cookies (revocable), bcrypt user store, per-endpoint RBAC (default-deny), CSRF + login throttling |
 | Database | SQLite (WAL mode) |
 | Shell | WebSocket PTY with xterm.js (admin only) |
 | Themes | 13 themes (Obsidian default) |
 
 ## Architecture
 
-67 Go files, 6,300+ lines, 260 test functions across 24 test files.
+108 Go files, ~17,900 lines, 300+ test functions; `go test -short ./...` green tree-wide.
 
 ```
-cmd/eightly-backup/main.go     — entry point, HTTP mux
+cmd/eightly-backup/main.go     — entry point, HTTP mux, security-header + auth middleware
+cmd/ebs-agent/                 — cross-platform backup agent
 internal/backup/               — backup engine: chunk store, dedup, restore, GC, verify, prune
-internal/config/               — JSON config CRUD (remotes, notifications, certs, ACLs, tokens)
-internal/datastore/            — datastore management, status, content listing, jobs
-internal/node/                 — system stats, disk listing, ZFS, notes
-internal/platform/             — atomic writes, path helpers
-internal/shell/                — WebSocket PTY (xterm.js, admin-only, audit logged)
-pkg/api/                       — HTTP handlers (auth, backup, config, datastore, health, node)
+internal/chunkfmt/             — on-disk format: chunker, AES-256-GCM crypto + per-datastore keys, manifest HMAC
+internal/config/               — JSON config CRUD (remotes, notifications, certs, ACLs, tokens; secrets encrypted at rest)
+internal/datastore/            — datastore management (owner-scoped), status, content listing, jobs
+internal/netguard/             — SSRF egress guard (deny loopback/RFC1918/metadata)
+internal/tlspin/               — TLS trust-on-first-use cert pinning
+internal/{agent,cloud,syncengine,session,scheduler,node,shell,...} — agent, offsite, sync, sessions, jobs, system, PTY
+pkg/api/                       — HTTP handlers + central RBAC policy (auth, backup, config, datastore, acl, agents, node, reader, health)
 web/ebs-dashboard/             — React frontend (50+ components)
 ```
 
