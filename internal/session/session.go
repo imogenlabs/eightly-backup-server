@@ -145,6 +145,25 @@ func (sm *SessionManager) Finish(sessionID string) (*chunkfmt.Manifest, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build manifest: %w", err)
 	}
+
+	// Chunks were stored encrypted at rest (SA-004); mark the manifest so verify
+	// and restore know to decrypt, and sign it with the datastore's HMAC subkey
+	// — a key independent of the chunk-encryption key (SA-006). The signature is
+	// verified on every read/restore/verify and lets tampering be detected.
+	cfg := sm.stores.Get(s.Store)
+	if cfg == nil {
+		return nil, fmt.Errorf("datastore '%s' not found", s.Store)
+	}
+	mk, err := chunkfmt.LoadOrCreateMasterKey(cfg.Path)
+	if err != nil {
+		return nil, fmt.Errorf("load datastore key: %w", err)
+	}
+	m.Encrypted = true
+	hmacKey := mk.HMACKey()
+	if err := chunkfmt.SignManifestStruct(m, hmacKey); err != nil {
+		return nil, fmt.Errorf("sign manifest: %w", err)
+	}
+
 	if err := chunkfmt.WriteManifest(s.SnapDir, m); err != nil {
 		return nil, fmt.Errorf("write manifest: %w", err)
 	}

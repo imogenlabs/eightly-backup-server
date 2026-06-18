@@ -1,6 +1,7 @@
 package reader
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 )
 
@@ -27,8 +29,12 @@ func setup(t *testing.T) (*http.ServeMux, string) {
 func TestDownloadChunkFound(t *testing.T) {
 	mux, dir := setup(t)
 
-	// Put a chunk in the chunk store
-	cs := bkp.NewChunkStore(dir)
+	// Put a chunk in the chunk store the way the server does: encrypted at rest
+	// with the datastore key. The reader's default (non-raw) path decrypts it.
+	cs, err := bkp.NewEncryptedChunkStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cs.Init()
 
 	data := []byte("test chunk payload")
@@ -137,6 +143,59 @@ func TestDownloadFilePathTraversal(t *testing.T) {
 
 	if w2.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for path traversal, got %d: %s", w2.Code, w2.Body.String())
+	}
+}
+
+// SA-006: the reader fails closed on a manifest whose HMAC does not verify.
+func TestReadManifest_RejectsTampered(t *testing.T) {
+	mux, dir := setup(t)
+
+	snapDir := filepath.Join(dir, "vm", "100", "2026-01-01T00:00:00Z")
+	if err := os.MkdirAll(snapDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	mk, err := chunkfmt.LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &chunkfmt.Manifest{
+		BackupType: "vm", BackupID: "100", Encrypted: true,
+		Files: []chunkfmt.ManifestFile{{Filename: "disk.fidx", Size: 3, CSum: "abc"}},
+	}
+	if err := chunkfmt.SignManifestStruct(m, mk.HMACKey()); err != nil {
+		t.Fatal(err)
+	}
+	if err := chunkfmt.WriteManifest(snapDir, m); err != nil {
+		t.Fatal(err)
+	}
+
+	// A valid signed manifest is served.
+	req := httptest.NewRequest(http.MethodGet, "/api/reader/mystore/vm/100/2026-01-01T00:00:00Z", nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("valid signed manifest: want 200 got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Tamper the persisted manifest body while keeping the old signature.
+	raw, err := os.ReadFile(filepath.Join(snapDir, "index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := bytes.Replace(raw, []byte("disk.fidx"), []byte("evil.fidx"), 1)
+	if bytes.Equal(tampered, raw) {
+		t.Fatal("tamper substitution did not apply")
+	}
+	if err := os.WriteFile(filepath.Join(snapDir, "index.json"), tampered, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	req2 := httptest.NewRequest(http.MethodGet, "/api/reader/mystore/vm/100/2026-01-01T00:00:00Z", nil)
+	w2 := httptest.NewRecorder()
+	mux.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusConflict {
+		t.Fatalf("tampered manifest: want 409 got %d: %s", w2.Code, w2.Body.String())
 	}
 }
 
