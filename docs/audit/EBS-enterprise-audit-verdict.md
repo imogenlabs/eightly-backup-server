@@ -12,8 +12,8 @@ The enterprise half (Phases 5–11) ran for the first time here and surfaced wha
 
 | ID | Sev | Finding | Phase | Status |
 |----|-----|---------|-------|--------|
-| ENT-1 | High | No detection layer — 11 of 16 attack TTPs are blocked but emit no audit/log event (RBAC denial, cross-tenant IDOR, forged session, SSRF, path traversal, DoS caps). No audit subsystem, no honeytokens. Prevention without detection. | 5 | Open — fix queued |
-| ENT-2 | Med | Unauthenticated directory listing — `http.FileServer` serves `GET /assets/` + `/.well-known/` as HTML indexes, leaking the full feature inventory (23 named chunk files). (`main.go:127`) | 8 | Open — fix queued |
+| ENT-1 | High | No detection layer — 11 of 16 attack TTPs are blocked but emit no audit/log event (RBAC denial, cross-tenant IDOR, forged session, SSRF, path traversal, DoS caps). No audit subsystem, no honeytokens. Prevention without detection. | 5 | FIXED `ba7744d` |
+| ENT-2 | Med | Unauthenticated directory listing — `http.FileServer` serves `GET /assets/` + `/.well-known/` as HTML indexes, leaking the full feature inventory (23 named chunk files). (`main.go:127`) | 8 | FIXED `ba7744d` |
 | RR-06 | Med | Legacy unsigned manifests accepted on read (tampered signatures are rejected) — backward-compat trade-off; remediation owed. | 6 | Accepted/deferred |
 | RR-03 | Med | No tamper-evident, hash-chained audit store (the durable form of ENT-1). | 6 | Deferred |
 
@@ -43,3 +43,10 @@ Two accepted appliance trade-offs (documented, with compensating controls): mast
 
 ## Rollback
 Deliverables are docs/scripts/CI (no runtime code change). Running binary unaffected; Wave-4 rollback remains `/usr/bin/eightly-backup.bak-prewave4`.
+
+## Update 2026-06-18 — ENT-1 & ENT-2 closed
+Both actionable findings fixed and sabotage-proven (`go test -race` green across all touched packages):
+- **ENT-1:** added a `[SECURITY]`-tagged structured detection logger (`pkg/api/auth/seclog.go`) wired into every previously-silent enforcement point (RBAC denial, cross-tenant IDOR, forged/revoked session, CSRF, path traversal, SSRF block, `.fidx` cap) + a `__canary__` honeytoken tripwire. The 11 silent TTPs now emit. ASVS V7 logging Gap closes.
+- **ENT-2:** `http.FileServer` directory indexing suppressed (`cmd/eightly-backup/main.go`); `GET /assets/` + `/.well-known/` no longer list, real files (incl. `security.txt`) still serve.
+
+**Revised go/no-go:** with ENT-1/ENT-2 closed, EBS clears the enterprise bar (prevention strong, detection now present, deliverable bundle complete). Remaining: RR-06 (unsigned-manifest read, accepted/deferred) and the deliberate pre-public admin123 force-change. The live `pentest/harness/run.sh --assert-detections` run against backup-dev is the final validation once this binary deploys.
