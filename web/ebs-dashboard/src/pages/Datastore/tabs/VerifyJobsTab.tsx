@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/dialog';
 import { SkeletonTable } from '@/components/ui/skeletons';
 import { Plus, Trash2 } from 'lucide-react';
+import { apiFetch } from '../../../services/api';
 
 interface VerifyJob {
   id: string;
@@ -56,9 +57,8 @@ export default function VerifyJobsTab({ name }: { name: string }) {
   const handleCreate = async () => {
     setError('');
     try {
-      const res = await fetch(`/api/datastores/${name}/verify-jobs`, {
+      const res = await apiFetch(`/api/datastores/${name}/verify-jobs`, {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(form),
       });
@@ -74,7 +74,7 @@ export default function VerifyJobsTab({ name }: { name: string }) {
 
   const handleDelete = async (id: string) => {
     if (!confirm('Delete this verify job?')) return;
-    await fetch(`/api/datastores/${name}/verify-jobs/${id}`, { method: 'DELETE', credentials: 'include' });
+    await apiFetch(`/api/datastores/${name}/verify-jobs/${id}`, { method: 'DELETE' });
     loadJobs();
   };
 

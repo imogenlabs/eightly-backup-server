@@ -1,8 +1,44 @@
 const BASE = '';
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE']);
+
+// Read a non-HttpOnly cookie value by name. ebs_csrf is set by the backend
+// without HttpOnly precisely so the SPA can echo it back in a request header
+// (double-submit CSRF). Returns '' when the cookie is absent.
+function readCookie(name: string): string {
+  const prefix = `${name}=`;
+  for (const part of document.cookie.split(';')) {
+    const trimmed = part.trimStart();
+    if (trimmed.startsWith(prefix)) {
+      return decodeURIComponent(trimmed.slice(prefix.length));
+    }
+  }
+  return '';
+}
+
+// apiFetch is the shared fetch wrapper for the dashboard. It always sends the
+// session cookie (credentials: 'include') and, for state-changing methods
+// (POST/PUT/PATCH/DELETE), echoes the ebs_csrf cookie as the X-CSRF-Token
+// header so cookie-authenticated mutations satisfy the backend's double-submit
+// CSRF check. GET/HEAD requests are left untouched (no CSRF header).
+export function apiFetch(input: string, init?: RequestInit): Promise<Response> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const headers = new Headers(init?.headers);
+  if (!SAFE_METHODS.has(method)) {
+    const token = readCookie('ebs_csrf');
+    if (token && !headers.has('X-CSRF-Token')) {
+      headers.set('X-CSRF-Token', token);
+    }
+  }
+  return fetch(input, {
     credentials: 'include',
+    ...init,
+    headers,
+  });
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await apiFetch(`${BASE}${path}`, {
     ...init,
     headers: {
       'Content-Type': 'application/json',

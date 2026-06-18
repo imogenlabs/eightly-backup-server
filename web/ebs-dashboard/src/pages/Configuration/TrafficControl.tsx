@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/dialog';
 import { SkeletonTable } from '@/components/ui/skeletons';
 import { Plus, Trash2, Signal } from 'lucide-react';
+import { apiFetch } from '../../services/api';
 
 interface TrafficRule {
   name: string;
@@ -45,9 +46,8 @@ export default function TrafficControl() {
   const handleCreate = async () => {
     setError('');
     try {
-      const res = await fetch('/api/config/traffic-control', {
+      const res = await apiFetch('/api/config/traffic-control', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(form),
       });
@@ -61,7 +61,7 @@ export default function TrafficControl() {
 
   const handleDelete = async (name: string) => {
     if (!confirm('Remove this rule?')) return;
-    await fetch(`/api/config/traffic-control/${name}`, { method: 'DELETE', credentials: 'include' });
+    await apiFetch(`/api/config/traffic-control/${name}`, { method: 'DELETE' });
     load();
   };
 

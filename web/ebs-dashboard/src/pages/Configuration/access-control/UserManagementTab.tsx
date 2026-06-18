@@ -13,6 +13,7 @@ import {
 } from '@/components/ui/dialog';
 import { SkeletonTable } from '@/components/ui/skeletons';
 import { Plus, Trash2, KeyRound } from 'lucide-react';
+import { apiFetch } from '../../../services/api';
 
 interface UserRow {
   id: string;
@@ -47,9 +48,8 @@ export default function UserManagementTab() {
   const handleCreate = async () => {
     setError('');
     try {
-      const res = await fetch('/api/users', {
+      const res = await apiFetch('/api/users', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(form),
       });
@@ -65,7 +65,7 @@ export default function UserManagementTab() {
 
   const handleDelete = async (id: string) => {
     if (!confirm('Delete this user?')) return;
-    await fetch(`/api/users/${id}`, { method: 'DELETE', credentials: 'include' });
+    await apiFetch(`/api/users/${id}`, { method: 'DELETE' });
     loadUsers();
   };
 
@@ -73,9 +73,8 @@ export default function UserManagementTab() {
     if (!showReset) return;
     setError('');
     try {
-      const res = await fetch(`/api/users/${showReset}/reset-password`, {
+      const res = await apiFetch(`/api/users/${showReset}/reset-password`, {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ new_password: resetPw }),
       });
