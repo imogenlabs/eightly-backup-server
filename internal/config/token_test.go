@@ -38,13 +38,13 @@ func TestVerifyAPIToken(t *testing.T) {
 		APIToken{Name: "disabled", UserID: "u2", SecretHash: hash, Enabled: false},
 	)}
 
-	if uid, ok := m.VerifyAPIToken(pt, now); !ok || uid != "u1" {
+	if uid, _, ok := m.VerifyAPIToken(pt, now); !ok || uid != "u1" {
 		t.Errorf("valid token should resolve to u1, got %q ok=%v", uid, ok)
 	}
-	if _, ok := m.VerifyAPIToken("ebs_deadbeef", now); ok {
+	if _, _, ok := m.VerifyAPIToken("ebs_deadbeef", now); ok {
 		t.Error("unknown token should not verify")
 	}
-	if _, ok := m.VerifyAPIToken("not-a-token", now); ok {
+	if _, _, ok := m.VerifyAPIToken("not-a-token", now); ok {
 		t.Error("token without prefix should not verify")
 	}
 
@@ -52,13 +52,13 @@ func TestVerifyAPIToken(t *testing.T) {
 	mExp := &Manager{APITokens: tokenStore(
 		APIToken{Name: "exp", UserID: "u1", SecretHash: hash, Enabled: true, Expire: past},
 	)}
-	if _, ok := mExp.VerifyAPIToken(pt, now); ok {
+	if _, _, ok := mExp.VerifyAPIToken(pt, now); ok {
 		t.Error("expired token should not verify")
 	}
 	mLive := &Manager{APITokens: tokenStore(
 		APIToken{Name: "live", UserID: "u1", SecretHash: hash, Enabled: true, Expire: future},
 	)}
-	if _, ok := mLive.VerifyAPIToken(pt, now); !ok {
+	if _, _, ok := mLive.VerifyAPIToken(pt, now); !ok {
 		t.Error("unexpired token should verify")
 	}
 }

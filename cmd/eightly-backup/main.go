@@ -60,7 +60,7 @@ func main() {
 
 	// Allow programmatic/inter-server access via "Authorization: Bearer <token>"
 	// using the hashed API tokens, alongside the cookie session.
-	authService.TokenVerifier = func(bearer string) (string, bool) {
+	authService.TokenVerifier = func(bearer string) (string, string, bool) {
 		return cfgMgr.VerifyAPIToken(bearer, time.Now())
 	}
 

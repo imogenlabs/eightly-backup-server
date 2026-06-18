@@ -14,6 +14,7 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/internal/session"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
 
 type Handler struct {
@@ -44,6 +45,12 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+
+	if !h.canAccessStore(r, req.Store) {
+		// 404 to avoid disclosing datastores the caller does not own (SA-002).
+		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 
@@ -82,6 +89,13 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 	session := h.sessions.Get(sessionID)
 	if session == nil {
 		writeErr(w, http.StatusNotFound, "session not found or expired")
+		return
+	}
+
+	// Enforce datastore ownership on every session action (SA-002): a caller
+	// may only operate on a session bound to a datastore they can access.
+	if !h.canAccessStore(r, session.Store) {
+		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 
@@ -235,6 +249,10 @@ func (h *Handler) handleFinish(w http.ResponseWriter, r *http.Request, sessionID
 }
 
 func (h *Handler) handleCancel(w http.ResponseWriter, r *http.Request, sessionID string) {
+	if session := h.sessions.Get(sessionID); session != nil && !h.canAccessStore(r, session.Store) {
+		writeErr(w, http.StatusNotFound, "datastore not found")
+		return
+	}
 	if err := h.sessions.Cancel(sessionID); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -260,6 +278,10 @@ func (h *Handler) handleKnownChunks(w http.ResponseWriter, r *http.Request) {
 	cfg := h.stores.Get(storeName)
 	if cfg == nil {
 		writeErr(w, http.StatusNotFound, "datastore not found: "+storeName)
+		return
+	}
+	if !h.canAccessStore(r, storeName) {
+		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 
@@ -375,6 +397,21 @@ func (h *Handler) handleCheckChunks(w http.ResponseWriter, r *http.Request, sess
 		"existing": existing,
 		"missing":  missing,
 	})
+}
+
+// canAccessStore reports whether the authenticated caller may back up to the
+// named datastore: admins may access all; non-admins only datastores they own
+// (SA-002). A missing datastore returns false.
+func (h *Handler) canAccessStore(r *http.Request, storeName string) bool {
+	cfg := h.stores.Get(storeName)
+	if cfg == nil {
+		return false
+	}
+	u := auth.CurrentUser(r)
+	if u == nil {
+		return false
+	}
+	return cfg.AccessibleBy(u.ID, u.Role == "admin")
 }
 
 func validFilename(name, requiredExt string) bool {

@@ -10,6 +10,7 @@ import (
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
 
 type Handler struct {
@@ -40,6 +41,15 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 	storeName := parts[0]
 	cfg := h.stores.Get(storeName)
 	if cfg == nil {
+		writeErr(w, http.StatusNotFound, "datastore not found")
+		return
+	}
+
+	// Multi-tenant isolation: non-admins may only read datastores they own.
+	// Return 404 (not 403) so the existence of other tenants' stores is not
+	// disclosed (SA-002).
+	uid, isAdmin := callerIdentity(r)
+	if !cfg.AccessibleBy(uid, isAdmin) {
 		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
@@ -142,6 +152,15 @@ func (h *Handler) handleDownloadChunk(w http.ResponseWriter, r *http.Request, da
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Write(data)
+}
+
+// callerIdentity returns the authenticated user's ID and admin flag.
+func callerIdentity(r *http.Request) (userID string, isAdmin bool) {
+	u := auth.CurrentUser(r)
+	if u == nil {
+		return "", false
+	}
+	return u.ID, u.Role == "admin"
 }
 
 func writeOK(w http.ResponseWriter, data interface{}) {

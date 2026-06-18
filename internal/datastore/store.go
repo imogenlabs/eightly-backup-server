@@ -16,8 +16,12 @@ const configPath = "/var/lib/eightly-backup/datastores.json"
 var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 
 type Config struct {
-	Name      string     `json:"name"`
-	Path      string     `json:"path"`
+	Name string `json:"name"`
+	Path string `json:"path"`
+	// Owner is the user ID of the account that created the datastore. Used for
+	// multi-tenant isolation: non-admins may only access datastores they own
+	// (SA-002). Empty Owner means legacy/unowned — admin-only access.
+	Owner     string     `json:"owner,omitempty"`
 	Comment   string     `json:"comment"`
 	CreatedAt time.Time  `json:"created_at"`
 	Removable bool       `json:"removable"`
@@ -78,6 +82,23 @@ func (m *Manager) List() []Config {
 	return out
 }
 
+// AccessibleBy reports whether a caller may act on this datastore. Admins may
+// access everything; non-admins only datastores they own. Unowned (legacy)
+// datastores are admin-only. This is the default-deny core of multi-tenant
+// isolation (SA-002).
+//
+// TODO(EBS-73): consult the ACL/permissions model (internal/config) to grant
+// non-owners explicit access; today it is owner-only.
+func (c *Config) AccessibleBy(userID string, isAdmin bool) bool {
+	if isAdmin {
+		return true
+	}
+	if c.Owner == "" {
+		return false
+	}
+	return c.Owner == userID
+}
+
 func (m *Manager) Get(name string) *Config {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -90,7 +111,7 @@ func (m *Manager) Get(name string) *Config {
 	return nil
 }
 
-func (m *Manager) Create(name, path, comment string) (*Config, error) {
+func (m *Manager) Create(name, path, comment, owner string) (*Config, error) {
 	if !validName.MatchString(name) {
 		return nil, fmt.Errorf("invalid datastore name: must be alphanumeric")
 	}
@@ -114,6 +135,7 @@ func (m *Manager) Create(name, path, comment string) (*Config, error) {
 	c := Config{
 		Name:      name,
 		Path:      path,
+		Owner:     owner,
 		Comment:   comment,
 		CreatedAt: time.Now().UTC(),
 	}

@@ -12,9 +12,24 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/internal/session"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
 
-func setup(t *testing.T) (*Handler, *http.ServeMux) {
+// adminCtx injects an admin user, emulating the auth middleware.
+func adminCtx(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, auth.WithUser(r, &auth.User{ID: "admin-test", Role: "admin"}))
+	})
+}
+
+// userCtx injects a specific non-admin user.
+func userCtx(next http.Handler, userID string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, auth.WithUser(r, &auth.User{ID: userID, Role: "user"}))
+	})
+}
+
+func setup(t *testing.T) (*Handler, http.Handler) {
 	t.Helper()
 	dir := t.TempDir()
 	mgr := ds.NewTestManager(ds.TestConfig("test-store", dir))
@@ -22,10 +37,39 @@ func setup(t *testing.T) (*Handler, *http.ServeMux) {
 	h := NewHandler(sessions, mgr)
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
-	return h, mux
+	return h, adminCtx(mux)
 }
 
-func createSession(t *testing.T, mux *http.ServeMux) string {
+// SA-002: a non-owner cannot create a backup session against another tenant's
+// datastore.
+func TestBackup_CrossTenantSessionDenied(t *testing.T) {
+	dir := t.TempDir()
+	mgr := ds.NewTestManager(ds.Config{Name: "alicestore", Path: dir, Owner: "alice"})
+	sessions := session.NewSessionManager(mgr)
+	h := NewHandler(sessions, mgr)
+	innerMux := http.NewServeMux()
+	h.RegisterRoutes(innerMux)
+
+	body := `{"store":"alicestore","backup_type":"vm","backup_id":"100","backup_time":"2026-01-01T00:00:00Z"}`
+
+	// Non-owner is denied (404).
+	req := httptest.NewRequest(http.MethodPost, "/api/backup", bytes.NewBufferString(body))
+	rec := httptest.NewRecorder()
+	userCtx(innerMux, "mallory").ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("non-owner backup session must be 404, got %d", rec.Code)
+	}
+
+	// Owner is allowed.
+	req2 := httptest.NewRequest(http.MethodPost, "/api/backup", bytes.NewBufferString(body))
+	rec2 := httptest.NewRecorder()
+	userCtx(innerMux, "alice").ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("owner backup session must be 200, got %d %s", rec2.Code, rec2.Body.String())
+	}
+}
+
+func createSession(t *testing.T, mux http.Handler) string {
 	t.Helper()
 	body := `{"store":"test-store","backup_type":"vm","backup_id":"100","backup_time":"2026-01-01T00:00:00Z"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/backup", bytes.NewBufferString(body))
@@ -261,7 +305,7 @@ func TestUnknownSessionReturns404(t *testing.T) {
 	}
 }
 
-func uploadChunk(t *testing.T, mux *http.ServeMux, sid, digest, mode string, body []byte) *httptest.ResponseRecorder {
+func uploadChunk(t *testing.T, mux http.Handler, sid, digest, mode string, body []byte) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/api/backup/"+sid+"/chunk", bytes.NewReader(body))
 	req.Header.Set("X-Chunk-Digest", digest)

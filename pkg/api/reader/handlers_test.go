@@ -12,16 +12,26 @@ import (
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
 
-func setup(t *testing.T) (*http.ServeMux, string) {
+// adminCtx wraps a handler to inject an admin user into the request context,
+// emulating what the auth middleware does in production. Reader/datastore
+// ownership checks rely on a user being present.
+func adminCtx(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, auth.WithUser(r, &auth.User{ID: "admin-test", Role: "admin"}))
+	})
+}
+
+func setup(t *testing.T) (http.Handler, string) {
 	t.Helper()
 	dir := t.TempDir()
 	mgr := ds.NewTestManager(ds.TestConfig("mystore", dir))
 	h := NewHandler(mgr)
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
-	return mux, dir
+	return adminCtx(mux), dir
 }
 
 func TestDownloadChunkFound(t *testing.T) {
@@ -137,6 +147,62 @@ func TestDownloadFilePathTraversal(t *testing.T) {
 
 	if w2.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for path traversal, got %d: %s", w2.Code, w2.Body.String())
+	}
+}
+
+// userCtx injects a specific non-admin user into the request context.
+func userCtx(next http.Handler, userID string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, auth.WithUser(r, &auth.User{ID: userID, Role: "user"}))
+	})
+}
+
+// SA-002: a non-owner reading another tenant's datastore must get 404, not 200.
+func TestReader_CrossTenantReadDenied(t *testing.T) {
+	dir := t.TempDir()
+	// Datastore owned by "alice"; "mallory" is a different non-admin user.
+	mgr := ds.NewTestManager(ds.Config{Name: "victimstore", Path: dir, Owner: "alice"})
+	h := NewHandler(mgr)
+	innerMux := http.NewServeMux()
+	h.RegisterRoutes(innerMux)
+
+	// Plant a chunk alice owns.
+	cs := bkp.NewChunkStore(dir)
+	cs.Init()
+	data := []byte("VICTIM-BACKUP-PLAINTEXT-SECRET")
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	if _, err := cs.PutChunk(digest, data); err != nil {
+		t.Fatal(err)
+	}
+
+	path := "/api/reader/victimstore/chunk/" + digest
+
+	// Owner can read.
+	reqOwner := httptest.NewRequest(http.MethodGet, path, nil)
+	recOwner := httptest.NewRecorder()
+	userCtx(innerMux, "alice").ServeHTTP(recOwner, reqOwner)
+	if recOwner.Code != http.StatusOK {
+		t.Fatalf("owner should read own chunk: got %d", recOwner.Code)
+	}
+
+	// Non-owner must be denied with 404.
+	reqMallory := httptest.NewRequest(http.MethodGet, path, nil)
+	recMallory := httptest.NewRecorder()
+	userCtx(innerMux, "mallory").ServeHTTP(recMallory, reqMallory)
+	if recMallory.Code != http.StatusNotFound {
+		t.Fatalf("non-owner must get 404, got %d body=%s", recMallory.Code, recMallory.Body.String())
+	}
+	if recMallory.Body.String() == "VICTIM-BACKUP-PLAINTEXT-SECRET" {
+		t.Fatal("cross-tenant secret leaked")
+	}
+
+	// Admin may read everything.
+	reqAdmin := httptest.NewRequest(http.MethodGet, path, nil)
+	recAdmin := httptest.NewRecorder()
+	adminCtx(innerMux).ServeHTTP(recAdmin, reqAdmin)
+	if recAdmin.Code != http.StatusOK {
+		t.Fatalf("admin should read any chunk: got %d", recAdmin.Code)
 	}
 }
 
