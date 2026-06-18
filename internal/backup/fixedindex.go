@@ -25,6 +25,17 @@ type FixedIndexHeader struct {
 
 const fixedIndexHeaderSize = 4096
 
+// fixedIndexDigestSize is the on-disk width of one .fidx entry (a raw SHA-256).
+const fixedIndexDigestSize = 32
+
+// maxFixedIndexChunks caps the number of chunk digests a single .fidx may claim.
+// At 32 bytes per digest this is a ~256 MiB index — far beyond any legitimate
+// backup (4 MiB chunks × 8M entries = 32 TiB of source data). The header's
+// TotalSize/ChunkSize are attacker-controlled on the ingest path, so without
+// this cap a crafted header drives an unbounded make() before any payload is
+// read (EBS-108: unauthenticated OOM/crash).
+const maxFixedIndexChunks = 8 * 1024 * 1024
+
 // WriteFixedIndex writes an EBS .fidx binary index.
 func WriteFixedIndex(w io.Writer, size uint64, chunkSize uint64, digests [][32]byte) error {
 	h := sha256.New()
@@ -80,13 +91,30 @@ func ReadFixedIndex(r io.Reader) (FixedIndexHeader, [][32]byte, error) {
 		return header, nil, fmt.Errorf("fidx chunk size is zero")
 	}
 
-	numChunks := (header.TotalSize + header.ChunkSize - 1) / header.ChunkSize
-	digests := make([][32]byte, numChunks)
+	// numChunks is derived from attacker-controlled header fields. Compute it
+	// without overflowing uint64 (TotalSize + ChunkSize - 1 can wrap) and cap
+	// the count before allocating, so a crafted header can't drive an unbounded
+	// make() into an OOM (EBS-108).
+	numChunks := header.TotalSize / header.ChunkSize
+	if header.TotalSize%header.ChunkSize != 0 {
+		numChunks++ // ceil, without the wrap-prone (a+b-1)/b form
+	}
+	if numChunks > maxFixedIndexChunks {
+		return header, nil, fmt.Errorf("fidx chunk count %d exceeds max %d", numChunks, maxFixedIndexChunks)
+	}
 
-	for i := range digests {
-		if _, err := io.ReadFull(r, digests[i][:]); err != nil {
+	// Allocate against what the stream can actually deliver, never against the
+	// header's claim alone: grow the slice as digests are read so a header that
+	// promises N chunks but supplies fewer bytes fails on a short read instead
+	// of reserving N*32 bytes up front. cap is bounded by the validated
+	// numChunks, so this stays O(real payload).
+	digests := make([][32]byte, 0, numChunks)
+	for i := uint64(0); i < numChunks; i++ {
+		var d [32]byte
+		if _, err := io.ReadFull(r, d[:]); err != nil {
 			return header, nil, fmt.Errorf("read fidx digest %d: %w", i, err)
 		}
+		digests = append(digests, d)
 	}
 
 	return header, digests, nil

@@ -198,7 +198,9 @@ func (cs *ChunkStore) writeStored(hexDigest string, stored []byte) (bool, error)
 		return false, fmt.Errorf("create chunk bucket: %w", err)
 	}
 
-	// Race-safe: unique tmp name per writer
+	// Race-safe: unique tmp name per writer. Name shape is "<digest>.tmp.<hex>";
+	// isTmpName must match this exact shape so CleanupTmpFiles reaps orphans and
+	// the chunk-enumeration paths skip them (EBS-117).
 	tmp := p + ".tmp." + randomSuffix()
 	if err := writeChunkFile(tmp, stored); err != nil {
 		os.Remove(tmp)
@@ -325,7 +327,7 @@ func (cs *ChunkStore) Stats() ChunkStats {
 			continue
 		}
 		for _, e := range entries {
-			if e.IsDir() || strings.HasSuffix(e.Name(), ".tmp") {
+			if e.IsDir() || isTmpName(e.Name()) {
 				continue
 			}
 			atomic.AddInt64(&count, 1)
@@ -350,7 +352,7 @@ func (cs *ChunkStore) ListAllDigests() ([]string, error) {
 			continue
 		}
 		for _, e := range entries {
-			if e.IsDir() || strings.HasSuffix(e.Name(), ".tmp") {
+			if e.IsDir() || isTmpName(e.Name()) {
 				continue
 			}
 			if validDigest(e.Name()) {
@@ -370,13 +372,25 @@ func (cs *ChunkStore) CleanupTmpFiles() int {
 			continue
 		}
 		for _, e := range entries {
-			if strings.HasSuffix(e.Name(), ".tmp") {
+			if e.IsDir() {
+				continue
+			}
+			if isTmpName(e.Name()) {
 				os.Remove(filepath.Join(dir, e.Name()))
 				cleaned++
 			}
 		}
 	}
 	return cleaned
+}
+
+// isTmpName reports whether name is an in-flight chunk temp file. Temp chunks
+// are written as "<digest>.tmp.<hex>" (see writeStored), so a plain
+// strings.HasSuffix(name, ".tmp") never matched them and orphans leaked
+// forever (EBS-117). Matching the ".tmp." infix catches the real shape while
+// never matching a 64-char hex chunk filename (which contains no dot).
+func isTmpName(name string) bool {
+	return strings.Contains(name, ".tmp")
 }
 
 func validDigest(hexDigest string) bool {

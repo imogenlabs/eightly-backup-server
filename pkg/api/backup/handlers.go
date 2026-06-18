@@ -19,6 +19,34 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
 
+// ingestSem bounds how many chunk/index/blob uploads may be in flight at once.
+// Each in-flight upload can hold up to 128 MiB resident (index/blob) or 4 MiB
+// (chunk), so without a cap N concurrent clients multiply directly into the heap
+// (EBS-116). At 32 slots the 128 MiB-class worst case is a ~4 GiB ceiling;
+// over-cap requests are shed with 503 + Retry-After rather than queued
+// unboundedly. The semaphore is process-global (one EBS server, many sessions).
+const maxConcurrentIngest = 32
+
+var ingestSem = make(chan struct{}, maxConcurrentIngest)
+
+// acquireIngest takes an ingest slot or, if the server is saturated, returns
+// false after telling the client to retry. The bool gates the upload body read.
+func acquireIngest(w http.ResponseWriter, r *http.Request) bool {
+	select {
+	case ingestSem <- struct{}{}:
+		return true
+	case <-r.Context().Done():
+		writeErr(w, http.StatusRequestTimeout, "request cancelled")
+		return false
+	default:
+		w.Header().Set("Retry-After", "1")
+		writeErr(w, http.StatusServiceUnavailable, "server busy, retry")
+		return false
+	}
+}
+
+func releaseIngest() { <-ingestSem }
+
 type Handler struct {
 	sessions *session.SessionManager
 	stores   *ds.Manager
@@ -147,6 +175,11 @@ func (h *Handler) handleUploadChunk(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 
+	if !acquireIngest(w, r) {
+		return
+	}
+	defer releaseIngest()
+
 	limited := http.MaxBytesReader(w, r.Body, 4*1024*1024)
 	data, err := io.ReadAll(limited)
 	if err != nil {
@@ -231,23 +264,37 @@ func (h *Handler) handleUploadFile(w http.ResponseWriter, r *http.Request, sessi
 }
 
 func (h *Handler) saveFile(w http.ResponseWriter, r *http.Request, session *session.BackupSession, filename string, maxSize int64) {
-	limited := http.MaxBytesReader(w, r.Body, maxSize)
-	data, err := io.ReadAll(limited)
-	if err != nil {
-		writeErr(w, http.StatusRequestEntityTooLarge, "file too large")
+	if !acquireIngest(w, r) {
 		return
 	}
+	defer releaseIngest()
+
+	// Stream the body straight to disk rather than io.ReadAll-ing it into RAM.
+	// Index blobs are up to 128 MiB; buffering them fully meant N concurrent
+	// uploads pinned N×128 MiB of heap (EBS-116). io.Copy streams in 32 KiB
+	// chunks, and MaxBytesReader still caps the total so an oversize body is
+	// rejected mid-stream.
+	limited := http.MaxBytesReader(w, r.Body, maxSize)
 
 	dest := filepath.Join(session.SnapDir, filename)
 	tmp := dest + ".tmp"
-	if err := writeFileAtomic(tmp, dest, data); err != nil {
-		serverErr(w, "writeFileAtomic", err)
+	written, err := streamFileAtomic(tmp, dest, limited)
+	if err != nil {
+		// MaxBytesReader signals an over-limit body via *http.MaxBytesError.
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			os.Remove(tmp)
+			writeErr(w, http.StatusRequestEntityTooLarge, "file too large")
+			return
+		}
+		os.Remove(tmp)
+		serverErr(w, "streamFileAtomic", err)
 		return
 	}
 
 	writeOK(w, map[string]interface{}{
 		"filename": filename,
-		"size":     len(data),
+		"size":     written,
 	})
 }
 
@@ -446,11 +493,31 @@ func validFilename(name, requiredExt string) bool {
 	return true
 }
 
-func writeFileAtomic(tmp, dest string, data []byte) error {
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return err
+// streamFileAtomic copies src into a fresh temp file, fsyncs it, and renames it
+// into place, returning the number of bytes written. It never buffers the whole
+// body in memory (EBS-116). A write/copy error leaves only the temp file, which
+// the caller removes.
+func streamFileAtomic(tmp, dest string, src io.Reader) (int64, error) {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		return 0, err
 	}
-	return os.Rename(tmp, dest)
+	n, copyErr := io.Copy(f, src)
+	if copyErr != nil {
+		f.Close()
+		return n, copyErr
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return n, err
+	}
+	if err := f.Close(); err != nil {
+		return n, err
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		return n, err
+	}
+	return n, nil
 }
 
 func writeOK(w http.ResponseWriter, data interface{}) {
