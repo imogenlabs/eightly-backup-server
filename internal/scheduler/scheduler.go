@@ -25,16 +25,21 @@ const DefaultInterval = 60 * time.Second
 type Scheduler struct {
 	dsMgr    *ds.Manager
 	cfgMgr   *cfg.Manager
+	active   bkp.ActiveSessions // in-flight sessions, so GC/prune skip live data (EBS-107)
 	interval time.Duration
 
 	mu      sync.Mutex
 	running map[string]bool // overlap guard, keyed by store:kind:job
 }
 
-func New(dsMgr *ds.Manager, cfgMgr *cfg.Manager) *Scheduler {
+// New builds a scheduler. active supplies the in-flight upload sessions so the
+// prune/GC jobs never delete a backup that is still uploading (EBS-107); it may
+// be nil only in tests where no ingest is possible.
+func New(dsMgr *ds.Manager, cfgMgr *cfg.Manager, active bkp.ActiveSessions) *Scheduler {
 	return &Scheduler{
 		dsMgr:    dsMgr,
 		cfgMgr:   cfgMgr,
+		active:   active,
 		interval: DefaultInterval,
 		running:  map[string]bool{},
 	}
@@ -209,13 +214,13 @@ func (s *Scheduler) runPruneGC(store ds.Config, job ds.PruneGCJob) {
 	}
 	if groups, err := ds.ListContent(store.Path); err == nil {
 		for _, g := range groups {
-			if _, err := bkp.RunPrune(store.Path, g.BackupType, g.BackupID, policy, false); err != nil {
+			if _, err := bkp.RunPruneSafe(store.Path, g.BackupType, g.BackupID, policy, false, s.active); err != nil {
 				log.Printf("[scheduler] %s: prune %s/%s failed: %v", store.Name, g.BackupType, g.BackupID, err)
 			}
 		}
 	}
 	t := tasks.Default.Start(store.Name, "gc", time.Now())
-	_, err := bkp.RunGCWithProgress(store.Path, func(cur, total int, stage string) {
+	_, err := bkp.RunGCSafe(store.Path, s.active, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
 	tasks.Default.Finish(t, err, time.Now())

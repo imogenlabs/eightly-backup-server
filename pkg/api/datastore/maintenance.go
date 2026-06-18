@@ -22,7 +22,7 @@ func (h *Handler) handleGC(w http.ResponseWriter, r *http.Request, name string) 
 		return
 	}
 	t := tasks.Default.Start(name, "gc", time.Now())
-	result, err := bkp.RunGCWithProgress(c.Path, func(cur, total int, stage string) {
+	result, err := bkp.RunGCSafe(c.Path, h.active, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
 	tasks.Default.Finish(t, err, time.Now())
@@ -75,6 +75,9 @@ func (h *Handler) handleCloudPush(w http.ResponseWriter, r *http.Request, name s
 func (h *Handler) handleTasks(w http.ResponseWriter, r *http.Request, name string) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if c := h.authorizedGet(w, r, name); c == nil {
 		return
 	}
 	writeOK(w, tasks.Default.List(name))
@@ -155,7 +158,7 @@ func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name strin
 		KeepMonthly: req.KeepMonthly,
 		KeepYearly:  req.KeepYearly,
 	}
-	result, err := bkp.RunPrune(c.Path, req.BackupType, req.BackupID, policy, req.DryRun)
+	result, err := bkp.RunPruneSafe(c.Path, req.BackupType, req.BackupID, policy, req.DryRun, h.active)
 	if err != nil {
 		serverErr(w, http.StatusInternalServerError, "RunPrune", err)
 		return

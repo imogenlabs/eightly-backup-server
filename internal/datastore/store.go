@@ -2,6 +2,7 @@ package datastore
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -50,8 +51,8 @@ func (m *Manager) path() string {
 }
 
 func (m *Manager) load() error {
-	data, err := os.ReadFile(m.path())
-	if os.IsNotExist(err) {
+	data, err := platform.ReadJSONWithRecovery(m.path())
+	if errors.Is(err, platform.ErrNoStore) {
 		m.stores = []Config{}
 		return nil
 	}

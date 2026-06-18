@@ -77,6 +77,16 @@ jobs:
       - name: go test -short ./...
         run: go test -short -count=1 -timeout 300s -p 4 ./...
 
+      # EBS-108 DoS gate: the .fidx reader must never allocate unboundedly or
+      # panic on a crafted header. The seed corpus runs above with the suite;
+      # this bounded fuzz pass extends coverage on every PR. GOMEMLIMIT makes a
+      # regressed (unbounded-make) reader fail fast instead of OOM-killing the
+      # runner.
+      - name: Fuzz ReadFixedIndex (EBS-108)
+        env:
+          GOMEMLIMIT: 1GiB
+        run: go test -run='^$' -fuzz='^FuzzReadFixedIndex$' -fuzztime=30s ./internal/backup/
+
   govulncheck:
     name: Vulnerability scan
     runs-on: [self-hosted, linux, x64]

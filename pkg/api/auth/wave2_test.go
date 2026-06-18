@@ -48,6 +48,49 @@ func TestCSRF_CookieMutationWithMatchingTokenAllowed(t *testing.T) {
 	}
 }
 
+// EBS-119: logout must be CSRF-protected. It used to be classified accessPublic,
+// which short-circuits the middleware before the CSRF gate, so a cross-origin
+// page could force-log-out an authenticated victim (a POST with the victim's
+// session cookie auto-attached, no CSRF token). Logout now lives on the user
+// tier and runs the double-submit gate.
+func TestCSRF_LogoutWithoutTokenRejected(t *testing.T) {
+	svc := tempService(t)
+	user, _ := svc.Store.Create("victim", "", "user", "secret123", false)
+	cookie := cookieFor(t, svc, user.ID)
+
+	handler := svc.Middleware(okHandler())
+
+	// Cross-origin forced logout: authenticated session cookie, NO CSRF token.
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for logout without CSRF token, got %d", rec.Code)
+	}
+}
+
+// A legitimate same-origin logout (session cookie + matching double-submit
+// token) still passes the gate, so the fix doesn't break real logout.
+func TestCSRF_LogoutWithMatchingTokenAllowed(t *testing.T) {
+	svc := tempService(t)
+	user, _ := svc.Store.Create("victim", "", "user", "secret123", false)
+	cookie := cookieFor(t, svc, user.ID)
+
+	handler := svc.Middleware(okHandler())
+
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	req.AddCookie(cookie)
+	addCSRF(req)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for logout with matching CSRF token, got %d", rec.Code)
+	}
+}
+
 // A mismatched header/cookie pair is rejected.
 func TestCSRF_MismatchedTokenRejected(t *testing.T) {
 	svc := tempService(t)

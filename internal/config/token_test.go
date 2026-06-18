@@ -62,3 +62,31 @@ func TestVerifyAPIToken(t *testing.T) {
 		t.Error("unexpired token should verify")
 	}
 }
+
+// EBS-113: an unparseable expiry must fail CLOSED. The old code only rejected
+// when time.Parse succeeded AND now.After(exp); a malformed/corrupt/tampered
+// expiry string slipped through the err==nil guard and was treated as a
+// non-expiring token — a permanent credential. Every garbage expiry here must
+// be rejected.
+func TestVerifyAPIToken_MalformedExpiryFailsClosed(t *testing.T) {
+	pt, hash, _ := GenerateAPIToken()
+	now := time.Date(2026, 6, 5, 12, 0, 0, 0, time.UTC)
+
+	badExpiries := []string{
+		"not-a-timestamp",
+		"99999999999",                  // bare epoch, not RFC3339
+		"2026-13-45T99:99:99Z",         // out-of-range fields
+		"2026-06-05",                   // date only, no time/zone
+		"Thu, 05 Jun 2026 12:00:00 GMT", // RFC1123, wrong format
+		"garbage",
+	}
+
+	for _, bad := range badExpiries {
+		m := &Manager{APITokens: tokenStore(
+			APIToken{Name: "bad", UserID: "u1", SecretHash: hash, Enabled: true, Expire: bad},
+		)}
+		if _, _, ok := m.VerifyAPIToken(pt, now); ok {
+			t.Errorf("token with unparseable expiry %q must be rejected (fail closed), but it verified", bad)
+		}
+	}
+}
