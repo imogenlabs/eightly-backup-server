@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log"
 )
 
 // FixedIndexMagic identifies an EBS .fidx file.
@@ -100,6 +101,11 @@ func ReadFixedIndex(r io.Reader) (FixedIndexHeader, [][32]byte, error) {
 		numChunks++ // ceil, without the wrap-prone (a+b-1)/b form
 	}
 	if numChunks > maxFixedIndexChunks {
+		// A header claiming far more chunks than any real backup is an OOM-DoS
+		// probe (EBS-108 / T1499). Reject AND log so the attempt is visible —
+		// the parser has no request context, so the signal is the crafted count.
+		log.Printf("[SECURITY] fidx.chunk_count_exceeded count=%d max=%d reason=%q",
+			numChunks, maxFixedIndexChunks, "oversized .fidx header rejected before allocation")
 		return header, nil, fmt.Errorf("fidx chunk count %d exceeds max %d", numChunks, maxFixedIndexChunks)
 	}
 

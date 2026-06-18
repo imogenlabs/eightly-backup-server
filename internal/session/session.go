@@ -57,6 +57,14 @@ func validateBackupID(backupID string) error {
 	return nil
 }
 
+// ownerOrAnon renders an empty owner as "anon" for security log attribution.
+func ownerOrAnon(owner string) string {
+	if owner == "" {
+		return "anon"
+	}
+	return owner
+}
+
 // confinedWithin reports whether child resolves to a path inside (or equal to)
 // root, after cleaning. Both are compared with a trailing separator so that
 // "/data/foo" is not considered inside "/data/foobar". This is the defence in
@@ -175,6 +183,8 @@ func (sm *SessionManager) CreateForOwner(storeName, backupType, backupID string,
 	// (EBS-112). This rejects separators, traversal ("..") and other unsafe
 	// tokens up front.
 	if err := validateBackupID(backupID); err != nil {
+		log.Printf("[SECURITY] session.backup_id_rejected owner=%q store=%q reason=%q",
+			ownerOrAnon(owner), storeName, err.Error())
 		return nil, err
 	}
 
@@ -190,6 +200,8 @@ func (sm *SessionManager) CreateForOwner(storeName, backupType, backupID string,
 	// A backup_id that somehow escaped validation (or a future relaxation of it)
 	// must never let MkdirAll write outside the datastore.
 	if !confinedWithin(cfg.Path, snapDir) {
+		log.Printf("[SECURITY] session.backup_id_rejected owner=%q store=%q reason=%q",
+			ownerOrAnon(owner), storeName, "resolved snapshot dir escapes datastore root")
 		return nil, fmt.Errorf("invalid backup_id %q: escapes datastore root", backupID)
 	}
 

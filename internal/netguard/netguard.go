@@ -15,6 +15,7 @@ package netguard
 import (
 	"context"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"strconv"
@@ -65,11 +66,18 @@ func ipBlocked(ip net.IP) bool {
 }
 
 // CheckIP returns an error if ip is in a denied range and allowPrivate is false.
+// A blocked address is the canonical SSRF signal (loopback / link-local /
+// metadata / RFC1918), so it emits a server-side [SECURITY] event in addition
+// to returning the error to the caller (T1090). Every egress decision funnels
+// through here — ValidateHost/ValidateURL/ValidateEndpoint and the dial-time
+// rebind pin in Dialer — so this is the one place that sees the blocked host.
 func CheckIP(ip net.IP, allowPrivate bool) error {
 	if allowPrivate {
 		return nil
 	}
 	if ipBlocked(ip) {
+		log.Printf("[SECURITY] netguard.ssrf_blocked ip=%s reason=%q",
+			ip, "egress to loopback/link-local/private/metadata range")
 		return fmt.Errorf("target address %s is in a blocked range (loopback/link-local/private); enable allow_private to permit it", ip)
 	}
 	return nil
