@@ -655,7 +655,9 @@ func TestMiddleware_PassesThroughPublicPaths(t *testing.T) {
 		"/api/auth/login",
 		"/api/auth/status",
 		"/api/auth/setup",
-		"/api/auth/logout",
+		// NOTE: /api/auth/logout is intentionally NOT public — it now requires an
+		// authenticated session + CSRF token so it can't be force-triggered
+		// cross-origin (EBS-119). See TestCSRF_Logout* in wave2_test.go.
 	}
 
 	for _, path := range publicPaths {
@@ -907,7 +909,7 @@ func TestIsPublic(t *testing.T) {
 		{"/api/auth/login", true},
 		{"/api/auth/status", true},
 		{"/api/auth/setup", true},
-		{"/api/auth/logout", true},
+		{"/api/auth/logout", false}, // EBS-119: logout is authenticated + CSRF-gated, not public
 		{"/dashboard", true},
 		{"/", true},
 		{"/api/datastores", false},

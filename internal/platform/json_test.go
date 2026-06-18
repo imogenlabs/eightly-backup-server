@@ -2,6 +2,7 @@ package platform
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -191,5 +192,138 @@ func TestAtomicWriteJSON_OverwritePreservesIntegrity(t *testing.T) {
 		if result["iteration"] != i {
 			t.Fatalf("iteration %d: expected %d, got %d", i, i, result["iteration"])
 		}
+	}
+}
+
+func TestReadJSONWithRecovery_LivePathPreferred(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.json")
+
+	if err := os.WriteFile(path, []byte(`{"v":"live"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".bak", []byte(`{"v":"bak"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := ReadJSONWithRecovery(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]string
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["v"] != "live" {
+		t.Fatalf("live path must win over .bak, got %q", got["v"])
+	}
+}
+
+// TestReadJSONWithRecovery_FromBackup is the core EBS-114 case: live path absent,
+// good copy in .bak (the exact state a crash in the rename window leaves). The
+// data must be recovered AND the .bak promoted back to the live path so the next
+// save does not destroy the backup.
+func TestReadJSONWithRecovery_FromBackup(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.json")
+
+	if err := os.WriteFile(path+".bak", []byte(`{"v":"recovered"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := ReadJSONWithRecovery(path)
+	if err != nil {
+		t.Fatalf("must recover from .bak, got error: %v", err)
+	}
+	var got map[string]string
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["v"] != "recovered" {
+		t.Fatalf("expected recovered, got %q", got["v"])
+	}
+	// .bak was promoted to the live path.
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("expected live path restored from .bak, stat err=%v", err)
+	}
+}
+
+// TestReadJSONWithRecovery_FromTmp covers a crash before .bak ever existed:
+// only the freshly-written .tmp survives.
+func TestReadJSONWithRecovery_FromTmp(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.json")
+
+	if err := os.WriteFile(path+".tmp", []byte(`{"v":"fromtmp"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := ReadJSONWithRecovery(path)
+	if err != nil {
+		t.Fatalf("must recover from .tmp, got error: %v", err)
+	}
+	var got map[string]string
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["v"] != "fromtmp" {
+		t.Fatalf("expected fromtmp, got %q", got["v"])
+	}
+}
+
+// TestReadJSONWithRecovery_CorruptLiveFallsBack: live path present but truncated
+// garbage; the recovery must skip it and fall back to the valid .bak rather than
+// failing or returning corrupt data.
+func TestReadJSONWithRecovery_CorruptLiveFallsBack(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.json")
+
+	if err := os.WriteFile(path, []byte(`{"v":`), 0600); err != nil { // torn write
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".bak", []byte(`{"v":"good"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := ReadJSONWithRecovery(path)
+	if err != nil {
+		t.Fatalf("corrupt live must fall back to .bak, got error: %v", err)
+	}
+	var got map[string]string
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["v"] != "good" {
+		t.Fatalf("expected good, got %q", got["v"])
+	}
+}
+
+func TestReadJSONWithRecovery_NoStoreIsFirstRun(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.json")
+
+	_, err := ReadJSONWithRecovery(path)
+	if !errors.Is(err, ErrNoStore) {
+		t.Fatalf("expected ErrNoStore for a fresh path, got %v", err)
+	}
+}
+
+func TestReadJSONWithRecovery_AllCorruptFailsLoud(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.json")
+
+	if err := os.WriteFile(path, []byte(`{bad`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".bak", []byte(`also bad`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := ReadJSONWithRecovery(path)
+	if err == nil {
+		t.Fatal("all-corrupt store must fail loud, not return nil")
+	}
+	if errors.Is(err, ErrNoStore) {
+		t.Fatal("corrupt-but-present store must NOT be reported as a first-run empty store")
 	}
 }

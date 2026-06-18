@@ -7,9 +7,35 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
+
+// ActiveSessions is the read-only view GC and prune need of the in-flight backup
+// sessions, so they never sweep chunks or directories belonging to a backup that
+// is still uploading. It is implemented by *session.SessionManager and injected
+// from above — internal/backup cannot import internal/session (that package
+// imports this one), so the dependency is inverted through this interface.
+//
+// A backup writes its chunks (refcount 0) to the shared chunk store BEFORE it
+// uploads the index files that reference them and finalizes its manifest at
+// Finish. During that window the chunks are live but look unreferenced, and the
+// snapshot's timestamp directory exists but has no manifest. GC/prune that run
+// in that window — and they are triggered on a schedule, on disk mount, and by
+// API — would delete live in-flight data (EBS-107). These accessors let GC keep
+// such chunks and let prune keep such directories.
+type ActiveSessions interface {
+	// ActiveSnapDirs returns the absolute snapshot directories of every session
+	// that has not yet finished or been cancelled.
+	ActiveSnapDirs() []string
+	// OldestActiveStart returns the creation time of the oldest active session
+	// and true, or the zero time and false when no session is active. GC uses it
+	// as a liveness floor: any chunk file written at or after this instant may
+	// belong to an in-flight backup whose index is not on disk yet, so it must
+	// not be swept regardless of its current refcount.
+	OldestActiveStart() (time.Time, bool)
+}
 
 type GCResult struct {
 	ChunksTotal      int    `json:"chunks_total"`
@@ -19,24 +45,62 @@ type GCResult struct {
 	BytesFreedHuman  string `json:"bytes_freed_human"`
 }
 
+// RunGC runs garbage collection with no active-session coordination. Safe only
+// when no backup can be in flight (e.g. tests, or a single-shot offline tool).
+// Live server paths must use RunGCSafe so an in-flight backup's chunks are never
+// swept (EBS-107).
 func RunGC(datastorePath string) (*GCResult, error) {
-	return RunGCWithProgress(datastorePath, nil)
+	return RunGCSafe(datastorePath, nil, nil)
 }
 
-// RunGCWithProgress runs garbage collection using the DB-backed chunk index:
+// RunGCWithProgress runs GC with progress reporting but no active-session
+// coordination. Prefer RunGCSafe on any path where a backup may be uploading.
+func RunGCWithProgress(datastorePath string, onProgress func(cur, total int, stage string)) (*GCResult, error) {
+	return RunGCSafe(datastorePath, nil, onProgress)
+}
+
+// RunGCSafe runs garbage collection using the DB-backed chunk index:
 // liveness is recomputed from the snapshot index files (the ground truth, read
 // in their real binary format), refcounts are rebuilt in the index, and only
 // chunks with refcount 0 are swept. Enumeration is O(rows) over the index — no
 // filesystem walk of the whole chunk store, and no dependence on atime. The
 // index self-heals on each run, so a crashed/stale index can never cause a
 // referenced chunk to be deleted. onProgress may be nil.
-func RunGCWithProgress(datastorePath string, onProgress func(cur, total int, stage string)) (*GCResult, error) {
+//
+// active (may be nil) makes the sweep session-aware (EBS-107): chunks referenced
+// by index files already written into an active session's snapshot directory are
+// added to the referenced set, and — because a backup uploads its chunks before
+// its index — any chunk file whose mtime is at or after the oldest active
+// session's start time is skipped even if it currently looks unreferenced. The
+// liveness floor is sampled BEFORE the index scan so a session that starts
+// mid-GC can only widen (never narrow) the protected window.
+func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur, total int, stage string)) (*GCResult, error) {
 	report := func(cur, total int, stage string) {
 		if onProgress != nil {
 			onProgress(cur, total, stage)
 		}
 	}
 	report(0, 0, "scanning index files")
+
+	// Sample the active-session liveness floor BEFORE doing any work. Sampling
+	// first means a session that starts while GC is running can only push the
+	// floor earlier on the NEXT run, never expose a chunk this run: this run's
+	// floor is already at least as old as anything it will sweep against.
+	var (
+		sessionFloor   time.Time
+		haveFloor      bool
+		activeSnapDirs []string
+	)
+	if active != nil {
+		sessionFloor, haveFloor = active.OldestActiveStart()
+		activeSnapDirs = active.ActiveSnapDirs()
+		if haveFloor {
+			// Subtract a safety margin so a chunk written immediately after a
+			// session started — but recorded with a coarse-granularity mtime that
+			// rounds just below the wall-clock CreatedAt — is still protected.
+			sessionFloor = sessionFloor.Add(-2 * time.Second)
+		}
+	}
 
 	cs := NewChunkStore(datastorePath)
 	if !cs.IsInitialized() {
@@ -73,6 +137,23 @@ func RunGCWithProgress(datastorePath string, onProgress func(cur, total int, sta
 	if err != nil {
 		return nil, fmt.Errorf("scan index files: %w", err)
 	}
+	// Fold in chunks already referenced by index files an active session has
+	// uploaded into its (non-finalized) snapshot directory (EBS-107). collect
+	// above walks the same tree, so these are normally already present — but the
+	// session set is the authoritative answer to "is this snapshot live", and a
+	// directory can be skipped by the walk on a transient error, so re-add them
+	// explicitly. Errors reading an in-flight index are ignored here (the file
+	// may be mid-write); the mtime floor below is the backstop for chunks whose
+	// index is not on disk at all yet.
+	for _, snapDir := range activeSnapDirs {
+		digs, derr := SnapshotDigests(snapDir)
+		if derr != nil {
+			continue
+		}
+		for _, d := range digs {
+			referenced[d] = struct{}{}
+		}
+	}
 	if err := idx.Rebuild(referenced); err != nil {
 		return nil, fmt.Errorf("rebuild refcounts: %w", err)
 	}
@@ -86,6 +167,7 @@ func RunGCWithProgress(datastorePath string, onProgress func(cur, total int, sta
 	result := &GCResult{ChunksTotal: int(total), ChunksReferenced: len(referenced)}
 	report(0, len(zero), "sweeping unreferenced chunks")
 	var deleted []string
+	skippedInflight := 0
 	for i, digest := range zero {
 		if i%256 == 0 {
 			report(i, len(zero), "sweeping unreferenced chunks")
@@ -94,7 +176,17 @@ func RunGCWithProgress(datastorePath string, onProgress func(cur, total int, sta
 		if perr != nil {
 			continue
 		}
-		if info, serr := os.Stat(p); serr == nil {
+		info, serr := os.Stat(p)
+		if serr == nil && haveFloor && !info.ModTime().Before(sessionFloor) {
+			// A chunk written at or after the oldest active session's start may
+			// belong to an in-flight backup whose index has not landed yet
+			// (EBS-107). Keep both the chunk file AND its index row — dropping
+			// the row would erase the inventory entry for live data, and the
+			// next GC after the session finishes will reconcile it normally.
+			skippedInflight++
+			continue
+		}
+		if serr == nil {
 			if derr := cs.DeleteChunk(digest); derr != nil {
 				log.Printf("[gc] failed to delete chunk %s: %v", digest[:12], derr)
 				continue
@@ -110,8 +202,13 @@ func RunGCWithProgress(datastorePath string, onProgress func(cur, total int, sta
 	}
 
 	result.BytesFreedHuman = FormatSize(uint64(result.BytesFreed))
-	log.Printf("[gc] complete: %d total, %d referenced, %d removed, %s freed",
-		result.ChunksTotal, result.ChunksReferenced, result.ChunksRemoved, result.BytesFreedHuman)
+	if skippedInflight > 0 {
+		log.Printf("[gc] complete: %d total, %d referenced, %d removed, %s freed (%d kept: in-flight backup)",
+			result.ChunksTotal, result.ChunksReferenced, result.ChunksRemoved, result.BytesFreedHuman, skippedInflight)
+	} else {
+		log.Printf("[gc] complete: %d total, %d referenced, %d removed, %s freed",
+			result.ChunksTotal, result.ChunksReferenced, result.ChunksRemoved, result.BytesFreedHuman)
+	}
 	return result, nil
 }
 

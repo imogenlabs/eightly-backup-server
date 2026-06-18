@@ -32,6 +32,7 @@ func main() {
 	pre := fs.String("pre", "", "comma-separated pre-backup hook commands")
 	post := fs.String("post", "", "comma-separated post-backup hook commands")
 	out := fs.String("out", "", "file to write the issued API token to (enroll mode)")
+	keyfile := fs.String("keyfile", "", "datastore master key file (restore: verifies the manifest signature)")
 	snapshot := fs.Bool("snapshot", false, "take a point-in-time snapshot (VSS on Windows)")
 	var volumes stringList
 	fs.Var(&volumes, "volume", "docker volume to back up (repeatable)")
@@ -66,6 +67,13 @@ func main() {
 		if *dest == "" {
 			fmt.Fprintln(os.Stderr, "error: restore needs -dest")
 			os.Exit(2)
+		}
+		if *keyfile != "" {
+			key, err := os.ReadFile(*keyfile)
+			if err != nil {
+				log.Fatalf("read keyfile: %v", err)
+			}
+			cfg.MasterKey = key
 		}
 		res, err := agent.Restore(cfg, *ts, *dest, logln)
 		if err != nil {

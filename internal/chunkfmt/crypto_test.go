@@ -204,3 +204,14 @@ func TestGenerateSalt(t *testing.T) {
 		t.Fatal("two generated salts should not be equal")
 	}
 }
+
+// TestDeriveKeyIterationCount gates the PBKDF2 work factor against the OWASP
+// Password Storage Cheat Sheet floor for PBKDF2-HMAC-SHA256 (>= 600,000). If a
+// future edit lowers pbkdf2Iterations below the floor, this test fails the build
+// rather than silently weakening passphrase-derived keys (EBS-118 / SA-021).
+func TestDeriveKeyIterationCount(t *testing.T) {
+	const owaspFloor = 600_000
+	if pbkdf2Iterations < owaspFloor {
+		t.Fatalf("pbkdf2Iterations = %d, must be >= %d (OWASP PBKDF2-HMAC-SHA256 floor)", pbkdf2Iterations, owaspFloor)
+	}
+}

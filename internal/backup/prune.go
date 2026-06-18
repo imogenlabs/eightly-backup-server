@@ -32,11 +32,46 @@ type snapshotEntry struct {
 	keep bool
 }
 
+// RunPrune applies a retention policy with no active-session coordination. Safe
+// only when no backup can be in flight (tests / offline tooling). Live server
+// paths must use RunPruneSafe so an in-flight backup's snapshot directory is
+// never removed out from under it (EBS-107).
 func RunPrune(datastorePath, backupType, backupID string, policy RetentionPolicy, dryRun bool) (*PruneResult, error) {
+	return RunPruneSafe(datastorePath, backupType, backupID, policy, dryRun, nil)
+}
+
+// RunPruneSafe applies a retention policy to one backup group, skipping any
+// snapshot directory that belongs to an active upload session (EBS-107). An
+// in-flight snapshot's timestamp directory already exists on disk but has no
+// manifest yet, so a retention sweep that runs mid-backup would RemoveAll it and
+// destroy the upload in progress. active (may be nil) supplies the set of live
+// snapshot directories to force-keep.
+func RunPruneSafe(datastorePath, backupType, backupID string, policy RetentionPolicy, dryRun bool, active ActiveSessions) (*PruneResult, error) {
 	groupPath := filepath.Join(datastorePath, backupType, backupID)
 	entries, err := os.ReadDir(groupPath)
 	if err != nil {
 		return nil, fmt.Errorf("read group dir %s: %w", groupPath, err)
+	}
+
+	// Build the set of live snapshot directories (absolute, cleaned) so they can
+	// never be selected for removal regardless of the retention math.
+	activeDirs := map[string]struct{}{}
+	if active != nil {
+		for _, d := range active.ActiveSnapDirs() {
+			if abs, aerr := filepath.Abs(d); aerr == nil {
+				activeDirs[filepath.Clean(abs)] = struct{}{}
+			} else {
+				activeDirs[filepath.Clean(d)] = struct{}{}
+			}
+		}
+	}
+	isActive := func(dir string) bool {
+		key := filepath.Clean(dir)
+		if abs, aerr := filepath.Abs(dir); aerr == nil {
+			key = filepath.Clean(abs)
+		}
+		_, ok := activeDirs[key]
+		return ok
 	}
 
 	var snapshots []*snapshotEntry
@@ -69,6 +104,13 @@ func RunPrune(datastorePath, backupType, backupID string, policy RetentionPolicy
 	result := &PruneResult{DryRun: dryRun}
 	for _, s := range snapshots {
 		ts := s.time.UTC().Format("2006-01-02T15:04:05Z")
+		// An active upload's directory is force-kept even if retention would drop
+		// it (EBS-107). Treated as kept so the result reflects reality.
+		if isActive(s.dir) {
+			result.Kept++
+			result.KeptSnapshots = append(result.KeptSnapshots, ts)
+			continue
+		}
 		if s.keep {
 			result.Kept++
 			result.KeptSnapshots = append(result.KeptSnapshots, ts)

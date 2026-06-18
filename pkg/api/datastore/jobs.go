@@ -13,9 +13,7 @@ import (
 )
 
 func (h *Handler) handlePruneGC(w http.ResponseWriter, r *http.Request, dsName, jobName string) {
-	c := h.mgr.Get(dsName)
-	if c == nil {
-		writeErr(w, http.StatusNotFound, "datastore not found")
+	if c := h.authorizedGet(w, r, dsName); c == nil {
 		return
 	}
 	jm, err := ds.NewJobManager(dsName)
@@ -55,9 +53,8 @@ func (h *Handler) handlePruneGC(w http.ResponseWriter, r *http.Request, dsName, 
 }
 
 func (h *Handler) handleSyncJobs(w http.ResponseWriter, r *http.Request, dsName, jobName string) {
-	c := h.mgr.Get(dsName)
+	c := h.authorizedGet(w, r, dsName)
 	if c == nil {
-		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 
@@ -184,9 +181,7 @@ func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string)
 }
 
 func (h *Handler) handleVerifyJobs(w http.ResponseWriter, r *http.Request, dsName, jobName string) {
-	c := h.mgr.Get(dsName)
-	if c == nil {
-		writeErr(w, http.StatusNotFound, "datastore not found")
+	if c := h.authorizedGet(w, r, dsName); c == nil {
 		return
 	}
 	jm, err := ds.NewJobManager(dsName)

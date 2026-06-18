@@ -53,10 +53,13 @@ func buildPolicy() []rule {
 		{Method: "", Prefix: "/api/auth/login", Level: accessPublic},
 		{Method: "", Prefix: "/api/auth/setup", Level: accessPublic},
 		{Method: "", Prefix: "/api/auth/status", Level: accessPublic},
-		{Method: "", Prefix: "/api/auth/logout", Level: accessPublic},
 		{Method: "", Prefix: "/api/agents/enroll", Exact: true, Level: accessPublic}, // token-gated exchange
 
 		// --- Authenticated, self-service ---
+		// Logout is authenticated, not public: routing it through the user tier
+		// runs the CSRF double-submit gate (the public tier short-circuits before
+		// the CSRF check), so a cross-origin forced-logout is rejected (EBS-119).
+		{Method: "", Prefix: "/api/auth/logout", Level: accessUser},
 		{Method: "", Prefix: "/api/auth/me", Level: accessUser},
 		{Method: "", Prefix: "/api/auth/change-password", Level: accessUser},
 		{Method: "", Prefix: "/api/system/version", Level: accessUser},

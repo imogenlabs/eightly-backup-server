@@ -4,10 +4,13 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +23,57 @@ import (
 
 var validTypes = map[string]bool{"vm": true, "ct": true, "host": true}
 
+// validBackupID constrains backup_id to a safe filesystem token: letters,
+// digits, dot, underscore and hyphen only. This is intentionally stricter than
+// "no separators" — it bans path separators and traversal sequences ("..", "/",
+// "\\") and also drops control/space/glob characters that have no business in a
+// backup group name (EBS-112). The leading-character ban on dot/hyphen stops
+// "." / ".." and hidden/option-looking names.
+var validBackupID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// ErrTooManySessions is returned when the active-session cap is reached. The API
+// layer maps it to HTTP 429 Too Many Requests (EBS-115).
+var ErrTooManySessions = errors.New("too many active backup sessions")
+
+// DefaultMaxSessions caps concurrent in-flight upload sessions server-wide.
+const DefaultMaxSessions = 50
+
+// DefaultMaxSessionsPerUser caps concurrent in-flight sessions for one owner, so
+// a single client cannot exhaust the global cap (EBS-115).
+const DefaultMaxSessionsPerUser = 10
+
+// validateBackupID rejects a backup_id that is empty or contains anything that
+// could escape the datastore group directory (EBS-112).
+func validateBackupID(backupID string) error {
+	if backupID == "" {
+		return fmt.Errorf("backup_id is required")
+	}
+	if !validBackupID.MatchString(backupID) {
+		return fmt.Errorf("invalid backup_id %q: only letters, digits, '.', '_' and '-' are allowed (no path separators)", backupID)
+	}
+	if backupID == "." || backupID == ".." {
+		return fmt.Errorf("invalid backup_id %q", backupID)
+	}
+	return nil
+}
+
+// confinedWithin reports whether child resolves to a path inside (or equal to)
+// root, after cleaning. Both are compared with a trailing separator so that
+// "/data/foo" is not considered inside "/data/foobar". This is the defence in
+// depth backing the charset check on backup_id (EBS-112).
+func confinedWithin(root, child string) bool {
+	rootClean := filepath.Clean(root)
+	childClean := filepath.Clean(child)
+	if childClean == rootClean {
+		return true
+	}
+	prefix := rootClean
+	if !strings.HasSuffix(prefix, string(os.PathSeparator)) {
+		prefix += string(os.PathSeparator)
+	}
+	return strings.HasPrefix(childClean, prefix)
+}
+
 type BackupSession struct {
 	ID         string    `json:"id"`
 	Store      string    `json:"store"`
@@ -28,6 +82,9 @@ type BackupSession struct {
 	BackupTime time.Time `json:"backup_time"`
 	CreatedAt  time.Time `json:"created_at"`
 	SnapDir    string    `json:"snap_dir"`
+	// Owner is the user ID that created the session, used for the per-user cap
+	// (EBS-115). Empty for callers that do not attribute an owner.
+	Owner string `json:"owner,omitempty"`
 
 	mu         sync.Mutex
 	lastAccess time.Time
@@ -59,6 +116,11 @@ type SessionManager struct {
 	stores   *ds.Manager
 	timeout  time.Duration
 
+	// maxSessions caps total concurrent sessions; maxPerUser caps per owner
+	// (EBS-115). Zero means unlimited (used by some tests).
+	maxSessions int
+	maxPerUser  int
+
 	stop     chan struct{}
 	stopOnce sync.Once
 	done     chan struct{}
@@ -66,14 +128,25 @@ type SessionManager struct {
 
 func NewSessionManager(stores *ds.Manager) *SessionManager {
 	sm := &SessionManager{
-		sessions: make(map[string]*BackupSession),
-		stores:   stores,
-		timeout:  6 * time.Hour,
-		stop:     make(chan struct{}),
-		done:     make(chan struct{}),
+		sessions:    make(map[string]*BackupSession),
+		stores:      stores,
+		timeout:     6 * time.Hour,
+		maxSessions: DefaultMaxSessions,
+		maxPerUser:  DefaultMaxSessionsPerUser,
+		stop:        make(chan struct{}),
+		done:        make(chan struct{}),
 	}
 	go sm.cleanup()
 	return sm
+}
+
+// SetLimits overrides the concurrent-session caps (EBS-115). A non-positive
+// value leaves that cap unlimited. Intended for configuration at startup.
+func (sm *SessionManager) SetLimits(maxSessions, maxPerUser int) {
+	sm.mu.Lock()
+	sm.maxSessions = maxSessions
+	sm.maxPerUser = maxPerUser
+	sm.mu.Unlock()
 }
 
 // Close stops the background cleanup goroutine and blocks until it has exited.
@@ -86,12 +159,23 @@ func (sm *SessionManager) Close() {
 	<-sm.done
 }
 
+// Create opens a new backup session with no owner attribution. Prefer
+// CreateForOwner from the API so the per-user cap applies (EBS-115).
 func (sm *SessionManager) Create(storeName, backupType, backupID string, backupTime time.Time) (*BackupSession, error) {
+	return sm.CreateForOwner(storeName, backupType, backupID, backupTime, "")
+}
+
+// CreateForOwner opens a new backup session attributed to owner (user ID), used
+// to enforce the per-user concurrency cap (EBS-115). owner may be empty.
+func (sm *SessionManager) CreateForOwner(storeName, backupType, backupID string, backupTime time.Time, owner string) (*BackupSession, error) {
 	if !validTypes[backupType] {
 		return nil, fmt.Errorf("invalid backup type: %s (must be vm, ct, or host)", backupType)
 	}
-	if backupID == "" {
-		return nil, fmt.Errorf("backup_id is required")
+	// Validate backup_id against a strict charset BEFORE it ever touches a path
+	// (EBS-112). This rejects separators, traversal ("..") and other unsafe
+	// tokens up front.
+	if err := validateBackupID(backupID); err != nil {
+		return nil, err
 	}
 
 	cfg := sm.stores.Get(storeName)
@@ -101,19 +185,34 @@ func (sm *SessionManager) Create(storeName, backupType, backupID string, backupT
 
 	ts := backupTime.UTC().Format("2006-01-02T15:04:05Z")
 	snapDir := filepath.Join(cfg.Path, backupType, backupID, ts)
-	// Snapshot dirs hold manifests/backup contents; keep them owner-only
-	// (SA-020 / EBS-91).
-	if err := os.MkdirAll(snapDir, 0700); err != nil {
-		return nil, fmt.Errorf("create snapshot dir: %w", err)
+	// Defence in depth (EBS-112): even with the charset check above, confirm the
+	// resolved snapshot dir is confined to the datastore root before creating it.
+	// A backup_id that somehow escaped validation (or a future relaxation of it)
+	// must never let MkdirAll write outside the datastore.
+	if !confinedWithin(cfg.Path, snapDir) {
+		return nil, fmt.Errorf("invalid backup_id %q: escapes datastore root", backupID)
 	}
 
-	cs := bkp.NewChunkStore(cfg.Path)
-	if !cs.IsInitialized() {
-		if err := cs.Init(); err != nil {
-			return nil, fmt.Errorf("init chunk store: %w", err)
+	// Enforce concurrency caps under the same lock that registers the session, so
+	// the count cannot be raced past the limit (EBS-115). The cap check and the
+	// insert must be atomic; the heavier filesystem work below is reserved first.
+	sm.mu.Lock()
+	if sm.maxSessions > 0 && len(sm.sessions) >= sm.maxSessions {
+		sm.mu.Unlock()
+		return nil, fmt.Errorf("%w: %d active (limit %d)", ErrTooManySessions, len(sm.sessions), sm.maxSessions)
+	}
+	if owner != "" && sm.maxPerUser > 0 {
+		userCount := 0
+		for _, s := range sm.sessions {
+			if s.Owner == owner {
+				userCount++
+			}
+		}
+		if userCount >= sm.maxPerUser {
+			sm.mu.Unlock()
+			return nil, fmt.Errorf("%w: %d active for this user (limit %d)", ErrTooManySessions, userCount, sm.maxPerUser)
 		}
 	}
-
 	now := time.Now()
 	session := &BackupSession{
 		ID:         uuid.New().String(),
@@ -123,15 +222,37 @@ func (sm *SessionManager) Create(storeName, backupType, backupID string, backupT
 		BackupTime: backupTime,
 		CreatedAt:  now,
 		SnapDir:    snapDir,
+		Owner:      owner,
 		lastAccess: now,
 	}
-
-	sm.mu.Lock()
 	sm.sessions[session.ID] = session
 	sm.mu.Unlock()
 
+	// Filesystem setup happens after the slot is reserved. If it fails, release
+	// the slot so a failed Create does not permanently consume a cap slot.
+	if err := os.MkdirAll(snapDir, 0700); err != nil {
+		sm.releaseSlot(session.ID)
+		return nil, fmt.Errorf("create snapshot dir: %w", err)
+	}
+
+	cs := bkp.NewChunkStore(cfg.Path)
+	if !cs.IsInitialized() {
+		if err := cs.Init(); err != nil {
+			sm.releaseSlot(session.ID)
+			return nil, fmt.Errorf("init chunk store: %w", err)
+		}
+	}
+
 	log.Printf("[backup] session %s created: store=%s type=%s id=%s", session.ID[:8], storeName, backupType, backupID)
 	return session, nil
+}
+
+// releaseSlot removes a session that failed to fully initialize, freeing its
+// cap slot (EBS-115).
+func (sm *SessionManager) releaseSlot(id string) {
+	sm.mu.Lock()
+	delete(sm.sessions, id)
+	sm.mu.Unlock()
 }
 
 func (sm *SessionManager) Get(sessionID string) *BackupSession {
@@ -209,6 +330,39 @@ func (sm *SessionManager) ActiveCount() int {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	return len(sm.sessions)
+}
+
+// ActiveSnapDirs returns the snapshot directory of every in-flight session. A
+// session is in-flight exactly while it is in the map: Finish, Cancel and the
+// idle cleanup all delete it. Used by GC and prune to avoid touching a backup
+// that is still uploading (EBS-107). Implements backup.ActiveSessions.
+func (sm *SessionManager) ActiveSnapDirs() []string {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	dirs := make([]string, 0, len(sm.sessions))
+	for _, s := range sm.sessions {
+		dirs = append(dirs, s.SnapDir)
+	}
+	return dirs
+}
+
+// OldestActiveStart returns the CreatedAt of the oldest in-flight session and
+// true, or the zero time and false when none is active. GC uses it as a liveness
+// floor: a chunk written at or after this instant may belong to an in-flight
+// backup whose index has not landed yet, so it must not be swept (EBS-107).
+// Implements backup.ActiveSessions.
+func (sm *SessionManager) OldestActiveStart() (time.Time, bool) {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	var oldest time.Time
+	found := false
+	for _, s := range sm.sessions {
+		if !found || s.CreatedAt.Before(oldest) {
+			oldest = s.CreatedAt
+			found = true
+		}
+	}
+	return oldest, found
 }
 
 func (sm *SessionManager) cleanup() {

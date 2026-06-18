@@ -2,8 +2,8 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
 	"regexp"
 	"sync"
 	"time"
@@ -118,8 +118,8 @@ func newStore[T named](filename string) (*Store[T], error) {
 }
 
 func (s *Store[T]) load() error {
-	data, err := os.ReadFile(s.filePath)
-	if os.IsNotExist(err) {
+	data, err := platform.ReadJSONWithRecovery(s.filePath)
+	if errors.Is(err, platform.ErrNoStore) {
 		s.items = []T{}
 		return nil
 	}
