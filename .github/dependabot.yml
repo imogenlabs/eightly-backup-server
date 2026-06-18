@@ -1,0 +1,28 @@
+version: 2
+updates:
+  # Keep SHA-pinned GitHub Actions current. Dependabot bumps the pinned commit
+  # and updates the trailing `# vX` comment, so we get patched actions without
+  # giving up the immutable-SHA supply-chain guarantee.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    labels:
+      - dependencies
+      - github-actions
+
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    labels:
+      - dependencies
+      - go
+
+  - package-ecosystem: npm
+    directory: /web/ebs-dashboard
+    schedule:
+      interval: weekly
+    labels:
+      - dependencies
+      - frontend
