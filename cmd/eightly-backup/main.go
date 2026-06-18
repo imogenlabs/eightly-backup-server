@@ -164,7 +164,27 @@ func main() {
 	fmt.Printf("Eight.ly Backup Server %s starting on port %s\n", buildVersion, port)
 
 	handler := securityHeaders(authService.Middleware(http.DefaultServeMux))
-	log.Fatal(http.ListenAndServe(port, handler))
+	srv := newHTTPServer(port, handler)
+	log.Fatal(srv.ListenAndServe())
+}
+
+// newHTTPServer builds the inbound HTTP server with explicit timeouts (EBS-110).
+// The default http.Server leaves every timeout at zero (infinite), which lets a
+// slowloris client hold a connection open indefinitely by trickling request
+// headers a byte at a time and exhaust the listener. We bound header reads
+// tightly (ReadHeaderTimeout) since legitimate headers arrive in one burst, and
+// cap idle keep-alive connections. ReadTimeout and WriteTimeout are generous so
+// large, slow-but-legitimate backup uploads/downloads streaming through the
+// reader/backup handlers aren't severed mid-transfer.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       6 * time.Hour,
+		WriteTimeout:      6 * time.Hour,
+		IdleTimeout:       120 * time.Second,
+	}
 }
 
 // securityHeaders wraps the mux to set HTTP response security headers on every

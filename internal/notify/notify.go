@@ -5,6 +5,8 @@ package notify
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -16,6 +18,58 @@ import (
 
 	"github.com/imogenlabs/eightly-backup-server/internal/netguard"
 )
+
+// smtpDialTimeout bounds resolution + TCP connect to the SMTP server.
+const smtpDialTimeout = 30 * time.Second
+
+// smtpLookupIP resolves a host to IPs at dial time. It is a package var so the
+// rebind regression test can model a host that resolves to an internal IP at the
+// moment of dialing (the DNS-rebind window).
+var smtpLookupIP = func(ctx context.Context, host string) ([]net.IP, error) {
+	return net.DefaultResolver.LookupIP(ctx, "ip", host)
+}
+
+// dialSMTP resolves host, validates every resolved address through netguard's
+// CheckIP, and opens a TCP connection pinned to the first address that passes —
+// the same dial-time DNS-rebind defense netguard.Dialer applies to the HTTP
+// egress paths. Pinning the connection to a validated IP closes the window
+// between validate-time and dial-time where a malicious resolver could rebind a
+// validate-safe hostname to an internal IP. host is returned to the dialer's
+// real resolution but the connection is made to the pinned IP literal.
+var dialSMTP = func(host, port string, allowPrivate bool) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), smtpDialTimeout)
+	defer cancel()
+
+	var ips []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		ips = []net.IP{ip}
+	} else {
+		resolved, err := smtpLookupIP(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("resolve %q: %w", host, err)
+		}
+		ips = resolved
+	}
+
+	d := &net.Dialer{Timeout: smtpDialTimeout}
+	var lastErr error
+	for _, ip := range ips {
+		if cerr := netguard.CheckIP(ip, allowPrivate); cerr != nil {
+			lastErr = cerr
+			continue
+		}
+		conn, derr := d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+		if derr != nil {
+			lastErr = derr
+			continue
+		}
+		return conn, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("%q resolved to no usable address", host)
+	}
+	return nil, lastErr
+}
 
 // guardedClient builds an HTTP client whose dialer refuses (or, with
 // allowPrivate, permits) loopback/RFC1918/link-local destinations, closing the
@@ -86,17 +140,55 @@ func sendSMTP(endpoint string, allowPrivate bool, subject, body string) error {
 	if err != nil {
 		return err
 	}
-	// Re-validate the SMTP host (smtp.SendMail does its own dialing, so the
-	// guarded dialer doesn't cover it).
-	if verr := netguard.ValidateHost(host, allowPrivate); verr != nil {
-		return fmt.Errorf("SMTP target rejected: %w", verr)
+	// smtp.SendMail does its own un-guarded dialing, which re-opens the
+	// SSRF/DNS-rebind window after the validate-time check (EBS-111). Instead we
+	// resolve + CheckIP + dial the pinned IP ourselves via dialSMTP and drive the
+	// SMTP exchange over that connection — host is still passed as the server name
+	// so STARTTLS cert verification and PlainAuth's host binding stay correct.
+	conn, err := dialSMTP(host, port, allowPrivate)
+	if err != nil {
+		return fmt.Errorf("SMTP target rejected: %w", err)
+	}
+
+	client, err := smtp.NewClient(conn, host)
+	if err != nil {
+		conn.Close()
+		return err
+	}
+	defer client.Close()
+
+	if ok, _ := client.Extension("STARTTLS"); ok {
+		if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
+			return err
+		}
+	}
+
+	if user != "" {
+		if ok, _ := client.Extension("AUTH"); ok {
+			if err := client.Auth(smtp.PlainAuth("", user, pass, host)); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := client.Mail(from); err != nil {
+		return err
+	}
+	if err := client.Rcpt(to); err != nil {
+		return err
+	}
+	wc, err := client.Data()
+	if err != nil {
+		return err
 	}
 	msg := []byte(fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\n\r\n%s\r\n", from, to, subject, body))
-	var auth smtp.Auth
-	if user != "" {
-		auth = smtp.PlainAuth("", user, pass, host)
+	if _, err := wc.Write(msg); err != nil {
+		return err
 	}
-	return smtp.SendMail(net.JoinHostPort(host, port), auth, from, []string{to}, msg)
+	if err := wc.Close(); err != nil {
+		return err
+	}
+	return client.Quit()
 }
 
 // parseSMTP extracts SMTP connection details from a URL of the form
