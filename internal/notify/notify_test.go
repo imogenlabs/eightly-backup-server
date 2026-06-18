@@ -23,7 +23,9 @@ func TestParseSMTP(t *testing.T) {
 }
 
 func TestSendUnsupportedType(t *testing.T) {
-	if err := Send("carrier-pigeon", "x", "s", "b"); err == nil {
+	// allowPrivate=true skips the egress guard so we reach the type switch and
+	// test the unsupported-type path specifically.
+	if err := Send("carrier-pigeon", "https://example.com/x", true, "s", "b"); err == nil {
 		t.Error("expected error for unsupported type")
 	}
 }

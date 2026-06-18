@@ -2,10 +2,6 @@ package agent
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +11,8 @@ import (
 	"time"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
+	"github.com/imogenlabs/eightly-backup-server/internal/netguard"
+	"github.com/imogenlabs/eightly-backup-server/internal/tlspin"
 )
 
 // client is the agent's own minimal, portable EBS HTTP client (bearer-token +
@@ -28,29 +26,24 @@ type client struct {
 	Fingerprint string
 }
 
-func newClient(host string, port int, token, pinned string) *client {
+func newClient(host string, port int, token, pinned string, allowPrivate bool) *client {
 	base := "https://" + host
 	if port != 0 && port != 443 {
 		base = fmt.Sprintf("https://%s:%d", host, port)
 	}
 	c := &client{baseURL: strings.TrimRight(base, "/"), token: token}
-	want := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(pinned), ":", ""))
-	tlsCfg := &tls.Config{
-		InsecureSkipVerify: true, //nolint:gosec // pinned below
-		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
-			if len(raw) == 0 {
-				return fmt.Errorf("remote presented no TLS certificate")
-			}
-			sum := sha256.Sum256(raw[0])
-			fp := hex.EncodeToString(sum[:])
-			c.Fingerprint = fp
-			if want != "" && want != fp {
-				return fmt.Errorf("TLS fingerprint mismatch: server presented %s, expected %s", fp, want)
-			}
-			return nil
-		},
-	}
-	c.http = &http.Client{Timeout: 2 * time.Hour, Transport: &http.Transport{TLSClientConfig: tlsCfg, ResponseHeaderTimeout: 60 * time.Second}}
+	// Genuine TOFU pinning: enforce a configured pin (mismatch fatal), validate
+	// against the trust store when unpinned, or capture-and-pin a self-signed
+	// cert on first contact and enforce it thereafter.
+	tlsCfg, _ := tlspin.New(pinned, func(fp string) error {
+		c.Fingerprint = fp
+		return nil
+	})
+	c.http = &http.Client{Timeout: 2 * time.Hour, Transport: &http.Transport{
+		TLSClientConfig:       tlsCfg,
+		ResponseHeaderTimeout: 60 * time.Second,
+		DialContext:           netguard.Dialer(allowPrivate),
+	}}
 	return c
 }
 

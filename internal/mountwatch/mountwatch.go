@@ -36,7 +36,7 @@ type Watcher struct {
 	listNotifications func() []cfg.Notification
 	isMounted         func(path string) bool
 	runJobs           func(store ds.Config)
-	notify            func(typ, endpoint, subject, body string) error
+	notify            func(typ, endpoint string, allowPrivate bool, subject, body string) error
 }
 
 func New(dsMgr *ds.Manager, cfgMgr *cfg.Manager) *Watcher {
@@ -137,7 +137,7 @@ func (w *Watcher) fireStale(store ds.Config, age time.Duration) {
 		if !n.Enabled {
 			continue
 		}
-		if err := w.notify(n.Type, n.Endpoint, subject, body); err != nil {
+		if err := w.notify(n.Type, n.Endpoint, n.AllowPrivate, subject, body); err != nil {
 			log.Printf("[mountwatch] alert to %q failed: %v", n.Name, err)
 			continue
 		}
