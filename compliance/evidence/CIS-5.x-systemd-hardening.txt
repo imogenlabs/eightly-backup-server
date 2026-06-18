@@ -1,0 +1,19 @@
+# CIS 5.x analog — systemd hardening (deploy/eightly-backup.service)
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+10:User=eightly-backup
+11:Group=eightly-backup
+24:NoNewPrivileges=yes
+25:CapabilityBoundingSet=
+26:AmbientCapabilities=
+28:ProtectSystem=strict
+29:ProtectHome=yes
+30:PrivateTmp=yes
+31:ReadWritePaths=/var/lib/eightly-backup /etc/eightly-backup
+33:ProtectKernelTunables=yes
+34:ProtectKernelModules=yes
+35:ProtectControlGroups=yes
+36:RestrictSUIDSGID=yes
+37:RestrictNamespaces=yes
+38:LockPersonality=yes
+40:RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

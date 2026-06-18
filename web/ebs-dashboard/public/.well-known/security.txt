@@ -1,0 +1,14 @@
+Contact: mailto:security@eight.ly
+Contact: mailto:security@eight.ly
+Contact: https://github.com/imogenlabs/eightly-backup-server/security/advisories/new
+Expires: 2027-06-18T00:00:00.000Z
+Preferred-Languages: en
+Canonical: https://backup.eight.ly/.well-known/security.txt
+Policy: https://github.com/imogenlabs/eightly-backup-server/blob/main/SECURITY.md
+
+# Eight.ly Backup Server (EBS) — Imogen Labs.
+# Self-hosted dedup backup appliance. Coordinated disclosure; see Policy above.
+# NOTE: the Expires field above is a hard RFC 9116 requirement and MUST be
+# refreshed before 2027-06-18. Regenerate this file (and re-sign if signing is
+# adopted) at least annually; an expired security.txt is treated as invalid by
+# scanners and disclosure tooling.

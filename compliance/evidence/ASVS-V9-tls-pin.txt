@@ -1,0 +1,18 @@
+# ASVS V9 — TLS TOFU certificate pinning
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+1:// Package tlspin implements genuine trust-on-first-use (TOFU) certificate
+18:// There is deliberately no accept-any code path: every connection is verified
+20:// pinned in the same handshake so a later connection cannot be silently
+35:// that VerifyConnection can perform pin-or-trust-store verification itself. It
+37:// in VerifyConnection below, so it is not insecure despite the field name.
+40:// Fingerprint returns the lowercase hex SHA256 of a DER-encoded certificate.
+41:func Fingerprint(der []byte) string {
+52:// New builds a *tls.Config that pins the peer's leaf certificate via TOFU.
+54:// pinned is an optional known fingerprint (any case, with or without colons).
+63:func New(pinned string, persist func(fp string) error) (*tls.Config, *string) {
+64:	want := Normalize(pinned)
+70:		// We verify the peer ourselves in VerifyConnection (pin compare, or
+71:		// trust-store validation, or TOFU capture), so the stdlib chain check
+73:		InsecureSkipVerify: verifyOwnChain, //nolint:gosec // verified in VerifyConnection
+75:	cfg.VerifyConnection = func(cs tls.ConnectionState) error {

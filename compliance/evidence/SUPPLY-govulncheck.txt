@@ -1,0 +1,12 @@
+# govulncheck ./... (reachable-vuln gate)
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+=== Symbol Results ===
+
+No vulnerabilities found.
+
+Your code is affected by 0 vulnerabilities.
+This scan also found 1 vulnerability in packages you import and 18
+vulnerabilities in modules you require, but your code doesn't appear to call
+these vulnerabilities.
+Use '-show verbose' for more details.

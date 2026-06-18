@@ -1,0 +1,9 @@
+# ASVS V14.4 — security response headers
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+194:// the WebSocket shell). 'frame-ancestors none' + X-Frame-Options DENY block
+209:		h.Set("X-Frame-Options", "DENY")
+210:		h.Set("X-Content-Type-Options", "nosniff")
+211:		h.Set("Content-Security-Policy", csp)
+212:		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+214:			h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")

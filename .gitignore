@@ -18,3 +18,7 @@ Thumbs.db
 # local working notes, never committed
 CLAUDE.md
 HANDOFF.md
+
+# Generated compliance binder bundles (regenerate via build-binder.sh). The
+# source binders, SBOM, and a committed evidence snapshot under compliance/ are tracked.
+compliance/dist/

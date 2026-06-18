@@ -1,0 +1,16 @@
+# ASVS V2.2.1 — login throttle
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+pkg/api/auth/loginlimit.go:15:// crosses lockoutThreshold consecutive failures it is locked out for a window
+pkg/api/auth/loginlimit.go:16:// that doubles with each subsequent lockout, capped at maxLockout. A successful
+pkg/api/auth/loginlimit.go:38:	lockoutThreshold    = 5
+pkg/api/auth/loginlimit.go:40:	maxLockout          = 15 * time.Minute
+pkg/api/auth/loginlimit.go:54:// If not, it also returns the Retry-After value (seconds, as a string).
+pkg/api/auth/loginlimit.go:78:// recordFailure registers a failed attempt for both the IP and the username and
+pkg/api/auth/loginlimit.go:80:func (l *loginLimiter) recordFailure(ip, username string) {
+pkg/api/auth/loginlimit.go:101:		log.Printf("[auth][SECURITY] login brute-force suspected: %d consecutive failures for %s %q (SA-017)",
+pkg/api/auth/loginlimit.go:106:	if s.failures >= lockoutThreshold {
+pkg/api/auth/loginlimit.go:109:		if d > maxLockout || d <= 0 {
+pkg/api/auth/loginlimit.go:110:			d = maxLockout
+pkg/api/auth/handlers.go:97:		w.Header().Set("Retry-After", retry)
+pkg/api/auth/handlers.go:103:		s.loginLimiter.recordFailure(clientIP(r), req.Username)

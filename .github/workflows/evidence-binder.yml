@@ -1,0 +1,109 @@
+name: Evidence binder
+
+# Phase-10: auto-rebuild the compliance evidence binder on every push to main
+# and PROVE it regenerates identically (reproducibility), then open a PR if the
+# rendered binder drifted. Loop-guarded so the auto-commit doesn't re-trigger
+# the workflow on itself.
+#
+# DEPENDENCY: this drives the Phase-7 deliverables, which land in a sibling
+# gauntlet branch:
+#   compliance/build-binder.sh                 — renders the binder from evidence/
+#   compliance/test-binder-reproducibility.sh  — builds twice, asserts byte-identical
+#   compliance/collect-evidence.sh             — (optional) gathers fresh evidence
+# Until those files are merged the build step self-skips so this workflow can
+# land independently.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'compliance/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'web/ebs-dashboard/package-lock.json'
+      - '.github/workflows/evidence-binder.yml'
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: 'Why rebuild the binder (audit / spot-check / release)?'
+        required: false
+        default: 'manual'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: evidence-binder
+  cancel-in-progress: false
+
+jobs:
+  rebuild:
+    runs-on: [self-hosted, linux, x64]
+    # Loop guard: the auto-PR/commit carries this marker in its message, so a
+    # merge of the regenerated binder won't re-trigger this workflow forever.
+    if: "!contains(github.event.head_commit.message, 'regenerate evidence binder')"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+
+      - name: Check for Phase-7 binder scripts
+        id: binder
+        run: |
+          if [ -f compliance/build-binder.sh ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Phase-7 binder (compliance/build-binder.sh) not present yet — skipping. Merge the Phase-7 deliverable to activate this gate."
+          fi
+
+      - name: Build binder (local evidence only — no live stack in CI)
+        if: steps.binder.outputs.present == 'true'
+        run: |
+          chmod +x compliance/*.sh
+          bash compliance/build-binder.sh
+
+      - name: Verify reproducibility (regenerates identically)
+        if: steps.binder.outputs.present == 'true' && hashFiles('compliance/test-binder-reproducibility.sh') != ''
+        run: |
+          # Must build twice and assert the rendered binder is byte-identical.
+          # A non-deterministic binder (embedded timestamps, unsorted evidence)
+          # fails here — the binder has to be attestable.
+          bash compliance/test-binder-reproducibility.sh
+
+      - name: Upload binder artifact
+        if: steps.binder.outputs.present == 'true'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: compliance-binder-${{ github.sha }}
+          path: |
+            compliance/dist/**
+          retention-days: 90
+          if-no-files-found: ignore
+
+      - name: Open PR if the rendered binder drifted
+        if: steps.binder.outputs.present == 'true'
+        uses: peter-evans/create-pull-request@271a8d0340265f705b14b6d32b9829c1cb33d45e # v7.0.8
+        with:
+          commit-message: "chore: regenerate evidence binder"
+          title: "chore: regenerate evidence binder"
+          body: |
+            Auto-generated rebuild of the compliance evidence binder triggered by a
+            change under `compliance/` or a dependency-graph change.
+
+            Produced by `.github/workflows/evidence-binder.yml`. The binder was
+            rebuilt and verified reproducible (`test-binder-reproducibility.sh`).
+            Merge to keep the CIS / OWASP ASVS L2 / NIST CSF 2.0 evidence current.
+
+            Loop-guarded: the commit message marker `regenerate evidence binder`
+            stops this workflow from re-triggering on its own merge.
+          branch: chore/regenerate-evidence-binder
+          delete-branch: true
+          add-paths: |
+            compliance/

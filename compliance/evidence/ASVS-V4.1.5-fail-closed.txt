@@ -1,0 +1,9 @@
+# SA-001 — default-DENY authorization (fail closed)
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+pkg/api/auth/policy.go:14:	// accessUnknown means no rule matched. Treated as default-DENY for /api/
+pkg/api/auth/policy.go:16:	accessUnknown access = iota
+pkg/api/auth/policy.go:126:// with no matching rule returns (accessUnknown, false) → caller must deny.
+pkg/api/auth/policy.go:136:	return accessUnknown, false
+pkg/api/auth/middleware.go:69:		// Default-DENY: any /api/ route with no policy entry fails closed so
+pkg/api/auth/middleware.go:72:			writeJSONErr(w, http.StatusForbidden, "forbidden: no access policy for this route")

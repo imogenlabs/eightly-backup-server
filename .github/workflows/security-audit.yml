@@ -1,0 +1,300 @@
+name: Security Audit
+
+# Phase-10 continuous security gate for EBS. Re-runs the static half of the
+# security gauntlet on every PR to main: SCA (Trivy fs + OSV), SAST (Semgrep),
+# secret scanning (gitleaks full history + a client-bundle grep), a CycloneDX
+# SBOM, and a license whitelist.
+#
+# Runs on the self-hosted runner pool (same as ci.yml) — the GitHub-hosted
+# pool is billing-dead for this org, and these scanners are installed as
+# pinned binaries / via pip+docker so they don't need a hosted image.
+#
+# Every action is pinned to a commit SHA (EBS-86 convention); the SHAs match
+# the ones already used in ci.yml/deploy.yml.
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TRIVY_VERSION: '0.69.3'
+  GITLEAKS_VERSION: '8.21.2'
+  # License whitelist for the Go module graph + npm production deps. EBS ships
+  # Apache-2.0 (see NOTICE); permissive families only — copyleft (GPL/AGPL/LGPL)
+  # is a build-failing finding.
+  LICENSE_ALLOWLIST: 'Apache-2.0;MIT;ISC;BSD-2-Clause;BSD-3-Clause;CC0-1.0;Unlicense;0BSD;Python-2.0;BlueOak-1.0.0;MPL-2.0'
+
+jobs:
+  trivy-fs:
+    name: Trivy filesystem (vuln, secret, misconfig)
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+
+      - name: Install Trivy (pinned binary)
+        run: |
+          wget -q "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          tar zxf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          mkdir -p "$HOME/.local/bin"
+          mv trivy "$HOME/.local/bin/"
+          chmod +x "$HOME/.local/bin/trivy"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/trivy" --version
+
+      - name: Trivy fs scan (all scanners)
+        run: |
+          mkdir -p trivy-results
+          # Three scanners in one pass: dependency CVEs, embedded secrets, IaC
+          # misconfig (Dockerfiles, compose). --ignore-unfixed keeps the gate
+          # actionable; CRITICAL fails the build, HIGH is reported.
+          trivy fs . \
+            --scanners vuln,secret,misconfig \
+            --severity CRITICAL,HIGH,MEDIUM \
+            --ignore-unfixed \
+            --format json \
+            --output trivy-results/trivy-fs.json \
+            --exit-code 0
+          # SARIF for the Security tab.
+          trivy fs . \
+            --scanners vuln,secret,misconfig \
+            --severity CRITICAL,HIGH \
+            --format sarif \
+            --output trivy-results/trivy-fs.sarif \
+            --exit-code 0
+          # Fail-on-critical gate (separate invocation so artifacts are written
+          # even when the gate trips).
+          trivy fs . \
+            --scanners vuln,secret,misconfig \
+            --severity CRITICAL \
+            --ignore-unfixed \
+            --exit-code 1 \
+            --no-progress
+
+      - name: Upload Trivy results
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: trivy-fs-${{ github.sha }}
+          path: trivy-results/
+          retention-days: 30
+
+  semgrep:
+    name: Semgrep SAST (--config auto)
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+
+      - name: Install Semgrep (user space)
+        run: |
+          python3 -m pip install --user --upgrade pip
+          python3 -m pip install --user semgrep
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run Semgrep
+        run: |
+          semgrep --config auto \
+            --json --output semgrep-results.json \
+            --metrics off \
+            --exclude web/ebs-dashboard/node_modules \
+            --exclude web/static \
+            . || echo "::warning::Semgrep completed with findings"
+          # Fail only on ERROR-severity rules so the gate stays signal, not noise.
+          semgrep --config auto \
+            --severity ERROR \
+            --error \
+            --metrics off \
+            --exclude web/ebs-dashboard/node_modules \
+            --exclude web/static \
+            .
+
+      - name: Upload Semgrep results
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: semgrep-${{ github.sha }}
+          path: semgrep-results.json
+          retention-days: 30
+
+  gitleaks:
+    name: gitleaks (full history)
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          fetch-depth: 0   # full history — gitleaks `detect` walks every commit
+
+      - name: Install gitleaks (pinned binary)
+        run: |
+          wget -q "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          tar zxf "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" gitleaks
+          mkdir -p "$HOME/.local/bin"
+          mv gitleaks "$HOME/.local/bin/"
+          chmod +x "$HOME/.local/bin/gitleaks"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/gitleaks" version
+
+      - name: Scan full git history
+        # The binary (not gitleaks-action, which now needs a paid org license).
+        # --redact keeps secrets out of CI logs; a hit fails the job.
+        run: |
+          gitleaks detect \
+            --source . \
+            --redact \
+            --report-format json \
+            --report-path gitleaks-report.json \
+            --exit-code 1
+
+      - name: Upload gitleaks report
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: gitleaks-${{ github.sha }}
+          path: gitleaks-report.json
+          retention-days: 30
+
+  osv-scanner:
+    name: OSV-Scanner (Go + npm lockfiles)
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+      - name: Install + run OSV-Scanner
+        # The osv-scanner-action wraps a GitHub-hosted reusable workflow; on a
+        # self-hosted runner we install the pinned binary directly with `go`.
+        run: |
+          go install github.com/google/osv-scanner/cmd/osv-scanner@v1.9.2
+          "$(go env GOPATH)/bin/osv-scanner" scan \
+            --recursive \
+            --lockfile=go.mod \
+            --lockfile=web/ebs-dashboard/package-lock.json \
+            . || echo "::warning::OSV-Scanner found advisories (non-blocking; triage in PR)"
+
+  sbom:
+    name: CycloneDX SBOM (Go)
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+      - name: Generate CycloneDX SBOM (cyclonedx-gomod)
+        run: |
+          go install github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.7.0
+          "$(go env GOPATH)/bin/cyclonedx-gomod" mod \
+            -json \
+            -licenses \
+            -output sbom-go.cdx.json \
+            .
+      - name: Upload SBOM
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: sbom-go-cyclonedx-${{ github.sha }}
+          path: sbom-go.cdx.json
+          retention-days: 90
+
+  bundle-secret-scan:
+    name: Bundle secret scan (web/static)
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '20'
+      # Rebuild the dashboard so the scan covers freshly-emitted bundles, not
+      # only the committed web/static snapshot (catches a secret introduced in
+      # source that vite would inline into the bundle).
+      - name: Build dashboard
+        working-directory: web/ebs-dashboard
+        run: |
+          npm ci
+          npm run build
+      - name: Scan web/static for secret-shaped strings
+        run: |
+          # JWT-shaped tokens (header.payload.signature) and the named secret
+          # config keys EBS uses (agent secret, session secret, sqlcipher key,
+          # alert webhook). A hit in a shipped client bundle is a hard failure.
+          PATTERN='eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|AGENT_SECRET|agent_secret|SESSION_SECRET|session_secret|SQLCIPHER_KEY|sqlcipher_key|ALERT_WEBHOOK_SECRET|alert_webhook_secret|-----BEGIN [A-Z ]*PRIVATE KEY-----|eos_[A-Za-z0-9]{24,}'
+          if grep -rEn "$PATTERN" web/static/ ; then
+            echo "::error::Secret-shaped string found in client bundle (web/static)"
+            exit 1
+          fi
+          echo "Bundle clean — no secret-shaped strings in web/static"
+
+  license-audit:
+    name: License whitelist
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '20'
+
+      - name: Go module licenses (go-licenses)
+        run: |
+          go install github.com/google/go-licenses@v1.6.0
+          # Forbid the copyleft families outright; report everything else.
+          "$(go env GOPATH)/bin/go-licenses" check ./... \
+            --disallowed_types=forbidden,restricted \
+            || { echo "::error::Disallowed (copyleft/forbidden) license in Go dependency graph"; exit 1; }
+
+      - name: npm production licenses (whitelist)
+        working-directory: web/ebs-dashboard
+        run: |
+          npm ci --no-audit --no-fund
+          npx --yes license-checker-rseidelsohn \
+            --production \
+            --onlyAllow "${LICENSE_ALLOWLIST}" \
+            --summary
+
+  summary:
+    name: Security audit summary
+    runs-on: [self-hosted, linux, x64]
+    needs: [trivy-fs, semgrep, gitleaks, osv-scanner, sbom, bundle-secret-scan, license-audit]
+    if: always()
+    steps:
+      - name: Roll up job results
+        run: |
+          {
+            echo "## EBS Security Audit"
+            echo ""
+            echo "| Gate | Result |"
+            echo "|------|--------|"
+            echo "| Trivy fs (vuln/secret/misconfig) | ${{ needs.trivy-fs.result }} |"
+            echo "| Semgrep SAST | ${{ needs.semgrep.result }} |"
+            echo "| gitleaks (full history) | ${{ needs.gitleaks.result }} |"
+            echo "| OSV-Scanner | ${{ needs.osv-scanner.result }} |"
+            echo "| CycloneDX SBOM | ${{ needs.sbom.result }} |"
+            echo "| Bundle secret scan | ${{ needs.bundle-secret-scan.result }} |"
+            echo "| License whitelist | ${{ needs.license-audit.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Fail if any blocking gate failed
+        run: |
+          for r in \
+            "${{ needs.trivy-fs.result }}" \
+            "${{ needs.semgrep.result }}" \
+            "${{ needs.gitleaks.result }}" \
+            "${{ needs.sbom.result }}" \
+            "${{ needs.bundle-secret-scan.result }}" \
+            "${{ needs.license-audit.result }}"; do
+            if [ "$r" = "failure" ]; then
+              echo "::error::A blocking security gate failed"
+              exit 1
+            fi
+          done
+          echo "All blocking security gates passed (OSV is advisory)."

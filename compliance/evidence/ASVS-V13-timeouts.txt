@@ -1,0 +1,9 @@
+# ASVS V13 — HTTP server timeouts
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+175:// tightly (ReadHeaderTimeout) since legitimate headers arrive in one burst, and
+176:// cap idle keep-alive connections. ReadTimeout and WriteTimeout are generous so
+183:		ReadHeaderTimeout: 10 * time.Second,
+184:		ReadTimeout:       6 * time.Hour,
+185:		WriteTimeout:      6 * time.Hour,
+186:		IdleTimeout:       120 * time.Second,

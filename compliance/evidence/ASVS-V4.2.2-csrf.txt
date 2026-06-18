@@ -1,0 +1,15 @@
+# ASVS V4.2.2 — CSRF double-submit
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+11:// CSRFCookieName is the (deliberately non-HttpOnly) cookie holding the CSRF
+12:// token. The SPA reads it and echoes it back in the CSRFHeader on every
+14:const CSRFCookieName = "ebs_csrf"
+16:// CSRFHeader is the request header the client must set to the CSRF token value.
+17:const CSRFHeader = "X-CSRF-Token"
+30:// csrfValid reports whether a cookie-authenticated mutating request carries a
+35:func csrfValid(r *http.Request) bool {
+36:	c, err := r.Cookie(CSRFCookieName)
+40:	hdr := r.Header.Get(CSRFHeader)
+44:	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(hdr)) == 1
+52:	if c, err := r.Cookie(CSRFCookieName); err == nil && c.Value != "" {
+60:		Name:     CSRFCookieName,

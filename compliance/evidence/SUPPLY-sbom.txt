@@ -1,0 +1,6 @@
+# SUPPLY — CycloneDX SBOM
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+SBOM: compliance/sbom.cdx.json
+spec: "specVersion": "1.6"
+components: 29

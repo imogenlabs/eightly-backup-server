@@ -1,0 +1,7 @@
+# CIS 4.1 — container USER (non-root)
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+26:# Run as a dedicated non-root user (uid/gid 10001). The data and config dirs
+30: && addgroup -g 10001 -S ebs \
+31: && adduser  -u 10001 -S -G ebs -h /var/lib/eightly-backup ebs \
+42:USER ebs
