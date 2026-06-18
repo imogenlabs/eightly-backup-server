@@ -49,10 +49,22 @@ func RunVerifyWithRepair(datastorePath string, repair RepairSource, onProgress f
 	}
 	report(0, 0, "scanning snapshots")
 
-	cs := NewChunkStore(datastorePath)
-	if !cs.IsInitialized() {
+	plainStore := NewChunkStore(datastorePath)
+	if !plainStore.IsInitialized() {
 		return nil, fmt.Errorf("chunk store not initialized at %s", datastorePath)
 	}
+
+	// The datastore master key drives both the chunk-decryption store (for
+	// encrypted snapshots) and the manifest HMAC subkey (SA-006/SA-004). Legacy
+	// plaintext snapshots verify with the plainStore. We pick per-snapshot from
+	// the manifest's Encrypted flag.
+	mk, err := chunkfmt.LoadOrCreateMasterKey(datastorePath)
+	if err != nil {
+		return nil, fmt.Errorf("load datastore key: %w", err)
+	}
+	hmacKey := mk.HMACKey()
+	encStore := NewChunkStore(datastorePath)
+	encStore.SetEncryptionKey(mk.EncryptionKey())
 
 	result := &VerifyResult{}
 	verifiedChunks := make(map[string]bool)
@@ -84,7 +96,7 @@ func RunVerifyWithRepair(datastorePath string, repair RepairSource, onProgress f
 	total := len(snapPaths)
 	report(0, total, "verifying snapshots")
 	for i, snapPath := range snapPaths {
-		verifySnapshot(snapPath, cs, result, verifiedChunks, repair)
+		verifySnapshot(snapPath, plainStore, encStore, hmacKey, result, verifiedChunks, repair)
 		result.SnapshotsChecked++
 		report(i+1, total, "verifying snapshots")
 	}
@@ -95,25 +107,36 @@ func RunVerifyWithRepair(datastorePath string, repair RepairSource, onProgress f
 	return result, nil
 }
 
-// checkChunk confirms a chunk is intact. Encrypted chunks can't be decrypt-
-// verified without the key, so presence is the strongest available check.
-func checkChunk(cs *ChunkStore, digest string, encrypted bool) error {
-	if encrypted {
-		if !cs.HasChunk(digest) {
-			return os.ErrNotExist
-		}
-		return nil
-	}
+// checkChunk confirms a chunk is intact. The chunk store decrypts (when keyed)
+// and hash-verifies the chunk against its digest; the GCM tag also fails on any
+// ciphertext tampering. The `encrypted` flag no longer downgrades the check.
+func checkChunk(cs *ChunkStore, digest string, _ bool) error {
 	return cs.VerifyChunk(digest)
 }
 
-func verifySnapshot(snapPath string, cs *ChunkStore, result *VerifyResult, verified map[string]bool, repair RepairSource) {
+func verifySnapshot(snapPath string, plainStore, encStore *ChunkStore, hmacKey [32]byte, result *VerifyResult, verified map[string]bool, repair RepairSource) {
 	manifest, err := chunkfmt.ReadManifest(snapPath)
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("read manifest %s: %v", snapPath, err))
 		return
 	}
+
+	// Fail closed on a tampered manifest (SA-006). A signed manifest whose HMAC
+	// does not verify is reported and the snapshot is not trusted further.
+	if manifest.Signature != "" {
+		if verr := chunkfmt.VerifyManifestSignature(manifest, hmacKey); verr != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("manifest signature %s: %v", snapPath, verr))
+			return
+		}
+	}
+
 	encrypted := manifest.Encrypted
+	// Encrypted-at-rest snapshots must be opened with the datastore key; legacy
+	// plaintext snapshots use the unkeyed store.
+	cs := plainStore
+	if encrypted {
+		cs = encStore
+	}
 
 	for _, mf := range manifest.Files {
 		filePath := filepath.Join(snapPath, mf.Filename)

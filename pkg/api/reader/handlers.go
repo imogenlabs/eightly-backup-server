@@ -84,7 +84,7 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 	snapDir := filepath.Join(cfg.Path, backupType, backupID, timestamp)
 
 	if filename == "" {
-		h.handleListSnapshot(w, snapDir)
+		h.handleListSnapshot(w, cfg.Path, snapDir)
 	} else {
 		h.handleDownloadFile(w, r, snapDir, filename)
 	}
@@ -112,13 +112,32 @@ func (h *Handler) handleListSnapshots(w http.ResponseWriter, storePath, backupTy
 	writeOK(w, snapshots)
 }
 
-func (h *Handler) handleListSnapshot(w http.ResponseWriter, snapDir string) {
+func (h *Handler) handleListSnapshot(w http.ResponseWriter, datastorePath, snapDir string) {
 	m, err := chunkfmt.ReadManifest(snapDir)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "snapshot not found or missing manifest")
 		return
 	}
+	// Fail closed on a tampered manifest (SA-006): verify the HMAC with the
+	// datastore's manifest subkey before serving it. Unsigned legacy manifests
+	// (no signature) are served as-is for backward compatibility.
+	if m.Signature != "" {
+		if err := verifyManifest(datastorePath, m); err != nil {
+			writeErr(w, http.StatusConflict, "manifest integrity check failed")
+			return
+		}
+	}
 	writeOK(w, m)
+}
+
+// verifyManifest checks a manifest's HMAC against the datastore's manifest
+// subkey (HKDF-derived, separate from the chunk-encryption key — SA-006).
+func verifyManifest(datastorePath string, m *chunkfmt.Manifest) error {
+	mk, err := chunkfmt.LoadOrCreateMasterKey(datastorePath)
+	if err != nil {
+		return err
+	}
+	return chunkfmt.VerifyManifestSignature(m, mk.HMACKey())
 }
 
 func (h *Handler) handleDownloadFile(w http.ResponseWriter, r *http.Request, snapDir, filename string) {
@@ -133,15 +152,25 @@ func (h *Handler) handleDownloadFile(w http.ResponseWriter, r *http.Request, sna
 }
 
 func (h *Handler) handleDownloadChunk(w http.ResponseWriter, r *http.Request, datastorePath, digest string) {
-	cs := bkp.NewChunkStore(datastorePath)
-	// raw=1 serves the on-disk bytes verbatim (no zstd decompress), the only way
-	// to copy encrypted chunks intact during a sync. Default returns decompressed
-	// plaintext for normal (compressed) chunks.
+	// raw=1 serves the on-disk bytes verbatim (sealed: compressed+encrypted) for
+	// datastore-to-datastore sync, which copies opaque bytes intact. The default
+	// path opens the chunk: decrypt with the datastore key, then decompress.
+	raw := r.URL.Query().Get("raw") == "1"
 	var (
-		data []byte
-		err  error
+		cs  *bkp.ChunkStore
+		err error
 	)
-	if r.URL.Query().Get("raw") == "1" {
+	if raw {
+		cs = bkp.NewChunkStore(datastorePath)
+	} else {
+		cs, err = bkp.NewEncryptedChunkStore(datastorePath)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "open datastore key")
+			return
+		}
+	}
+	var data []byte
+	if raw {
 		data, err = cs.GetChunkEncrypted(digest)
 	} else {
 		data, err = cs.GetChunk(digest)

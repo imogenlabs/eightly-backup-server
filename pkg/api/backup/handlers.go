@@ -145,18 +145,23 @@ func (h *Handler) handleUploadChunk(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 
-	cs := bkp.NewChunkStore(cfg.Path)
+	// Default ingest path: chunks are encrypted at rest with the datastore's
+	// master key (SA-004). The store loads/creates the key on first use.
+	cs, err := bkp.NewEncryptedChunkStore(cfg.Path)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "open datastore key")
+		return
+	}
 
-	// X-Chunk-Mode tells the server what the body is, so it can verify the
-	// digest where possible:
-	//   plain      (default) body is the plaintext -> verify SHA256(body)==digest, store compressed
-	//   compressed body is zstd(plaintext)         -> decompress, verify, store as-is
-	//   encrypted  body is AES-GCM(plaintext)      -> stored as-is; the plaintext digest
-	//              cannot be verified server-side (no key). Integrity is enforced at
-	//              restore time via the GCM auth tag.
-	//   raw        opaque already-stored bytes (datastore-to-datastore sync) -> stored
-	//              as-is. Verification happened at the origin ingest; the relay can't
-	//              tell compressed from encrypted, so it doesn't re-verify.
+	// X-Chunk-Mode tells the server what the uploaded body is. Both accepted
+	// modes hash-verify the plaintext against the claimed digest BEFORE storing,
+	// so a client can never seed a digest with junk (SA-005). The server itself
+	// compresses+encrypts before the chunk hits disk.
+	//   plain      (default) body is the plaintext  -> verify SHA256(body)==digest
+	//   compressed body is zstd(plaintext)          -> decompress, verify
+	// The pre-encryption "encrypted"/"raw" upload modes were removed: they stored
+	// client bytes unverified, which is the SA-005 poisoning vector. Encryption is
+	// now done server-side from verified plaintext.
 	mode := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Chunk-Mode")))
 	if mode == "" {
 		mode = "plain"
@@ -167,12 +172,8 @@ func (h *Handler) handleUploadChunk(w http.ResponseWriter, r *http.Request, sess
 		dup, err = cs.PutChunk(digest, data)
 	case "compressed":
 		dup, err = cs.PutChunkVerified(digest, data)
-	case "encrypted":
-		dup, err = cs.PutChunkEncrypted(digest, data)
-	case "raw":
-		dup, err = cs.PutChunkRaw(digest, data)
 	default:
-		writeErr(w, http.StatusBadRequest, "unknown X-Chunk-Mode: "+mode)
+		writeErr(w, http.StatusBadRequest, "unsupported X-Chunk-Mode: "+mode+" (use plain or compressed)")
 		return
 	}
 	if err != nil {

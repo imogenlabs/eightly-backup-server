@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
@@ -346,16 +348,53 @@ func TestUploadChunkCompressedMode(t *testing.T) {
 	}
 }
 
-func TestUploadChunkEncryptedModeStoredAsIs(t *testing.T) {
+func TestUploadChunkUnverifiedModesRejected(t *testing.T) {
 	_, mux := setup(t)
 	sid := createSession(t, mux)
 
-	// Encrypted chunks carry a plaintext digest the server cannot verify; the
-	// ciphertext is opaque, so any well-formed digest is accepted and stored as-is.
+	// The pre-encryption "encrypted" and "raw" upload modes stored client bytes
+	// blind under a client-chosen digest — the SA-005 dedup-poisoning vector.
+	// They are now rejected; the server encrypts server-side from verified
+	// plaintext instead.
 	cipher := []byte("ciphertext-bytes-the-server-cannot-read")
 	digest := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-	if w := uploadChunk(t, mux, sid, digest, "encrypted", cipher); w.Code != http.StatusOK {
-		t.Fatalf("encrypted upload: want 200 got %d: %s", w.Code, w.Body.String())
+	if w := uploadChunk(t, mux, sid, digest, "encrypted", cipher); w.Code != http.StatusBadRequest {
+		t.Fatalf("encrypted mode should be rejected: want 400 got %d: %s", w.Code, w.Body.String())
+	}
+	rawDigest := "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+	if w := uploadChunk(t, mux, sid, rawDigest, "raw", cipher); w.Code != http.StatusBadRequest {
+		t.Fatalf("raw mode should be rejected: want 400 got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestUploadChunkPlainModeEncryptsAtRest(t *testing.T) {
+	h, mux := setup(t)
+	sid := createSession(t, mux)
+
+	plain := []byte("PLAINTEXT-CANARY default ingest payload PLAINTEXT-CANARY")
+	sum := sha256.Sum256(plain)
+	digest := hex.EncodeToString(sum[:])
+	if w := uploadChunk(t, mux, sid, digest, "", plain); w.Code != http.StatusOK {
+		t.Fatalf("plain upload: want 200 got %d: %s", w.Code, w.Body.String())
+	}
+
+	// On-disk bytes must not contain the plaintext (SA-004).
+	cfg := h.stores.Get("test-store")
+	if cfg == nil {
+		t.Fatal("test datastore not found")
+	}
+	onDisk, err := os.ReadFile(filepath.Join(cfg.Path, ".chunks", digest[:4], digest))
+	if err != nil {
+		t.Fatalf("read on-disk chunk: %v", err)
+	}
+	if bytes.Contains(onDisk, []byte("PLAINTEXT-CANARY")) {
+		t.Fatal("on-disk chunk leaks plaintext — not encrypted at rest (SA-004)")
+	}
+
+	// A digest that does not match the plaintext is rejected (SA-005).
+	wrong := "1111111111111111111111111111111111111111111111111111111111111111"
+	if w := uploadChunk(t, mux, sid, wrong, "", plain); w.Code != http.StatusBadRequest {
+		t.Fatalf("digest-mismatch plain upload: want 400 got %d", w.Code)
 	}
 }
 
