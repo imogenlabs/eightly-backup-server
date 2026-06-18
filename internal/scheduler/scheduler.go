@@ -183,7 +183,7 @@ func (s *Scheduler) repairSourceFor(name string) bkp.RepairSource {
 	for _, sj := range jm.SyncJobs.List() {
 		rem := s.cfgMgr.Remotes.Get(sj.Remote)
 		if rem != nil && rem.Token != "" {
-			client := syncengine.NewClient(rem.Host, rem.Port, rem.Token, rem.Fingerprint, 0)
+			client := syncengine.NewClient(rem.Host, rem.Port, rem.Token, rem.Fingerprint, 0, rem.AllowPrivate)
 			return client.RepairSource(sj.RemoteDatastore)
 		}
 	}
@@ -196,7 +196,7 @@ func (s *Scheduler) alert(subject, body string) {
 		if !n.Enabled {
 			continue
 		}
-		if err := notify.Send(n.Type, n.Endpoint, subject, body); err != nil {
+		if err := notify.Send(n.Type, n.Endpoint, n.AllowPrivate, subject, body); err != nil {
 			log.Printf("[scheduler] alert to %q failed: %v", n.Name, err)
 		}
 	}
@@ -235,7 +235,7 @@ func (s *Scheduler) runSync(store ds.Config, job ds.SyncJob) {
 		ct := cloud.Target{
 			Endpoint: tgt.Endpoint, Bucket: tgt.Bucket, Region: tgt.Region,
 			AccessKeyID: tgt.AccessKeyID, SecretKey: tgt.SecretKey, Prefix: tgt.Prefix,
-			UseSSL: tgt.UseSSL, ObjectLockDays: tgt.ObjectLockDays,
+			UseSSL: tgt.UseSSL, ObjectLockDays: tgt.ObjectLockDays, AllowPrivate: tgt.AllowPrivate,
 		}
 		t := tasks.Default.Start(store.Name, "cloud-push", time.Now())
 		_, err := cloud.PushDatastore(context.Background(), store.Path, ct, func(cur, total int, stage string) {
@@ -257,7 +257,7 @@ func (s *Scheduler) runSync(store ds.Config, job ds.SyncJob) {
 		log.Printf("[scheduler] %s/%s: remote %q has no API token", store.Name, job.Name, remote.Name)
 		return
 	}
-	client := syncengine.NewClient(remote.Host, remote.Port, remote.Token, remote.Fingerprint, syncengine.ParseRate(job.BandwidthLimit))
+	client := syncengine.NewClient(remote.Host, remote.Port, remote.Token, remote.Fingerprint, syncengine.ParseRate(job.BandwidthLimit), remote.AllowPrivate)
 	t := tasks.Default.Start(store.Name, "sync", time.Now())
 	progress := func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())

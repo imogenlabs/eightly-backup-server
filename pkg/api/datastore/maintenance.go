@@ -56,7 +56,7 @@ func (h *Handler) handleCloudPush(w http.ResponseWriter, r *http.Request, name s
 	ct := cloud.Target{
 		Endpoint: tgt.Endpoint, Bucket: tgt.Bucket, Region: tgt.Region,
 		AccessKeyID: tgt.AccessKeyID, SecretKey: tgt.SecretKey, Prefix: tgt.Prefix,
-		UseSSL: tgt.UseSSL, ObjectLockDays: tgt.ObjectLockDays,
+		UseSSL: tgt.UseSSL, ObjectLockDays: tgt.ObjectLockDays, AllowPrivate: tgt.AllowPrivate,
 	}
 	t := tasks.Default.Start(name, "cloud-push", time.Now())
 	result, err := cloud.PushDatastore(r.Context(), c.Path, ct, func(cur, total int, stage string) {
@@ -112,7 +112,7 @@ func (h *Handler) repairSourceFor(name string) bkp.RepairSource {
 	for _, sj := range jm.SyncJobs.List() {
 		rem := h.cfgMgr.Remotes.Get(sj.Remote)
 		if rem != nil && rem.Token != "" {
-			client := syncengine.NewClient(rem.Host, rem.Port, rem.Token, rem.Fingerprint, 0)
+			client := syncengine.NewClient(rem.Host, rem.Port, rem.Token, rem.Fingerprint, 0, rem.AllowPrivate)
 			return client.RepairSource(sj.RemoteDatastore)
 		}
 	}

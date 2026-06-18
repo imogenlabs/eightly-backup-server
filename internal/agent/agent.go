@@ -20,17 +20,18 @@ import (
 
 // Config describes one backup/restore run.
 type Config struct {
-	Host        string   // EBS server host
-	Port        int      // EBS server port
-	Token       string   // bearer API token
-	Fingerprint string   // pinned TLS fingerprint (TOFU when empty)
-	Datastore   string   // target datastore on the server
-	BackupID    string   // group id (defaults to hostname)
-	Paths       []string // files/dirs to back up
-	Volumes     []string // docker volume names to back up
-	Snapshot    bool     // take a point-in-time snapshot (VSS on Windows)
-	PreHooks    []string // shell commands run before backup (app-consistent dumps)
-	PostHooks   []string // shell commands run after backup
+	Host         string   // EBS server host
+	Port         int      // EBS server port
+	Token        string   // bearer API token
+	Fingerprint  string   // pinned TLS fingerprint (TOFU when empty)
+	AllowPrivate bool     // permit a server on a loopback/RFC1918/link-local address (SSRF guard opt-in)
+	Datastore    string   // target datastore on the server
+	BackupID     string   // group id (defaults to hostname)
+	Paths        []string // files/dirs to back up
+	Volumes      []string // docker volume names to back up
+	Snapshot     bool     // take a point-in-time snapshot (VSS on Windows)
+	PreHooks     []string // shell commands run before backup (app-consistent dumps)
+	PostHooks    []string // shell commands run after backup
 }
 
 type BackupResult struct {
@@ -69,7 +70,7 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 		return nil, err
 	}
 
-	client := newClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint)
+	client := newClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
 	ts := time.Now().UTC().Format("2006-01-02T15:04:05Z07:00")
 	sessionID, err := client.CreateSession(cfg.Datastore, "host", id, ts)
 	if err != nil {

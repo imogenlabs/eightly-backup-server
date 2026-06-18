@@ -155,7 +155,7 @@ func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string)
 		return
 	}
 
-	client := syncengine.NewClient(remote.Host, remote.Port, remote.Token, remote.Fingerprint, syncengine.ParseRate(job.BandwidthLimit))
+	client := syncengine.NewClient(remote.Host, remote.Port, remote.Token, remote.Fingerprint, syncengine.ParseRate(job.BandwidthLimit), remote.AllowPrivate)
 	t := tasks.Default.Start(c.Name, "sync", time.Now())
 	progress := func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())

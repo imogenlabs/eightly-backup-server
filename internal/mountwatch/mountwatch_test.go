@@ -67,7 +67,7 @@ func newTestWatcher(stores []ds.Config) *Watcher {
 		},
 		isMounted: func(string) bool { return false },
 		runJobs:   func(ds.Config) {},
-		notify:    func(_, _, _, _ string) error { return nil },
+		notify:    func(_, _ string, _ bool, _, _ string) error { return nil },
 	}
 }
 
@@ -131,7 +131,7 @@ func TestScanAlertsOnStaleAndDedups(t *testing.T) {
 	w := newTestWatcher(stores)
 
 	var alerts int
-	w.notify = func(_, _, _, _ string) error { alerts++; return nil }
+	w.notify = func(_, _ string, _ bool, _, _ string) error { alerts++; return nil }
 	w.isMounted = func(string) bool { return false } // disk absent, last seen 10d ago
 
 	w.scan(time.Now())
@@ -150,7 +150,7 @@ func TestScanClearsAlertWhenDiskReturns(t *testing.T) {
 	stores := []ds.Config{{Name: "usb", Path: "/mnt/usb", Removable: true, LastSeen: &stale}}
 	w := newTestWatcher(stores)
 	var alerts int
-	w.notify = func(_, _, _, _ string) error { alerts++; return nil }
+	w.notify = func(_, _ string, _ bool, _, _ string) error { alerts++; return nil }
 
 	w.isMounted = func(string) bool { return false }
 	w.scan(time.Now()) // alerts -> 1

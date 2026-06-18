@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,7 @@ import (
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/internal/netguard"
 )
 
 // Target is the connection + policy for one S3-compatible destination.
@@ -30,7 +32,8 @@ type Target struct {
 	SecretKey      string
 	Prefix         string
 	UseSSL         bool
-	ObjectLockDays int // >0 => write objects immutable (COMPLIANCE) for N days
+	ObjectLockDays int  // >0 => write objects immutable (COMPLIANCE) for N days
+	AllowPrivate   bool // opt-in: permit loopback/RFC1918/link-local endpoints (SSRF guard)
 }
 
 type PushResult struct {
@@ -43,11 +46,25 @@ type PushResult struct {
 }
 
 func newClient(t Target) (*minio.Client, error) {
+	// SSRF guard: refuse endpoints that resolve to loopback/RFC1918/link-local
+	// (incl. the cloud metadata IP) unless the operator opted in.
+	if err := netguard.ValidateEndpoint(t.Endpoint, t.AllowPrivate); err != nil {
+		return nil, fmt.Errorf("cloud endpoint rejected: %w", err)
+	}
 	return minio.New(t.Endpoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(t.AccessKeyID, t.SecretKey, ""),
-		Secure: t.UseSSL,
-		Region: t.Region,
+		Creds:     credentials.NewStaticV4(t.AccessKeyID, t.SecretKey, ""),
+		Secure:    t.UseSSL,
+		Region:    t.Region,
+		Transport: guardedTransport(t.AllowPrivate),
 	})
+}
+
+// guardedTransport pins outbound connections to validated IPs at dial time,
+// closing the DNS-rebinding window between endpoint validation and connect.
+func guardedTransport(allowPrivate bool) *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = netguard.Dialer(allowPrivate)
+	return tr
 }
 
 func (t Target) key(parts ...string) string {

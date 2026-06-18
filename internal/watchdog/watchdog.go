@@ -91,7 +91,7 @@ func (w *Watchdog) fire(dsName string, g ds.BackupGroup, age time.Duration) {
 		if !n.Enabled {
 			continue
 		}
-		if err := notify.Send(n.Type, n.Endpoint, subject, body); err != nil {
+		if err := notify.Send(n.Type, n.Endpoint, n.AllowPrivate, subject, body); err != nil {
 			log.Printf("[watchdog] alert to %q failed: %v", n.Name, err)
 			continue
 		}

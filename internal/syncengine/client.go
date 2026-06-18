@@ -6,10 +6,6 @@ package syncengine
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,6 +16,8 @@ import (
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
+	"github.com/imogenlabs/eightly-backup-server/internal/netguard"
+	"github.com/imogenlabs/eightly-backup-server/internal/tlspin"
 )
 
 // Group is a remote backup group (a {type}/{id} pair).
@@ -41,47 +39,40 @@ type Client struct {
 	bwStart     time.Time
 
 	// Fingerprint is the lowercase hex SHA256 of the remote's leaf certificate,
-	// observed on the first connection (useful for TOFU enrollment).
+	// captured on a self-signed first connection (useful for TOFU enrollment).
+	// It stays empty when the remote's cert validated against the trust store.
 	Fingerprint string
 }
 
 // NewClient builds a client for https://host[:port]. If pinned is non-empty the
 // remote's certificate fingerprint must match it; otherwise the fingerprint is
 // recorded (TOFU) for the caller to persist. rateBytesPerSec caps download
-// throughput across the whole run (0 = unlimited).
-func NewClient(host string, port int, token, pinned string, rateBytesPerSec int64) *Client {
+// throughput across the whole run (0 = unlimited). allowPrivate opts out of the
+// SSRF egress guard so a remote on a loopback/RFC1918/link-local address can be
+// reached deliberately.
+func NewClient(host string, port int, token, pinned string, rateBytesPerSec int64, allowPrivate bool) *Client {
 	base := "https://" + host
 	if port != 0 && port != 443 {
 		base = fmt.Sprintf("https://%s:%d", host, port)
 	}
 	c := &Client{baseURL: strings.TrimRight(base, "/"), token: token, bytesPerSec: rateBytesPerSec, bwRead: new(int64), bwStart: time.Now()}
-	wantPin := normalizeFingerprint(pinned)
-	tlsCfg := &tls.Config{
-		// We verify the peer ourselves via fingerprint pinning, so the default
-		// CA/hostname chain check is intentionally bypassed.
-		InsecureSkipVerify: true, //nolint:gosec // pinned below
-		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			if len(rawCerts) == 0 {
-				return fmt.Errorf("remote presented no TLS certificate")
-			}
-			sum := sha256.Sum256(rawCerts[0])
-			fp := hex.EncodeToString(sum[:])
-			c.Fingerprint = fp
-			if wantPin != "" && wantPin != fp {
-				return fmt.Errorf("TLS fingerprint mismatch: remote presented %s but the pinned fingerprint is %s — refusing to connect", fp, wantPin)
-			}
-			return nil
+	// Genuine TOFU: when a pin is set it is enforced and a mismatch is fatal;
+	// on a self-signed first contact the leaf fingerprint is captured and pinned
+	// for the rest of this client's lifetime. Callers persist c.Fingerprint
+	// durably after the run.
+	tlsCfg, _ := tlspin.New(pinned, func(fp string) error {
+		c.Fingerprint = fp
+		return nil
+	})
+	c.http = &http.Client{
+		Timeout: 2 * time.Hour, // a full sync can be long; per-call context is not threaded here
+		Transport: &http.Transport{
+			TLSClientConfig:       tlsCfg,
+			ResponseHeaderTimeout: 60 * time.Second,
+			DialContext:           netguard.Dialer(allowPrivate),
 		},
 	}
-	c.http = &http.Client{
-		Timeout:   2 * time.Hour, // a full sync can be long; per-call context is not threaded here
-		Transport: &http.Transport{TLSClientConfig: tlsCfg, ResponseHeaderTimeout: 60 * time.Second},
-	}
 	return c
-}
-
-func normalizeFingerprint(fp string) string {
-	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(fp), ":", ""))
 }
 
 // RepairSource adapts the client to backup.RepairSource for self-healing verify:

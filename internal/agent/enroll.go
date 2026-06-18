@@ -8,6 +8,6 @@ func Enroll(cfg Config) (string, error) {
 	if id == "" {
 		id = hostname()
 	}
-	c := newClient(cfg.Host, cfg.Port, "", cfg.Fingerprint)
+	c := newClient(cfg.Host, cfg.Port, "", cfg.Fingerprint, cfg.AllowPrivate)
 	return c.enroll(cfg.Token, id)
 }
