@@ -2,8 +2,8 @@ package datastore
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
 	"regexp"
 	"sync"
 
@@ -72,8 +72,8 @@ func NewJobStore[T named](filePath string) (*JobStore[T], error) {
 }
 
 func (s *JobStore[T]) load() error {
-	data, err := os.ReadFile(s.filePath)
-	if os.IsNotExist(err) {
+	data, err := platform.ReadJSONWithRecovery(s.filePath)
+	if errors.Is(err, platform.ErrNoStore) {
 		s.items = []T{}
 		return nil
 	}

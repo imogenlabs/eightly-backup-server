@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -365,5 +366,57 @@ func TestGetReturnsCopy(t *testing.T) {
 	got2 := s.Get("server")
 	if got2.Host == "modified" {
 		t.Fatal("Get should return a copy, not a reference to internal state")
+	}
+}
+
+// TestStoreRecoversFromBackupAfterCrash simulates a crash inside the
+// AtomicWriteJSON rename window: the live path is absent while the good config
+// survives only in the .bak sidecar. The loader must recover those items from
+// .bak — NOT silently re-initialize an empty store, which would let the next
+// save overwrite .bak and destroy the last good copy (EBS-114).
+//
+// Sabotage check: revert ReadJSONWithRecovery so load() falls back to the
+// missing-path "init empty" branch and this test goes RED.
+func TestStoreRecoversFromBackupAfterCrash(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "traffic.json")
+
+	rules := []TrafficRule{{
+		Name:      "survivor",
+		RateIn:    "10mbps",
+		Comment:   "must survive a mid-rename crash",
+		CreatedAt: time.Now().UTC(),
+	}}
+	body, err := json.MarshalIndent(rules, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reproduce the on-disk state a crash leaves between the two renames:
+	// live path renamed away to .bak, .tmp not yet renamed into place.
+	if err := os.WriteFile(path+".bak", body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("precondition: live path must be absent, stat err=%v", err)
+	}
+
+	s := &Store[TrafficRule]{filePath: path}
+	if err := s.load(); err != nil {
+		t.Fatalf("load after crash must recover, got error: %v", err)
+	}
+
+	list := s.List()
+	if len(list) != 1 {
+		t.Fatalf("expected 1 recovered rule, got %d (store re-initialized empty over a recoverable backup — EBS-114 regression)", len(list))
+	}
+	if list[0].Name != "survivor" || list[0].RateIn != "10mbps" {
+		t.Fatalf("recovered wrong data: %+v", list[0])
+	}
+
+	// Recovery must promote .bak back to the live path so the next save no
+	// longer overwrites the surviving backup.
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("expected live path restored after recovery, stat err=%v", err)
 	}
 }
