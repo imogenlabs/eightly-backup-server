@@ -27,6 +27,8 @@ type Watcher struct {
 	interval       time.Duration
 	staleThreshold time.Duration
 
+	active bkp.ActiveSessions // in-flight sessions, so on-mount GC/prune skip live data (EBS-107)
+
 	mounted map[string]bool // datastore name -> last observed mount state
 	alerted map[string]bool // datastore name -> stale alert already sent (dedup)
 
@@ -39,10 +41,14 @@ type Watcher struct {
 	notify            func(typ, endpoint string, allowPrivate bool, subject, body string) error
 }
 
-func New(dsMgr *ds.Manager, cfgMgr *cfg.Manager) *Watcher {
+// New builds a mount watcher. active supplies the in-flight upload sessions so
+// the on-mount prune/GC never delete a backup still uploading (EBS-107); it may
+// be nil only in tests.
+func New(dsMgr *ds.Manager, cfgMgr *cfg.Manager, active bkp.ActiveSessions) *Watcher {
 	w := &Watcher{
 		interval:       DefaultInterval,
 		staleThreshold: DefaultStaleThreshold,
+		active:         active,
 		mounted:        map[string]bool{},
 		alerted:        map[string]bool{},
 		isMounted:      ds.IsMountpoint,
@@ -178,13 +184,13 @@ func (w *Watcher) defaultRunJobs(store ds.Config) {
 		}
 		if groups, err := ds.ListContent(store.Path); err == nil {
 			for _, g := range groups {
-				if _, err := bkp.RunPrune(store.Path, g.BackupType, g.BackupID, policy, false); err != nil {
+				if _, err := bkp.RunPruneSafe(store.Path, g.BackupType, g.BackupID, policy, false, w.active); err != nil {
 					log.Printf("[mountwatch] %s: prune %s/%s failed: %v", store.Name, g.BackupType, g.BackupID, err)
 				}
 			}
 		}
 		t := tasks.Default.Start(store.Name, "gc", time.Now())
-		_, err := bkp.RunGCWithProgress(store.Path, func(cur, total int, stage string) {
+		_, err := bkp.RunGCSafe(store.Path, w.active, func(cur, total int, stage string) {
 			tasks.Default.Progress(t, cur, total, stage, time.Now())
 		})
 		tasks.Default.Finish(t, err, time.Now())

@@ -2,6 +2,7 @@ package backup
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -60,12 +61,25 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 		bt = time.Now().UTC()
 	}
 
-	session, err := h.sessions.Create(req.Store, req.BackupType, req.BackupID, bt)
+	// Attribute the session to the authenticated user so the per-user concurrency
+	// cap applies (EBS-115). canAccessStore above already proved a user exists.
+	owner := ""
+	if u := auth.CurrentUser(r); u != nil {
+		owner = u.ID
+	}
+
+	sess, err := h.sessions.CreateForOwner(req.Store, req.BackupType, req.BackupID, bt, owner)
 	if err != nil {
+		// Over the concurrency cap maps to 429 so clients can back off (EBS-115);
+		// everything else (bad type/id, missing store) is a 400.
+		if errors.Is(err, session.ErrTooManySessions) {
+			writeErr(w, http.StatusTooManyRequests, err.Error())
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeOK(w, session)
+	writeOK(w, sess)
 }
 
 func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {

@@ -44,7 +44,7 @@ func setup(t *testing.T) (*Handler, http.Handler, string) {
 	configFile := filepath.Join(dir, "datastores.json")
 	dsMgr := ds.NewTestManagerWithPath(configFile)
 	cfgMgr := cfg.NewTestManager(cfgDir)
-	h := NewHandler(dsMgr, cfgMgr)
+	h := NewHandler(dsMgr, cfgMgr, nil)
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
 	return h, adminCtx(mux), dir
@@ -58,7 +58,7 @@ func setupWithStore(t *testing.T, storeName, storePath string) (*Handler, http.H
 	c := ds.TestConfig(storeName, storePath)
 	dsMgr := ds.NewTestManagerWithPath(configFile, c)
 	cfgMgr := cfg.NewTestManager(cfgDir)
-	h := NewHandler(dsMgr, cfgMgr)
+	h := NewHandler(dsMgr, cfgMgr, nil)
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
 	return h, adminCtx(mux)
@@ -369,7 +369,7 @@ func TestDatastores_PruneGC_CRUD(t *testing.T) {
 	c := ds.TestConfig(dsName, storePath)
 	dsMgr := ds.NewTestManagerWithPath(configFile, c)
 	cfgMgr := cfg.NewTestManager(cfgDir)
-	h := NewHandler(dsMgr, cfgMgr)
+	h := NewHandler(dsMgr, cfgMgr, nil)
 	innerMux := http.NewServeMux()
 	h.RegisterRoutes(innerMux)
 	mux := adminCtx(innerMux)
@@ -451,7 +451,7 @@ func TestDatastores_OwnershipIsolation(t *testing.T) {
 	c := ds.Config{Name: "alicestore", Path: storePath, Owner: "alice"}
 	dsMgr := ds.NewTestManagerWithPath(configFile, c)
 	cfgMgr := cfg.NewTestManager(cfgDir)
-	h := NewHandler(dsMgr, cfgMgr)
+	h := NewHandler(dsMgr, cfgMgr, nil)
 	innerMux := http.NewServeMux()
 	h.RegisterRoutes(innerMux)
 
@@ -498,7 +498,7 @@ func TestDatastores_CreateStampsOwner(t *testing.T) {
 	configFile := filepath.Join(dir, "datastores.json")
 	dsMgr := ds.NewTestManagerWithPath(configFile)
 	cfgMgr := cfg.NewTestManager(cfgDir)
-	h := NewHandler(dsMgr, cfgMgr)
+	h := NewHandler(dsMgr, cfgMgr, nil)
 	innerMux := http.NewServeMux()
 	h.RegisterRoutes(innerMux)
 

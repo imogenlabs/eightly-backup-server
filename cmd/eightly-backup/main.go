@@ -64,7 +64,17 @@ func main() {
 		return cfgMgr.VerifyAPIToken(bearer, time.Now())
 	}
 
-	dsHandler := pkgds.NewHandler(dsMgr, cfgMgr)
+	// The session manager tracks in-flight upload sessions. It is constructed
+	// before the GC/prune triggers (datastore handler, mountwatch, scheduler) so
+	// they can be made session-aware and never delete a backup that is still
+	// uploading (EBS-107). It runs a background cleanup goroutine; sessionMgr.Close()
+	// stops it. The server runs for the process lifetime (ListenAndServe below
+	// never returns normally), so the OS reclaims it on exit — but repeated
+	// construction (tests) must Close to avoid leaking a goroutine per instance.
+	sessionMgr := session.NewSessionManager(dsMgr)
+	defer sessionMgr.Close()
+
+	dsHandler := pkgds.NewHandler(dsMgr, cfgMgr, sessionMgr)
 	dsHandler.RegisterRoutes(http.DefaultServeMux)
 
 	cfgHandler := pkgcfg.NewHandler(cfgMgr)
@@ -76,11 +86,11 @@ func main() {
 
 	// Removable-disk watcher: run pending verify/prune/GC jobs when a rotation
 	// disk is reconnected, and alert when one hasn't been seen in a while.
-	go mountwatch.New(dsMgr, cfgMgr).Start(context.Background())
+	go mountwatch.New(dsMgr, cfgMgr, sessionMgr).Start(context.Background())
 
 	// Job scheduler: run verify/prune-GC/sync jobs when their configured
 	// schedule (hourly/daily/weekly/monthly) comes due.
-	go scheduler.New(dsMgr, cfgMgr).Start(context.Background())
+	go scheduler.New(dsMgr, cfgMgr, sessionMgr).Start(context.Background())
 
 	aclHandler := pkgacl.NewHandler(cfgMgr)
 	aclHandler.RegisterRoutes(http.DefaultServeMux)
@@ -88,12 +98,6 @@ func main() {
 	agentsHandler := pkgagents.NewHandler(cfgMgr)
 	agentsHandler.RegisterRoutes(http.DefaultServeMux)
 
-	// The session manager runs a background cleanup goroutine; sessionMgr.Close()
-	// stops it. The server runs for the process lifetime (ListenAndServe below
-	// never returns normally), so the OS reclaims it on exit — but repeated
-	// construction (tests) must Close to avoid leaking a goroutine per instance.
-	sessionMgr := session.NewSessionManager(dsMgr)
-	defer sessionMgr.Close()
 	backupHandler := pkgbackup.NewHandler(sessionMgr, dsMgr)
 	backupHandler.RegisterRoutes(http.DefaultServeMux)
 
