@@ -32,12 +32,15 @@ func NewChunkStore(datastorePath string) *ChunkStore {
 	}
 }
 
+// Init creates the chunk-store root. Bucket directories (one per 2-byte digest
+// prefix, 65536 total) are created lazily on first write via ensureBucket rather
+// than eagerly here: eager creation cost ~5s of mkdir syscalls per datastore
+// (and dominated test time), while the read/GC/verify paths already tolerate a
+// missing bucket by skipping it. The lazy path keeps the on-disk layout
+// identical, just deferred.
 func (cs *ChunkStore) Init() error {
-	for i := 0; i < 65536; i++ {
-		dir := filepath.Join(cs.chunksPath, fmt.Sprintf("%04x", i))
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return fmt.Errorf("create chunk dir %s: %w", dir, err)
-		}
+	if err := os.MkdirAll(cs.chunksPath, 0755); err != nil {
+		return fmt.Errorf("create chunk root %s: %w", cs.chunksPath, err)
 	}
 	return nil
 }
@@ -52,6 +55,13 @@ func (cs *ChunkStore) chunkPath(hexDigest string) (string, error) {
 		return "", fmt.Errorf("invalid digest: %s", hexDigest)
 	}
 	return filepath.Join(cs.chunksPath, hexDigest[:4], hexDigest), nil
+}
+
+// ensureBucket creates the 2-byte-prefix bucket directory for a chunk path if it
+// does not yet exist. Cheap and idempotent; called on the write path so a chunk
+// can be renamed into place without Init having pre-created all 65536 buckets.
+func ensureBucket(chunkFilePath string) error {
+	return os.MkdirAll(filepath.Dir(chunkFilePath), 0755)
 }
 
 // recordChunk best-effort registers a newly-written chunk in the DB index so GC
@@ -122,6 +132,9 @@ func (cs *ChunkStore) PutChunk(hexDigest string, data []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if err := ensureBucket(p); err != nil {
+		return false, fmt.Errorf("create chunk bucket: %w", err)
+	}
 
 	// Race-safe: unique tmp name per writer
 	tmp := p + ".tmp." + randomSuffix()
@@ -152,6 +165,9 @@ func (cs *ChunkStore) PutChunkRaw(hexDigest string, compressedData []byte) (bool
 	p, err := cs.chunkPath(hexDigest)
 	if err != nil {
 		return false, err
+	}
+	if err := ensureBucket(p); err != nil {
+		return false, fmt.Errorf("create chunk bucket: %w", err)
 	}
 
 	tmp := p + ".tmp." + randomSuffix()
@@ -202,6 +218,9 @@ func (cs *ChunkStore) PutChunkEncrypted(hexDigest string, encryptedData []byte) 
 	p, err := cs.chunkPath(hexDigest)
 	if err != nil {
 		return false, err
+	}
+	if err := ensureBucket(p); err != nil {
+		return false, fmt.Errorf("create chunk bucket: %w", err)
 	}
 
 	tmp := p + ".tmp." + randomSuffix()

@@ -25,27 +25,38 @@ func initStore(t *testing.T) *ChunkStore {
 	return cs
 }
 
-func TestInit_Creates65536Dirs(t *testing.T) {
+func TestInit_CreatesRootAndBucketsLazily(t *testing.T) {
 	cs := NewChunkStore(t.TempDir())
 	if err := cs.Init(); err != nil {
 		t.Fatalf("Init: %v", err)
+	}
+	// Init creates the chunk root but NOT the 65536 prefix buckets — those are
+	// created on demand by the write path (ensureBucket). This keeps datastore
+	// init cheap.
+	info, err := os.Stat(cs.chunksPath)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("chunk root not created: stat err=%v", err)
 	}
 	entries, err := os.ReadDir(cs.chunksPath)
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
-	if len(entries) != 65536 {
-		t.Fatalf("expected 65536 dirs, got %d", len(entries))
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 buckets right after Init, got %d", len(entries))
 	}
-	// spot-check a few directory names
-	for _, name := range []string{"0000", "00ff", "ffff"} {
-		p := filepath.Join(cs.chunksPath, name)
-		info, err := os.Stat(p)
-		if err != nil {
-			t.Errorf("missing dir %s: %v", name, err)
-		} else if !info.IsDir() {
-			t.Errorf("%s is not a directory", name)
-		}
+
+	// Writing a chunk lazily creates exactly its prefix bucket.
+	data := []byte("lazy bucket chunk")
+	d := digest(data)
+	if _, err := cs.PutChunk(d, data); err != nil {
+		t.Fatalf("PutChunk: %v", err)
+	}
+	bucket := filepath.Join(cs.chunksPath, d[:4])
+	if info, err := os.Stat(bucket); err != nil || !info.IsDir() {
+		t.Fatalf("bucket %s not created on write: stat err=%v", d[:4], err)
+	}
+	if !cs.HasChunk(d) {
+		t.Fatal("HasChunk false after PutChunk into lazily-created bucket")
 	}
 }
 
@@ -303,9 +314,13 @@ func TestListAllDigests(t *testing.T) {
 func TestCleanupTmpFiles(t *testing.T) {
 	cs := initStore(t)
 
-	// place some .tmp files in bucket dirs
+	// place some .tmp files in bucket dirs (buckets are created lazily, so make
+	// them first)
 	for _, bucket := range []string{"0000", "00ab", "ff00"} {
 		dir := filepath.Join(cs.chunksPath, bucket)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatalf("mkdir bucket: %v", err)
+		}
 		tmpFile := filepath.Join(dir, "deadbeef.tmp")
 		if err := os.WriteFile(tmpFile, []byte("junk"), 0644); err != nil {
 			t.Fatalf("write tmp: %v", err)

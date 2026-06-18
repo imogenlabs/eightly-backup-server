@@ -19,6 +19,7 @@ func setup(t *testing.T) (*Handler, *http.ServeMux) {
 	dir := t.TempDir()
 	mgr := ds.NewTestManager(ds.TestConfig("test-store", dir))
 	sessions := session.NewSessionManager(mgr)
+	t.Cleanup(sessions.Close)
 	h := NewHandler(sessions, mgr)
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)

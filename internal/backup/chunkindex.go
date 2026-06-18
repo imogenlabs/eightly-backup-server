@@ -68,6 +68,26 @@ func (ci *ChunkIndex) Close() error {
 	return ci.db.Close()
 }
 
+// CloseAllChunkIndexes closes every cached chunk-index handle and clears the
+// cache. Because OpenChunkIndex caches a *sql.DB (and its background
+// connectionOpener goroutine) per datastore path for the hot write path, a
+// process that opens indexes for many distinct paths — most notably a test
+// binary that uses a fresh temp dir per test — would otherwise leak one DB and
+// one goroutine per path. Call this from teardown (e.g. a test's TestMain or a
+// server shutdown) to release them.
+func CloseAllChunkIndexes() error {
+	indexCacheMu.Lock()
+	defer indexCacheMu.Unlock()
+	var firstErr error
+	for p, ci := range indexCache {
+		if err := ci.db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		delete(indexCache, p)
+	}
+	return firstErr
+}
+
 // AddChunk records a chunk in the inventory (no-op if already present). Called
 // after a successful chunk write so GC can enumerate from the DB.
 func (ci *ChunkIndex) AddChunk(digest string, size int64) error {
