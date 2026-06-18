@@ -59,7 +59,7 @@ func TestEnrollFlow(t *testing.T) {
 	}
 
 	// 3) the issued token authenticates
-	if _, ok := mgr.VerifyAPIToken(apiTok, time.Now()); !ok {
+	if _, _, ok := mgr.VerifyAPIToken(apiTok, time.Now()); !ok {
 		t.Fatal("issued API token does not verify")
 	}
 

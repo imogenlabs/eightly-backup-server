@@ -656,9 +656,9 @@ func TestMiddleware_PassesThroughStaticAssets(t *testing.T) {
 	}
 }
 
-func TestMiddleware_PassesThroughWhenNoUsersConfigured(t *testing.T) {
+func TestMiddleware_DeniesDataWhenNoUsersConfigured(t *testing.T) {
 	svc := tempService(t)
-	// No users created — should pass through
+	// No users created — fail closed: data endpoints must be denied (SA-003).
 
 	handler := svc.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -668,8 +668,26 @@ func TestMiddleware_PassesThroughWhenNoUsersConfigured(t *testing.T) {
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 when no users configured, got %d", rec.Code)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when no users configured, got %d", rec.Code)
+	}
+}
+
+func TestMiddleware_AllowsSetupWhenNoUsersConfigured(t *testing.T) {
+	svc := tempService(t)
+	// First-boot setup (and other public routes) must still work with no users.
+
+	handler := svc.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for _, path := range []string{"/api/auth/setup", "/api/auth/status", "/api/health"} {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for %s during first-boot, got %d", path, rec.Code)
+		}
 	}
 }
 
@@ -774,7 +792,7 @@ func TestRequireAdmin_AllowsAdmin(t *testing.T) {
 	svc.Session.Issue(rec, req, admin.ID)
 	cookies := rec.Result().Cookies()
 
-	req2 := httptest.NewRequest(http.MethodGet, "/api/protected", nil)
+	req2 := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
 	for _, c := range cookies {
 		req2.AddCookie(c)
 	}
@@ -802,7 +820,7 @@ func TestRequireAdmin_BlocksNonAdmin(t *testing.T) {
 	svc.Session.Issue(rec, req, user.ID)
 	cookies := rec.Result().Cookies()
 
-	req2 := httptest.NewRequest(http.MethodGet, "/api/protected", nil)
+	req2 := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
 	for _, c := range cookies {
 		req2.AddCookie(c)
 	}

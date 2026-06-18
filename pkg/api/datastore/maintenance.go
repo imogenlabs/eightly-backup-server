@@ -17,9 +17,8 @@ func (h *Handler) handleGC(w http.ResponseWriter, r *http.Request, name string) 
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	c := h.mgr.Get(name)
+	c := h.authorizedGet(w, r, name)
 	if c == nil {
-		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 	t := tasks.Default.Start(name, "gc", time.Now())
@@ -41,9 +40,8 @@ func (h *Handler) handleCloudPush(w http.ResponseWriter, r *http.Request, name s
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	c := h.mgr.Get(name)
+	c := h.authorizedGet(w, r, name)
 	if c == nil {
-		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 	tgt := h.cfgMgr.S3Targets.Get(r.URL.Query().Get("target"))
@@ -87,9 +85,8 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request, name stri
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	c := h.mgr.Get(name)
+	c := h.authorizedGet(w, r, name)
 	if c == nil {
-		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 	t := tasks.Default.Start(name, "verify", time.Now())
@@ -127,9 +124,8 @@ func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name strin
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	c := h.mgr.Get(name)
+	c := h.authorizedGet(w, r, name)
 	if c == nil {
-		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
 	var req struct {

@@ -47,8 +47,13 @@ func (h *Handler) handleTokensList(w http.ResponseWriter, r *http.Request) {
 			req.TokenID = req.Name
 		}
 		// Scope the token to the authenticated user so it inherits their role.
+		// Stamp the creator's role onto the token and never let a caller mint a
+		// token that out-ranks themselves (SA-001).
 		if u := auth.CurrentUser(r); u != nil {
 			req.UserID = u.ID
+			req.Role = clampRole(req.Role, u.Role)
+		} else {
+			req.Role = "user"
 		}
 		req.Enabled = true
 
@@ -137,6 +142,21 @@ func (h *Handler) handlePermissionsItem(w http.ResponseWriter, r *http.Request) 
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+// clampRole returns the lesser of the requested token role and the minter's
+// role, so a token can never be created with more privilege than its creator.
+func clampRole(requested, minter string) string {
+	norm := func(r string) string {
+		if r == "admin" {
+			return "admin"
+		}
+		return "user"
+	}
+	if minter != "admin" {
+		return "user"
+	}
+	return norm(requested)
 }
 
 func writeOK(w http.ResponseWriter, data interface{}) {
