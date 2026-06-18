@@ -133,8 +133,10 @@ func TestCreateSessionUnknownDatastore(t *testing.T) {
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	// SA-002: an unknown datastore is indistinguishable from one the caller does
+	// not own — both return 404 so existence is never disclosed.
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d: %s", w.Code, w.Body.String())
 	}
 }
 

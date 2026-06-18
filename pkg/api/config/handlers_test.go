@@ -60,7 +60,7 @@ func TestRemotes_EmptyList(t *testing.T) {
 func TestRemotes_CreateAndList(t *testing.T) {
 	_, mux := setup(t)
 
-	body := `{"name":"target1","host":"10.0.0.1","port":8007,"auth_id":"admin@local"}`
+	body := `{"name":"target1","host":"10.0.0.1","port":8007,"auth_id":"admin@local","allow_private":true}`
 	req := httptest.NewRequest(http.MethodPost, "/api/config/remotes", bytes.NewBufferString(body))
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -92,7 +92,7 @@ func TestRemotes_CreateAndList(t *testing.T) {
 func TestRemotes_Delete(t *testing.T) {
 	_, mux := setup(t)
 
-	body := `{"name":"todel","host":"10.0.0.2"}`
+	body := `{"name":"todel","host":"10.0.0.2","allow_private":true}`
 	req := httptest.NewRequest(http.MethodPost, "/api/config/remotes", bytes.NewBufferString(body))
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -122,7 +122,7 @@ func TestRemotes_Delete(t *testing.T) {
 func TestRemotes_DuplicateName(t *testing.T) {
 	_, mux := setup(t)
 
-	body := `{"name":"dup","host":"10.0.0.1"}`
+	body := `{"name":"dup","host":"10.0.0.1","allow_private":true}`
 	req := httptest.NewRequest(http.MethodPost, "/api/config/remotes", bytes.NewBufferString(body))
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -145,7 +145,7 @@ func TestRemotes_DuplicateName(t *testing.T) {
 func TestRemotes_DefaultPort(t *testing.T) {
 	_, mux := setup(t)
 
-	body := `{"name":"noport","host":"10.0.0.5"}`
+	body := `{"name":"noport","host":"10.0.0.5","allow_private":true}`
 	req := httptest.NewRequest(http.MethodPost, "/api/config/remotes", bytes.NewBufferString(body))
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -303,7 +303,7 @@ func TestNotifications_CreateAndList(t *testing.T) {
 func TestNotifications_Delete(t *testing.T) {
 	_, mux := setup(t)
 
-	body := `{"name":"del-notif","type":"smtp","endpoint":"smtp://x"}`
+	body := `{"name":"del-notif","type":"smtp","endpoint":"smtp://x","allow_private":true}`
 	req := httptest.NewRequest(http.MethodPost, "/api/config/notifications", bytes.NewBufferString(body))
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -322,7 +322,7 @@ func TestNotifications_Delete(t *testing.T) {
 func TestNotifications_DuplicateName(t *testing.T) {
 	_, mux := setup(t)
 
-	body := `{"name":"dup-notif","type":"webhook","endpoint":"http://x"}`
+	body := `{"name":"dup-notif","type":"webhook","endpoint":"http://x","allow_private":true}`
 	req := httptest.NewRequest(http.MethodPost, "/api/config/notifications", bytes.NewBufferString(body))
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -348,7 +348,7 @@ func TestNotifications_Test(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	body := `{"name":"test-target","type":"gotify","endpoint":"` + srv.URL + `","enabled":true}`
+	body := `{"name":"test-target","type":"gotify","endpoint":"` + srv.URL + `","enabled":true,"allow_private":true}`
 	req := httptest.NewRequest(http.MethodPost, "/api/config/notifications", bytes.NewBufferString(body))
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)

@@ -172,8 +172,13 @@ func TestReader_CrossTenantReadDenied(t *testing.T) {
 	innerMux := http.NewServeMux()
 	h.RegisterRoutes(innerMux)
 
-	// Plant a chunk alice owns.
-	cs := bkp.NewChunkStore(dir)
+	// Plant a chunk alice owns. The reader opens chunks through the encrypted
+	// store (decrypt-on-read), so it must be sealed with the datastore key — a
+	// plaintext NewChunkStore write would not be decryptable on read.
+	cs, err := bkp.NewEncryptedChunkStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cs.Init()
 	data := []byte("VICTIM-BACKUP-PLAINTEXT-SECRET")
 	sum := sha256.Sum256(data)
