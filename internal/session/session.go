@@ -58,6 +58,10 @@ type SessionManager struct {
 	sessions map[string]*BackupSession
 	stores   *ds.Manager
 	timeout  time.Duration
+
+	stop     chan struct{}
+	stopOnce sync.Once
+	done     chan struct{}
 }
 
 func NewSessionManager(stores *ds.Manager) *SessionManager {
@@ -65,9 +69,21 @@ func NewSessionManager(stores *ds.Manager) *SessionManager {
 		sessions: make(map[string]*BackupSession),
 		stores:   stores,
 		timeout:  6 * time.Hour,
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
 	}
 	go sm.cleanup()
 	return sm
+}
+
+// Close stops the background cleanup goroutine and blocks until it has exited.
+// It is safe to call more than once. Every constructed SessionManager must be
+// Closed (callers should defer it) so the cleanup goroutine does not leak.
+func (sm *SessionManager) Close() {
+	sm.stopOnce.Do(func() {
+		close(sm.stop)
+	})
+	<-sm.done
 }
 
 func (sm *SessionManager) Create(storeName, backupType, backupID string, backupTime time.Time) (*BackupSession, error) {
@@ -175,21 +191,26 @@ func (sm *SessionManager) ActiveCount() int {
 }
 
 func (sm *SessionManager) cleanup() {
+	defer close(sm.done)
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
-	for range ticker.C {
-		sm.mu.Lock()
-		now := time.Now()
-		for id, s := range sm.sessions {
-			s.mu.Lock()
-			idle := now.Sub(s.lastAccess)
-			s.mu.Unlock()
-			if idle > sm.timeout {
-				delete(sm.sessions, id)
-				os.RemoveAll(s.SnapDir)
-				log.Printf("[backup] session %s expired (idle %s)", id[:8], idle.Round(time.Minute))
+	for {
+		select {
+		case <-sm.stop:
+			return
+		case now := <-ticker.C:
+			sm.mu.Lock()
+			for id, s := range sm.sessions {
+				s.mu.Lock()
+				idle := now.Sub(s.lastAccess)
+				s.mu.Unlock()
+				if idle > sm.timeout {
+					delete(sm.sessions, id)
+					os.RemoveAll(s.SnapDir)
+					log.Printf("[backup] session %s expired (idle %s)", id[:8], idle.Round(time.Minute))
+				}
 			}
+			sm.mu.Unlock()
 		}
-		sm.mu.Unlock()
 	}
 }
