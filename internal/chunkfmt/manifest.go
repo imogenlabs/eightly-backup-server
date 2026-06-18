@@ -36,7 +36,9 @@ func WriteManifest(dir string, m *Manifest) error {
 	}
 	p := filepath.Join(dir, "index.json")
 	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+	// Manifests may carry key fingerprints and backup layout; restrict to owner
+	// (SA-020 / EBS-91).
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
 		return fmt.Errorf("write manifest: %w", err)
 	}
 	return os.Rename(tmp, p)

@@ -101,7 +101,9 @@ func (sm *SessionManager) Create(storeName, backupType, backupID string, backupT
 
 	ts := backupTime.UTC().Format("2006-01-02T15:04:05Z")
 	snapDir := filepath.Join(cfg.Path, backupType, backupID, ts)
-	if err := os.MkdirAll(snapDir, 0755); err != nil {
+	// Snapshot dirs hold manifests/backup contents; keep them owner-only
+	// (SA-020 / EBS-91).
+	if err := os.MkdirAll(snapDir, 0700); err != nil {
 		return nil, fmt.Errorf("create snapshot dir: %w", err)
 	}
 

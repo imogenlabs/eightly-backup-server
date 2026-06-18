@@ -16,6 +16,28 @@ import (
 const DefaultUsersPath = "/etc/eightly-backup/users.json"
 const bcryptCost = 12
 
+// Password length bounds (SA-024 / EBS-95). bcrypt only hashes the first 72
+// bytes of the input and silently ignores the rest, so a password longer than
+// that is a security surprise: trailing characters never affect the hash. We
+// reject anything over the limit up front rather than let users believe a long
+// password is fully protecting them.
+const (
+	minPasswordLen = 6
+	maxPasswordLen = 72
+)
+
+func validatePassword(p string) error {
+	if len(p) < minPasswordLen {
+		return fmt.Errorf("password must be at least %d characters", minPasswordLen)
+	}
+	// bcrypt truncates at 72 bytes; len() on a Go string counts bytes, which is
+	// exactly the unit bcrypt cares about.
+	if len(p) > maxPasswordLen {
+		return fmt.Errorf("password must be at most %d bytes", maxPasswordLen)
+	}
+	return nil
+}
+
 type Store struct {
 	mu    sync.RWMutex
 	path  string
@@ -115,8 +137,8 @@ func (s *Store) Create(username, email, role, plaintextPassword string, mustChan
 	if role != "admin" && role != "user" {
 		return nil, fmt.Errorf("role must be admin or user")
 	}
-	if len(plaintextPassword) < 6 {
-		return nil, fmt.Errorf("password must be at least 6 characters")
+	if err := validatePassword(plaintextPassword); err != nil {
+		return nil, err
 	}
 
 	s.mu.Lock()
@@ -211,8 +233,8 @@ func (s *Store) Update(id string, email, role, newPassword string, mustChange *b
 			s.users[i].Role = role
 		}
 		if newPassword != "" {
-			if len(newPassword) < 6 {
-				return nil, fmt.Errorf("password must be at least 6 characters")
+			if err := validatePassword(newPassword); err != nil {
+				return nil, err
 			}
 			hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcryptCost)
 			if err != nil {

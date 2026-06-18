@@ -69,6 +69,56 @@ func TestEnrollFlow(t *testing.T) {
 	}
 }
 
+func TestEnrollRateLimited(t *testing.T) {
+	mgr := cfg.NewTestManager(t.TempDir())
+	h := NewHandler(mgr)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	// Fire from a single IP with a bogus token; the first enrollBurst attempts
+	// reach the handler (401 for the bad token), then the limiter takes over (429).
+	send := func() int {
+		rr := httptest.NewRecorder()
+		body, _ := json.Marshal(map[string]string{"token": "nope", "agent": "host1"})
+		req := httptest.NewRequest(http.MethodPost, "/api/agents/enroll", bytes.NewReader(body))
+		req.RemoteAddr = "203.0.113.7:5555"
+		mux.ServeHTTP(rr, req)
+		return rr.Code
+	}
+	for i := 0; i < enrollBurst; i++ {
+		if code := send(); code == http.StatusTooManyRequests {
+			t.Fatalf("attempt %d throttled too early", i+1)
+		}
+	}
+	if code := send(); code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after burst, got %d", code)
+	}
+}
+
+func TestEnrollLimiterWindowResets(t *testing.T) {
+	l := newEnrollLimiter()
+	base := time.Now()
+	l.now = func() time.Time { return base }
+	for i := 0; i < enrollBurst; i++ {
+		if _, ok := l.allow("1.2.3.4"); !ok {
+			t.Fatalf("attempt %d should be allowed", i+1)
+		}
+	}
+	if _, ok := l.allow("1.2.3.4"); ok {
+		t.Fatal("expected throttle after burst")
+	}
+	// Advancing past the window clears the counter.
+	l.now = func() time.Time { return base.Add(enrollWindow + time.Second) }
+	if _, ok := l.allow("1.2.3.4"); !ok {
+		t.Fatal("expected allow after window reset")
+	}
+	// A different IP has its own budget.
+	l.now = func() time.Time { return base }
+	if _, ok := l.allow("5.6.7.8"); !ok {
+		t.Fatal("a fresh IP should be allowed")
+	}
+}
+
 func TestEnrollExpiredTokenRejected(t *testing.T) {
 	mgr := cfg.NewTestManager(t.TempDir())
 	pt, hash, _ := cfg.GenerateEnrollToken()

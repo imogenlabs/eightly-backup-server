@@ -40,10 +40,15 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/shell/ws", h.handleShell)
 }
 
+// checkOrigin restricts the shell WebSocket upgrade to the dashboard's own
+// origin (SA-025 / EBS-96). The shell is a root PTY, so the origin gate is a
+// hard requirement, not best-effort: a missing/empty Origin is denied (it can no
+// longer be assumed to be a same-origin browser fetch), and a present Origin must
+// match the request Host exactly.
 func (h *Handler) checkOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
-		return true
+		return false
 	}
 	originHost := origin
 	if idx := strings.Index(origin, "://"); idx >= 0 {

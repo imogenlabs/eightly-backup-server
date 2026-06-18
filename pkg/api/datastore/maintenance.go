@@ -27,7 +27,7 @@ func (h *Handler) handleGC(w http.ResponseWriter, r *http.Request, name string) 
 	})
 	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		serverErr(w, http.StatusInternalServerError, "RunGC", err)
 		return
 	}
 	writeOK(w, result)
@@ -64,7 +64,7 @@ func (h *Handler) handleCloudPush(w http.ResponseWriter, r *http.Request, name s
 	})
 	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		serverErr(w, http.StatusBadGateway, "PushDatastore", err)
 		return
 	}
 	writeOK(w, result)
@@ -95,7 +95,7 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request, name stri
 	})
 	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		serverErr(w, http.StatusInternalServerError, "RunVerify", err)
 		return
 	}
 	writeOK(w, result)
@@ -157,7 +157,7 @@ func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name strin
 	}
 	result, err := bkp.RunPrune(c.Path, req.BackupType, req.BackupID, policy, req.DryRun)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		serverErr(w, http.StatusInternalServerError, "RunPrune", err)
 		return
 	}
 	writeOK(w, result)

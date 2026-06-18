@@ -64,6 +64,10 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(parts) == 3 {
+		if !validSegment(parts[1]) || !validSegment(parts[2]) {
+			writeErr(w, http.StatusBadRequest, "invalid path segment")
+			return
+		}
 		h.handleListSnapshots(w, cfg.Path, parts[1], parts[2])
 		return
 	}
@@ -81,13 +85,57 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 		filename = parts[4]
 	}
 
+	// Defense-in-depth path-traversal guard (SA-023 / EBS-94). net/http already
+	// cleans request paths, but reader safety must not depend on the framework:
+	// each user-controlled segment must match a strict allow-list (no '.', '..',
+	// or separators), and the resolved snapshot dir must stay inside the
+	// datastore root.
+	if !validSegment(backupType) || !validSegment(backupID) || !validSegment(timestamp) {
+		writeErr(w, http.StatusBadRequest, "invalid path segment")
+		return
+	}
+
 	snapDir := filepath.Join(cfg.Path, backupType, backupID, timestamp)
+	if !withinRoot(cfg.Path, snapDir) {
+		writeErr(w, http.StatusBadRequest, "invalid path")
+		return
+	}
 
 	if filename == "" {
 		h.handleListSnapshot(w, cfg.Path, snapDir)
 	} else {
 		h.handleDownloadFile(w, r, snapDir, filename)
 	}
+}
+
+// validSegment allows a single backup-path component: ASCII letters, digits, and
+// the punctuation that legitimately appears in backup IDs and RFC3339 timestamps
+// ('-', '_', '.', ':', '+'). It rejects empty input, any path separator, and the
+// "." / ".." traversal segments outright (SA-023 / EBS-94).
+func validSegment(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	for _, c := range s {
+		switch {
+		case c >= 'a' && c <= 'z',
+			c >= 'A' && c <= 'Z',
+			c >= '0' && c <= '9',
+			c == '-' || c == '_' || c == '.' || c == ':' || c == '+':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// withinRoot reports whether target resolves to a location at or below root.
+func withinRoot(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func (h *Handler) handleListSnapshots(w http.ResponseWriter, storePath, backupType, backupID string) {

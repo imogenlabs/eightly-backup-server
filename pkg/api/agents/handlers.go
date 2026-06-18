@@ -5,6 +5,7 @@ package agents
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -13,9 +14,14 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
 
-type Handler struct{ mgr *cfg.Manager }
+type Handler struct {
+	mgr     *cfg.Manager
+	limiter *enrollLimiter
+}
 
-func NewHandler(mgr *cfg.Manager) *Handler { return &Handler{mgr: mgr} }
+func NewHandler(mgr *cfg.Manager) *Handler {
+	return &Handler{mgr: mgr, limiter: newEnrollLimiter()}
+}
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/agents/enroll-tokens", h.handleEnrollTokens)
@@ -95,6 +101,13 @@ func (h *Handler) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	// Per-IP rate limit (SA-028 / EBS-99): this endpoint is unauthenticated, so
+	// throttle before doing any token work to blunt enrollment-token spraying.
+	if retry, ok := h.limiter.allow(clientIP(r)); !ok {
+		w.Header().Set("Retry-After", retry)
+		writeErr(w, http.StatusTooManyRequests, "too many enrollment attempts; try again later")
+		return
+	}
 	var req struct {
 		Token string `json:"token"`
 		Agent string `json:"agent"`
@@ -120,7 +133,9 @@ func (h *Handler) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	if _, err := h.mgr.APITokens.Create(at); err != nil {
 		at.Name = "agent-" + req.Agent + "-" + time.Now().UTC().Format("20060102150405")
 		if _, err2 := h.mgr.APITokens.Create(at); err2 != nil {
-			writeErr(w, http.StatusInternalServerError, err2.Error())
+			// Log internals; return a generic message (SA-027 / EBS-98).
+			log.Printf("[agents] issue API token for %q failed: %v", req.Agent, err2)
+			writeErr(w, http.StatusInternalServerError, "failed to issue token")
 			return
 		}
 	}

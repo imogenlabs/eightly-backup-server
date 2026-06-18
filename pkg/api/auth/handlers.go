@@ -32,10 +32,14 @@ func (s *Service) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSONErr(w, http.StatusMethodNotAllowed, "GET only")
 		return
 	}
+	// This endpoint is unauthenticated, so it discloses only the single bit the
+	// first-run setup flow needs: whether an admin account already exists. The
+	// auth kill-switch state ("disabled") is a security-relevant config detail and
+	// is NOT leaked to anonymous callers (SA-022 / EBS-93); authenticated state is
+	// reported by /api/auth/me instead.
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"success":    true,
 		"configured": s.Store.Count() > 0,
-		"disabled":   s.Disabled,
 	})
 }
 

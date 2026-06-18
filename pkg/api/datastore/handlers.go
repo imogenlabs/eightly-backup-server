@@ -198,7 +198,7 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request, name stri
 	}
 	status, err := ds.GetStatus(c.Path)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		serverErr(w, http.StatusInternalServerError, "GetStatus", err)
 		return
 	}
 	writeOK(w, status)
@@ -215,7 +215,7 @@ func (h *Handler) handleContent(w http.ResponseWriter, r *http.Request, name str
 	}
 	groups, err := ds.ListContent(c.Path)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		serverErr(w, http.StatusInternalServerError, "ListContent", err)
 		return
 	}
 	writeOK(w, groups)
@@ -323,4 +323,15 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 		"success": false,
 		"error":   msg,
 	})
+}
+
+// serverErr logs the real error server-side and returns a generic message at the
+// given code (5xx/502), so internal details never leak to clients (SA-027 / EBS-98).
+func serverErr(w http.ResponseWriter, code int, where string, err error) {
+	log.Printf("[datastore] %s: %v", where, err)
+	msg := "internal server error"
+	if code == http.StatusBadGateway {
+		msg = "upstream request failed"
+	}
+	writeErr(w, code, msg)
 }
