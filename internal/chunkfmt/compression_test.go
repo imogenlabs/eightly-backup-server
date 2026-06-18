@@ -61,3 +61,44 @@ func TestDecompressInvalid(t *testing.T) {
 		t.Fatal("expected error for invalid data")
 	}
 }
+
+// TestDecompressBombRejected proves SA-012: a tiny, highly-compressible chunk
+// that would inflate well past MaxDecompressedChunkSize is rejected instead of
+// being decompressed into memory.
+func TestDecompressBombRejected(t *testing.T) {
+	// All-zero input compresses to a few bytes but inflates 1:1 on decode.
+	bomb := make([]byte, MaxDecompressedChunkSize+1024*1024)
+	compressed, err := CompressChunk(bomb)
+	if err != nil {
+		t.Fatalf("CompressChunk: %v", err)
+	}
+	if len(compressed) >= MaxDecompressedChunkSize {
+		t.Fatalf("test setup: compressed payload %d not small (should be a bomb)", len(compressed))
+	}
+
+	out, err := DecompressChunk(compressed)
+	if err == nil {
+		t.Fatalf("expected oversized decompression to be rejected, got %d bytes", len(out))
+	}
+}
+
+// TestDecompressAtCapRoundTrips proves the cap does not break legitimate large
+// chunks: a chunk exactly at the cap must still decode correctly.
+func TestDecompressAtCapRoundTrips(t *testing.T) {
+	original := bytes.Repeat([]byte("eightly backup chunk payload "), MaxDecompressedChunkSize/29)
+	if len(original) > MaxDecompressedChunkSize {
+		original = original[:MaxDecompressedChunkSize]
+	}
+
+	compressed, err := CompressChunk(original)
+	if err != nil {
+		t.Fatalf("CompressChunk: %v", err)
+	}
+	decompressed, err := DecompressChunk(compressed)
+	if err != nil {
+		t.Fatalf("DecompressChunk at cap should succeed: %v", err)
+	}
+	if !bytes.Equal(original, decompressed) {
+		t.Fatal("round-trip mismatch for chunk at cap")
+	}
+}

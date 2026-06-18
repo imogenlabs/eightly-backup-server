@@ -134,12 +134,33 @@ func (s *Store[T]) load() error {
 	if err := json.Unmarshal(data, &items); err != nil {
 		return err
 	}
+	if hasSealedSecrets[T]() {
+		key, err := configKey(s.filePath)
+		if err != nil {
+			return fmt.Errorf("config key: %w", err)
+		}
+		if err := unsealItems(key, items); err != nil {
+			return fmt.Errorf("decrypt config secrets: %w", err)
+		}
+	}
 	s.items = items
 	return nil
 }
 
 func (s *Store[T]) save() error {
-	return platform.AtomicWriteJSON(s.filePath, s.items)
+	items := s.items
+	if hasSealedSecrets[T]() {
+		key, err := configKey(s.filePath)
+		if err != nil {
+			return fmt.Errorf("config key: %w", err)
+		}
+		sealed, err := sealItems(key, s.items)
+		if err != nil {
+			return fmt.Errorf("encrypt config secrets: %w", err)
+		}
+		items = sealed
+	}
+	return platform.AtomicWriteJSON(s.filePath, items)
 }
 
 func (s *Store[T]) List() []T {
