@@ -531,3 +531,70 @@ func TestDatastores_UnknownResource(t *testing.T) {
 		t.Fatalf("expected 404, got %d", rec.Code)
 	}
 }
+
+// EBS-109 (cross-tenant IDOR): every datastore sub-resource read must enforce
+// per-owner access via authorizedGet, returning 404 (not 403) for a non-owner so
+// existence isn't leaked. Before the fix, handleSyncJobs/handleVerifyJobs/
+// handlePruneGC/handleTasks used an existence-only mgr.Get and leaked another
+// tenant's job config. This table asserts the non-owner is 404 on every read
+// sub-route while the owner is not-404 (so a route that 404s for everyone can't
+// pass the test trivially).
+func TestDatastores_SubResource_OwnershipIsolation(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "s")
+	if err := os.MkdirAll(storePath, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfgDir := t.TempDir()
+	configFile := filepath.Join(dir, "datastores.json")
+	c := ds.Config{Name: "alicestore", Path: storePath, Owner: "alice"}
+	dsMgr := ds.NewTestManagerWithPath(configFile, c)
+	cfgMgr := cfg.NewTestManager(cfgDir)
+	h := NewHandler(dsMgr, cfgMgr, nil)
+	innerMux := http.NewServeMux()
+	h.RegisterRoutes(innerMux)
+
+	// Every read sub-route reachable through handleRouter that hangs off a
+	// datastore the caller does not own.
+	subRoutes := []string{
+		"/api/datastores/alicestore/sync-jobs",
+		"/api/datastores/alicestore/verify-jobs",
+		"/api/datastores/alicestore/prune-gc",
+		"/api/datastores/alicestore/tasks",
+	}
+
+	for _, route := range subRoutes {
+		t.Run("nonowner_"+route, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, route, nil)
+			rec := httptest.NewRecorder()
+			userCtx(innerMux, "mallory").ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("non-owner read of %s must be 404 (no existence oracle), got %d: %s",
+					route, rec.Code, rec.Body.String())
+			}
+		})
+
+		t.Run("owner_"+route, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, route, nil)
+			rec := httptest.NewRecorder()
+			userCtx(innerMux, "alice").ServeHTTP(rec, req)
+			if rec.Code == http.StatusNotFound {
+				t.Fatalf("owner read of %s must NOT be 404 (route must actually serve owners), got 404: %s",
+					route, rec.Body.String())
+			}
+		})
+	}
+
+	// The sync-jobs run trigger shares the same guard at the top of
+	// handleSyncJobs (it runs before the /run branch dispatches), so a non-owner
+	// must be 404 there too — never reaching the sync engine.
+	t.Run("nonowner_sync_run", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/datastores/alicestore/sync-jobs/somejob/run", nil)
+		rec := httptest.NewRecorder()
+		userCtx(innerMux, "mallory").ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("non-owner sync-job run must be 404 before reaching the engine, got %d: %s",
+				rec.Code, rec.Body.String())
+		}
+	})
+}

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"log"
 	"strings"
 	"time"
 )
@@ -47,7 +48,15 @@ func (m *Manager) VerifyAPIToken(plaintext string, now time.Time) (userID, role 
 			continue
 		}
 		if t.Expire != "" {
-			if exp, err := time.Parse(time.RFC3339, t.Expire); err == nil && now.After(exp) {
+			exp, err := time.Parse(time.RFC3339, t.Expire)
+			if err != nil {
+				// Fail closed: an unparseable expiry must never be treated as
+				// non-expiring (that would let a corrupt/tampered timestamp
+				// grant a permanent token). Reject the token. (EBS-113)
+				log.Printf("[auth] rejecting API token %q (id=%s): unparseable expiry %q: %v", t.Name, t.TokenID, t.Expire, err)
+				return "", "", false
+			}
+			if now.After(exp) {
 				return "", "", false
 			}
 		}

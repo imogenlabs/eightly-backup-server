@@ -77,6 +77,9 @@ func (h *Handler) handleTasks(w http.ResponseWriter, r *http.Request, name strin
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if c := h.authorizedGet(w, r, name); c == nil {
+		return
+	}
 	writeOK(w, tasks.Default.List(name))
 }
 
