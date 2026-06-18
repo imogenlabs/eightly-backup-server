@@ -281,3 +281,47 @@ func TestNonGetReturns405(t *testing.T) {
 		t.Fatalf("expected 405, got %d", w.Code)
 	}
 }
+
+func TestValidSegment(t *testing.T) {
+	ok := []string{"vm", "100", "2026-01-01T00:00:00Z", "lxc_data", "a.b", "ns:1"}
+	for _, s := range ok {
+		if !validSegment(s) {
+			t.Errorf("validSegment(%q) = false, want true", s)
+		}
+	}
+	bad := []string{"", ".", "..", "a/b", "..\\b", "vm/../etc", "with space", "tab\t", "null\x00byte"}
+	for _, s := range bad {
+		if validSegment(s) {
+			t.Errorf("validSegment(%q) = true, want false", s)
+		}
+	}
+}
+
+func TestWithinRoot(t *testing.T) {
+	root := "/data/store"
+	if !withinRoot(root, filepath.Join(root, "vm", "100", "ts")) {
+		t.Error("expected child path to be within root")
+	}
+	if withinRoot(root, "/etc/passwd") {
+		t.Error("expected sibling path to be rejected")
+	}
+	if withinRoot(root, filepath.Join(root, "..", "other")) {
+		t.Error("expected ../ escape to be rejected")
+	}
+}
+
+// Even though net/http cleans the request line, a crafted segment that survives
+// to the handler must be rejected by the explicit allow-list (defense-in-depth).
+func TestRejectsTraversalSegment(t *testing.T) {
+	mux, _ := setup(t)
+
+	// %2e%2e%2f decodes to "../" only after our split, exercising the segment
+	// validator rather than net/http's path cleaning.
+	req := httptest.NewRequest(http.MethodGet, "/api/reader/mystore/vm/100/..%2f..%2fetc", nil)
+	req.URL.RawPath = "/api/reader/mystore/vm/100/..%2f..%2fetc"
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for traversal segment, got %d: %s", w.Code, w.Body.String())
+	}
+}

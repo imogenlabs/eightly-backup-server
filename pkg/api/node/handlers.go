@@ -3,6 +3,7 @@ package node
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
@@ -34,7 +35,7 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	status, err := nodeinfo.GetStatus()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		serverErr(w, "GetStatus", err)
 		return
 	}
 	writeOK(w, status)
@@ -45,7 +46,7 @@ func (h *Handler) handleNotes(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		notes, err := nodeinfo.GetNotes()
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			serverErr(w, "GetNotes", err)
 			return
 		}
 		writeOK(w, notes)
@@ -58,7 +59,7 @@ func (h *Handler) handleNotes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := nodeinfo.SaveNotes(req.Notes); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			serverErr(w, "SaveNotes", err)
 			return
 		}
 		writeOK(w, nil)
@@ -74,7 +75,7 @@ func (h *Handler) handleDisks(w http.ResponseWriter, r *http.Request) {
 	}
 	disks, err := nodeinfo.ListDisks()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		serverErr(w, "ListDisks", err)
 		return
 	}
 	writeOK(w, disks)
@@ -87,7 +88,7 @@ func (h *Handler) handleDirectories(w http.ResponseWriter, r *http.Request) {
 	}
 	dirs, err := nodeinfo.ListDirectories()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		serverErr(w, "ListDirectories", err)
 		return
 	}
 	writeOK(w, dirs)
@@ -100,7 +101,7 @@ func (h *Handler) handleZFSPools(w http.ResponseWriter, r *http.Request) {
 	}
 	pools, err := nodeinfo.ListZFSPools()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		serverErr(w, "ListZFSPools", err)
 		return
 	}
 	writeOK(w, pools)
@@ -113,7 +114,7 @@ func (h *Handler) handleZFSDatasets(w http.ResponseWriter, r *http.Request) {
 	}
 	datasets, err := nodeinfo.ListZFSDatasets()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		serverErr(w, "ListZFSDatasets", err)
 		return
 	}
 	writeOK(w, datasets)
@@ -179,4 +180,11 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 		"success": false,
 		"error":   msg,
 	})
+}
+
+// serverErr logs the real error server-side and returns a generic 500 to the
+// client, so internal details (paths, command output) never leak (SA-027 / EBS-98).
+func serverErr(w http.ResponseWriter, where string, err error) {
+	log.Printf("[node] %s: %v", where, err)
+	writeErr(w, http.StatusInternalServerError, "internal server error")
 }

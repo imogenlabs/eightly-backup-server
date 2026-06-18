@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -226,7 +227,7 @@ func (h *Handler) saveFile(w http.ResponseWriter, r *http.Request, session *sess
 	dest := filepath.Join(session.SnapDir, filename)
 	tmp := dest + ".tmp"
 	if err := writeFileAtomic(tmp, dest, data); err != nil {
-		writeErr(w, http.StatusInternalServerError, "write failed: "+err.Error())
+		serverErr(w, "writeFileAtomic", err)
 		return
 	}
 
@@ -243,7 +244,7 @@ func (h *Handler) handleFinish(w http.ResponseWriter, r *http.Request, sessionID
 	}
 	m, err := h.sessions.Finish(sessionID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		serverErr(w, "session.Finish", err)
 		return
 	}
 	writeOK(w, m)
@@ -453,4 +454,11 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 		"success": false,
 		"error":   msg,
 	})
+}
+
+// serverErr logs the real error server-side and returns a generic 500 to the
+// client (SA-027 / EBS-98).
+func serverErr(w http.ResponseWriter, where string, err error) {
+	log.Printf("[backup] %s: %v", where, err)
+	writeErr(w, http.StatusInternalServerError, "internal server error")
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/config"
@@ -31,10 +32,12 @@ func handleCertificates(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		info, err := config.GetCertificateInfo()
 		if err != nil {
+			// Log internals server-side; return a generic message (SA-027 / EBS-98).
+			log.Printf("[certificates] GetCertificateInfo: %v", err)
 			w.WriteHeader(http.StatusInternalServerError)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"success": false,
-				"error":   err.Error(),
+				"error":   "internal server error",
 			})
 			return
 		}
@@ -65,10 +68,11 @@ func handleCertificates(w http.ResponseWriter, r *http.Request) {
 		}
 		info, err := config.GetCertificateInfo()
 		if err != nil {
+			log.Printf("[certificates] GetCertificateInfo after save: %v", err)
 			w.WriteHeader(http.StatusInternalServerError)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"success": false,
-				"error":   err.Error(),
+				"error":   "internal server error",
 			})
 			return
 		}

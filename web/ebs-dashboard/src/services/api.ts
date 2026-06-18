@@ -17,7 +17,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const authApi = {
-  status: () => request<{ success: boolean; configured: boolean; disabled: boolean }>('/api/auth/status'),
+  status: () => request<{ success: boolean; configured: boolean }>('/api/auth/status'),
   login: (username: string, password: string) =>
     request<{ success: boolean; data: any }>('/api/auth/login', {
       method: 'POST',

@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -367,7 +368,10 @@ func (h *Handler) handleNotificationTest(w http.ResponseWriter, r *http.Request,
 	}
 	if err := notify.Send(item.Type, item.Endpoint, item.AllowPrivate, "Eight.ly Backup Server — test notification",
 		"This is a test notification from Eight.ly Backup Server. If you received it, alerts are working."); err != nil {
-		writeErr(w, http.StatusBadGateway, "delivery failed: "+err.Error())
+		// Log the underlying delivery error server-side; the client gets a generic
+		// message so endpoint/transport internals aren't disclosed (SA-027 / EBS-98).
+		log.Printf("[config] test notification to %q (%s) failed: %v", item.Name, item.Type, err)
+		writeErr(w, http.StatusBadGateway, "delivery failed")
 		return
 	}
 	writeOK(w, map[string]string{"status": "ok", "message": "test notification sent"})

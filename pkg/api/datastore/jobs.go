@@ -20,7 +20,7 @@ func (h *Handler) handlePruneGC(w http.ResponseWriter, r *http.Request, dsName, 
 	}
 	jm, err := ds.NewJobManager(dsName)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		serverErr(w, http.StatusInternalServerError, "NewJobManager", err)
 		return
 	}
 
@@ -73,7 +73,7 @@ func (h *Handler) handleSyncJobs(w http.ResponseWriter, r *http.Request, dsName,
 
 	jm, err := ds.NewJobManager(dsName)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		serverErr(w, http.StatusInternalServerError, "NewJobManager", err)
 		return
 	}
 
@@ -130,7 +130,7 @@ func (h *Handler) handleSyncJobs(w http.ResponseWriter, r *http.Request, dsName,
 func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string) {
 	jm, err := ds.NewJobManager(c.Name)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		serverErr(w, http.StatusInternalServerError, "NewJobManager", err)
 		return
 	}
 	var job *ds.SyncJob
@@ -168,7 +168,7 @@ func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string)
 	}
 	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		serverErr(w, http.StatusBadGateway, "runSyncJob", err)
 		return
 	}
 
@@ -191,7 +191,7 @@ func (h *Handler) handleVerifyJobs(w http.ResponseWriter, r *http.Request, dsNam
 	}
 	jm, err := ds.NewJobManager(dsName)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		serverErr(w, http.StatusInternalServerError, "NewJobManager", err)
 		return
 	}
 

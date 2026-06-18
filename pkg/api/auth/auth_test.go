@@ -129,6 +129,35 @@ func TestStoreCreate_RejectsShortPassword(t *testing.T) {
 	}
 }
 
+func TestStoreCreate_RejectsOverlongPassword(t *testing.T) {
+	s := tempStore(t)
+	// 73 bytes: one past bcrypt's 72-byte truncation boundary (SA-024 / EBS-95).
+	long := strings.Repeat("a", maxPasswordLen+1)
+	_, err := s.Create("alice", "", "admin", long, false)
+	if err == nil {
+		t.Fatal("expected error for overlong password")
+	}
+	if !strings.Contains(err.Error(), "at most") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// Exactly 72 bytes must be accepted.
+	if _, err := s.Create("bob", "", "admin", strings.Repeat("a", maxPasswordLen), false); err != nil {
+		t.Fatalf("72-byte password should be accepted, got: %v", err)
+	}
+}
+
+func TestStoreUpdate_RejectsOverlongPassword(t *testing.T) {
+	s := tempStore(t)
+	u, err := s.Create("carol", "", "admin", "secret123", false)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	long := strings.Repeat("z", maxPasswordLen+1)
+	if _, err := s.Update(u.ID, "", "", long, nil); err == nil {
+		t.Fatal("expected error for overlong password on update")
+	}
+}
+
 func TestStoreCreate_RejectsInvalidRole(t *testing.T) {
 	s := tempStore(t)
 	_, err := s.Create("alice", "", "superadmin", "secret123", false)

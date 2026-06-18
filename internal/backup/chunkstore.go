@@ -95,7 +95,8 @@ func (cs *ChunkStore) openFromDisk(stored []byte) ([]byte, error) {
 // missing bucket by skipping it. The lazy path keeps the on-disk layout
 // identical, just deferred.
 func (cs *ChunkStore) Init() error {
-	if err := os.MkdirAll(cs.chunksPath, 0755); err != nil {
+	// Backup data is owner-only (SA-020 / EBS-91): 0700 dirs, 0600 files.
+	if err := os.MkdirAll(cs.chunksPath, 0700); err != nil {
 		return fmt.Errorf("create chunk root %s: %w", cs.chunksPath, err)
 	}
 	return nil
@@ -117,7 +118,7 @@ func (cs *ChunkStore) chunkPath(hexDigest string) (string, error) {
 // does not yet exist. Cheap and idempotent; called on the write path so a chunk
 // can be renamed into place without Init having pre-created all 65536 buckets.
 func ensureBucket(chunkFilePath string) error {
-	return os.MkdirAll(filepath.Dir(chunkFilePath), 0755)
+	return os.MkdirAll(filepath.Dir(chunkFilePath), 0700)
 }
 
 // recordChunk best-effort registers a newly-written chunk in the DB index so GC
@@ -148,7 +149,7 @@ func (cs *ChunkStore) HasChunk(hexDigest string) bool {
 // The Close() error is checked deliberately: a discarded close can hide a failed
 // flush and let a truncated/corrupt chunk be renamed into the store (CWE-252).
 func writeChunkFile(path string, data []byte) (retErr error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return fmt.Errorf("create tmp: %w", err)
 	}

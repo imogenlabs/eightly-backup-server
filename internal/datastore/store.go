@@ -128,7 +128,8 @@ func (m *Manager) Create(name, path, comment, owner string) (*Config, error) {
 		}
 	}
 
-	if err := os.MkdirAll(path, 0755); err != nil {
+	// The datastore root holds all backup data; restrict to owner (SA-020 / EBS-91).
+	if err := os.MkdirAll(path, 0700); err != nil {
 		return nil, fmt.Errorf("cannot create directory %s: %w", path, err)
 	}
 

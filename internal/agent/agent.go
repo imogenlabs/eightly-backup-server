@@ -221,6 +221,18 @@ func backupFile(c *client, sessionID, abs, rel string, result *BackupResult, log
 	return c.UploadFile(sessionID, "dynamic-index", name, didx)
 }
 
+// runHooks executes operator-supplied pre/post backup commands.
+//
+// SECURITY (SA-031 / EBS-102): hook bodies are deliberately run through a shell
+// ("sh -c" / "cmd /C") because their entire purpose is shell-shaped work —
+// app-consistent dumps with pipes and redirects, e.g. `mysqldump db | gzip >
+// /tmp/db.sql`. That convenience is only safe because hook strings are LOCAL to
+// the host running the agent: they come exclusively from the operator's own
+// `-pre`/`-post` CLI flags (see cmd/ebs-agent). They are NEVER sourced from the
+// EBS server, an enrollment response, a manifest, or any other remote input —
+// doing so would turn this into remote code execution. Any future change that
+// lets these strings originate off-box MUST switch to argv exec (no shell) and
+// drop this shell path.
 func runHooks(phase string, hooks []string, logf func(string, ...interface{})) error {
 	for _, h := range hooks {
 		logf("%s-hook: %s", phase, h)

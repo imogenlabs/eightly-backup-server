@@ -67,15 +67,15 @@ func TestCheckOrigin_RejectsCrossOrigin(t *testing.T) {
 	}
 }
 
-func TestCheckOrigin_AllowsEmptyOrigin(t *testing.T) {
+func TestCheckOrigin_RejectsEmptyOrigin(t *testing.T) {
 	h := NewHandler(nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/shell/ws", nil)
 	req.Host = "backup.eight.ly"
-	// No Origin header (non-browser client)
+	// No Origin header: denied for the root shell socket (SA-025 / EBS-96).
 
-	if !h.checkOrigin(req) {
-		t.Fatal("expected empty origin to be allowed (non-browser)")
+	if h.checkOrigin(req) {
+		t.Fatal("expected empty origin to be rejected on the shell socket")
 	}
 }
 

@@ -13,7 +13,12 @@ import (
 	"golang.org/x/crypto/pbkdf2"
 )
 
-const pbkdf2Iterations = 100_000
+// pbkdf2Iterations follows the OWASP Password Storage Cheat Sheet recommendation
+// for PBKDF2-HMAC-SHA256 (>= 600,000 iterations). The live chunk-store path derives
+// keys via HKDF from a random master key (see key.go), so this passphrase-based
+// derivation is only reached through the exported DeriveKey helper / legacy callers —
+// but it must still meet current guidance whenever it is used. (SA-021 / EBS-92)
+const pbkdf2Iterations = 600_000
 
 // DeriveKey derives a 256-bit encryption key from a password using PBKDF2-HMAC-SHA256.
 func DeriveKey(password string, salt []byte) [32]byte {
