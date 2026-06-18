@@ -32,6 +32,13 @@ type Config struct {
 	Snapshot     bool     // take a point-in-time snapshot (VSS on Windows)
 	PreHooks     []string // shell commands run before backup (app-consistent dumps)
 	PostHooks    []string // shell commands run after backup
+
+	// MasterKey is the datastore's 32-byte master key (the contents of
+	// {datastore}/.ebs-key), required on restore to verify the manifest's
+	// HMAC-SHA256 signature before any bytes are written (EBS-106). When set,
+	// a restore refuses an unsigned or tampered manifest. Leave nil/empty to
+	// skip verification (legacy/unsigned datastores only).
+	MasterKey []byte
 }
 
 type BackupResult struct {
