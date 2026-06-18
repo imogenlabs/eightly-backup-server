@@ -1,0 +1,4 @@
+# CIS 4.6 — HEALTHCHECK / compose healthcheck
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+(none in image; /api/health served by the app — operator wires compose healthcheck)

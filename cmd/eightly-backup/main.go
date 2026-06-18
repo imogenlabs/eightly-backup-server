@@ -122,26 +122,7 @@ func main() {
 		})
 	})
 
-	staticDir := http.Dir("./web/static/")
-	fileServer := http.FileServer(staticDir)
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/api/") {
-			requested := strings.TrimPrefix(r.URL.Path, "/")
-			if requested != "" {
-				if f, err := staticDir.Open(requested); err != nil {
-					r.URL.Path = "/"
-				} else {
-					f.Close()
-				}
-			}
-		}
-		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
-			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-		} else if strings.HasPrefix(r.URL.Path, "/assets/") {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		}
-		fileServer.ServeHTTP(w, r)
-	})
+	http.HandleFunc("/", staticHandler(http.Dir("./web/static/")))
 
 	if authService.Disabled {
 		log.Println("[auth][SECURITY] AUTHENTICATION KILL SWITCH ACTIVE (dev build, " +
@@ -224,4 +205,38 @@ func isHTTPSRequest(r *http.Request) bool {
 		return true
 	}
 	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+// staticHandler serves the built SPA and its static assets from dir. It maps
+// unknown paths to the SPA index ("/") for client-side routing, and — the
+// ENT-2 fix — refuses to render a directory index: any path that resolves to a
+// directory (e.g. /assets/ or /.well-known/) is rewritten to "/" instead of
+// being handed to http.FileServer, which would otherwise emit an HTML listing
+// that leaks chunk filenames. Real files (including /.well-known/security.txt)
+// are unaffected and still serve.
+func staticHandler(staticDir http.Dir) http.HandlerFunc {
+	fileServer := http.FileServer(staticDir)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			requested := strings.TrimPrefix(r.URL.Path, "/")
+			if requested != "" {
+				f, err := staticDir.Open(requested)
+				if err != nil {
+					// Unknown path: hand to the SPA so client routing works.
+					r.URL.Path = "/"
+				} else {
+					if info, serr := f.Stat(); serr == nil && info.IsDir() {
+						r.URL.Path = "/"
+					}
+					f.Close()
+				}
+			}
+		}
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		} else if strings.HasPrefix(r.URL.Path, "/assets/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
+		fileServer.ServeHTTP(w, r)
+	}
 }

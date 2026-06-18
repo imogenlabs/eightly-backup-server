@@ -1,0 +1,14 @@
+# ASVS V6 — crypto at rest
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+16:// pbkdf2Iterations follows the OWASP Password Storage Cheat Sheet recommendation
+21:const pbkdf2Iterations = 600_000
+25:	dk := pbkdf2.Key([]byte(password), salt, pbkdf2Iterations, 32, sha256.New)
+43:	block, err := aes.NewCipher(key[:])
+47:	gcm, err := cipher.NewGCM(block)
+64:	block, err := aes.NewCipher(key[:])
+68:	gcm, err := cipher.NewGCM(block)
+83:// SignManifest computes HMAC-SHA256 of the manifest JSON using the encryption key.
+84:func SignManifest(key [32]byte, manifestJSON []byte) string {
+92:	expected := SignManifest(key, manifestJSON)
+93:	return hmac.Equal([]byte(expected), []byte(signature))

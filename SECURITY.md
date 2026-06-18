@@ -1,21 +1,96 @@
 # Security Policy
 
+Eight.ly Backup Server (EBS) is maintained by **Imogen Labs**. This document is
+the canonical vulnerability-intake and coordinated-disclosure policy. A
+machine-readable pointer to it is published at
+`https://backup.eight.ly/.well-known/security.txt` (RFC 9116).
+
 ## Supported Versions
 
-Only the latest deployment is supported.
+EBS ships as a rolling single-binary appliance; there are no long-lived release
+branches. Only the **latest released build** (deployed to `backup.eight.ly`) is
+supported and patched. Older self-hosted binaries should be upgraded to receive
+a fix — we do not backport security patches to prior builds.
+
+| Version | Supported |
+|---------|-----------|
+| Latest release (current `main`) | Yes |
+| Any earlier build | No — upgrade to latest |
 
 ## Reporting a Vulnerability
 
-**Do not open a public GitHub issue for security vulnerabilities.**
+**Do not open a public GitHub issue, pull request, or discussion for a security
+vulnerability.** Public disclosure before a fix puts every self-hosted operator
+at risk.
 
-Email **security@eight.ly** with:
+Report privately through either channel:
 
-- Description of the vulnerability
-- Steps to reproduce
-- Affected version(s)
-- Impact assessment (if known)
+1. **GitHub private advisory (preferred):**
+   <https://github.com/imogenlabs/eightly-backup-server/security/advisories/new>
+2. **Email:** **security@eight.ly** (you may also CC security@eight.ly).
 
-You will receive an acknowledgment within 48 hours. We aim to provide a fix or mitigation plan within 7 days for critical issues, 30 days for non-critical.
+Include as much of the following as you can:
+
+- A description of the vulnerability and its security impact
+- Exact steps / a proof-of-concept to reproduce it
+- Affected version(s) or commit SHA
+- Impact assessment and any suggested remediation (if known)
+
+If you wish to encrypt your report, say so in a first contact email and we will
+exchange a key; EBS does not yet publish a standing PGP key (see
+`security.txt` — the `Encryption` field is intentionally omitted until one is
+published, rather than advertising a key we cannot guarantee).
+
+## Coordinated-disclosure / intake flow
+
+| Stage | What happens | Target time |
+|-------|--------------|-------------|
+| Acknowledgement | We confirm receipt and assign a tracking ID | within **48 hours** |
+| Triage | We validate, reproduce, and assign a severity (CVSS) | within **5 business days** |
+| Fix / mitigation plan | We share a remediation plan and target date | **7 days** for Critical/High, **30 days** for Medium/Low |
+| Fix released | Patched build deployed; advisory drafted | per the plan above |
+| Public disclosure | Advisory published; reporter credited | coordinated with the reporter, normally **≤90 days** from report |
+
+We follow **coordinated disclosure**. We ask that you give us a reasonable
+window (the timeline above) to ship a fix before any public disclosure. If we
+go quiet or miss the agreed window, you are free to disclose — we will not
+pursue a reporter who acted in good faith and within this policy.
+
+## Safe harbour
+
+We will **not pursue or support legal action** against anyone who, in good
+faith and in accordance with this policy:
+
+- Tests **only systems and data they own** (their own self-hosted EBS instance,
+  or the public demo at `backup-dev.eight.ly` within its rate limits), and
+  never another operator's data or instance;
+- Avoids privacy violations, data destruction, and service degradation
+  (no DoS / resource-exhaustion testing against shared infrastructure);
+- Does not exfiltrate data beyond the minimum needed to demonstrate the issue,
+  and deletes any retrieved data promptly;
+- Gives us a reasonable time to remediate before public disclosure (above) and
+  does not exploit the issue beyond proof-of-concept.
+
+Activity consistent with this policy is considered **authorised**, and we will
+work with you to understand and resolve the issue quickly. If in doubt about
+whether a specific test is in scope, ask first at security@eight.ly.
+
+## Out of scope for safe harbour
+
+- Testing against any host or data you do not own or are not explicitly
+  authorised to test (this includes other operators' instances and any host
+  outside `backup-dev.eight.ly`).
+- Volumetric DoS / DDoS, brute-force flooding, or load testing.
+- Social engineering of Imogen Labs staff, users, or contractors.
+- Physical attacks, and findings that require a fully compromised host or
+  pre-existing root/admin on the appliance (EBS is an admin-owns-the-box
+  appliance — see *Security Model* / *Terminal security model* below).
+
+## Acknowledgement
+
+You will receive an acknowledgment within 48 hours. We aim to provide a fix or
+mitigation plan within 7 days for critical issues, 30 days for non-critical
+(detailed SLAs above).
 
 ## Scope
 
@@ -140,3 +215,16 @@ Operational notes:
 ## Disclosure Policy
 
 We follow coordinated disclosure. We will credit reporters in release notes unless anonymity is requested.
+
+## Machine-readable disclosure contact
+
+A machine-readable copy of this policy's contact and pointer is served per
+RFC 9116 at:
+
+- <https://backup.eight.ly/.well-known/security.txt> (production)
+- <https://backup-dev.eight.ly/.well-known/security.txt> (dev)
+
+The source of truth for that file is
+`web/ebs-dashboard/public/.well-known/security.txt`, which Vite copies into the
+served `web/static/` build output. Its `Expires` field is an RFC 9116
+requirement and must be refreshed at least annually.

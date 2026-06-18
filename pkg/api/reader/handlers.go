@@ -2,6 +2,8 @@ package reader
 
 import (
 	"encoding/json"
+	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -39,6 +41,10 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 	}
 
 	storeName := parts[0]
+	if storeName == auth.CanaryDatastore {
+		uid, _ := callerIdentity(r)
+		auth.LogHoneytokenTrip(r, uid, storeName)
+	}
 	cfg := h.stores.Get(storeName)
 	if cfg == nil {
 		writeErr(w, http.StatusNotFound, "datastore not found")
@@ -65,6 +71,7 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 
 	if len(parts) == 3 {
 		if !validSegment(parts[1]) || !validSegment(parts[2]) {
+			logTraversalReject(r, "invalid path segment")
 			writeErr(w, http.StatusBadRequest, "invalid path segment")
 			return
 		}
@@ -91,12 +98,14 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 	// or separators), and the resolved snapshot dir must stay inside the
 	// datastore root.
 	if !validSegment(backupType) || !validSegment(backupID) || !validSegment(timestamp) {
+		logTraversalReject(r, "invalid path segment")
 		writeErr(w, http.StatusBadRequest, "invalid path segment")
 		return
 	}
 
 	snapDir := filepath.Join(cfg.Path, backupType, backupID, timestamp)
 	if !withinRoot(cfg.Path, snapDir) {
+		logTraversalReject(r, "resolved path escapes datastore root")
 		writeErr(w, http.StatusBadRequest, "invalid path")
 		return
 	}
@@ -190,6 +199,7 @@ func verifyManifest(datastorePath string, m *chunkfmt.Manifest) error {
 
 func (h *Handler) handleDownloadFile(w http.ResponseWriter, r *http.Request, snapDir, filename string) {
 	if filepath.Base(filename) != filename || strings.Contains(filename, "..") {
+		logTraversalReject(r, "invalid filename")
 		writeErr(w, http.StatusBadRequest, "invalid filename")
 		return
 	}
@@ -255,4 +265,25 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 		"success": false,
 		"error":   msg,
 	})
+}
+
+// logTraversalReject emits the path-traversal detection event. A literal ".."
+// or separator in a restore path is never legitimate, so this is a
+// high-fidelity attack signal (T1083 / SA-023).
+func logTraversalReject(r *http.Request, reason string) {
+	uid, _ := callerIdentity(r)
+	if uid == "" {
+		uid = "anon"
+	}
+	log.Printf("[SECURITY] reader.path_traversal_rejected user=%s ip=%s method=%s path=%s reason=%q",
+		uid, clientIPOf(r), r.Method, r.URL.Path, reason)
+}
+
+// clientIPOf returns the transport peer IP without the port.
+func clientIPOf(r *http.Request) string {
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return host
 }

@@ -1,0 +1,19 @@
+# ASVS V3 — session revocation + bounded TTL
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+pkg/api/auth/session.go:21:// DefaultTTL is the session lifetime. Shortened from 12h to 8h (a single
+pkg/api/auth/session.go:24:const DefaultTTL = 8 * time.Hour
+pkg/api/auth/session.go:44:		ttl = DefaultTTL
+pkg/api/auth/session.go:150:// TokenVersion to enforce revocation (SA-018).
+pkg/api/auth/store.go:231:				s.users[i].TokenVersion++
+pkg/api/auth/store.go:245:			s.users[i].TokenVersion++
+pkg/api/auth/store.go:286:// BumpTokenVersion increments a user's token version, invalidating every
+pkg/api/auth/store.go:290:func (s *Store) BumpTokenVersion(id string) (int, error) {
+pkg/api/auth/store.go:295:			s.users[i].TokenVersion++
+pkg/api/auth/store.go:297:				s.users[i].TokenVersion--
+pkg/api/auth/store.go:300:			return s.users[i].TokenVersion, nil
+pkg/api/auth/store.go:306:// TokenVersionOf returns the current token version for a user, or 0 if unknown.
+pkg/api/auth/store.go:307:func (s *Store) TokenVersionOf(id string) int {
+pkg/api/auth/store.go:312:			return s.users[i].TokenVersion
+pkg/api/auth/middleware.go:117:		if !usingToken && cookieVer != u.TokenVersion {
+pkg/api/auth/middleware.go:118:			writeJSONErr(w, http.StatusUnauthorized, "session revoked")

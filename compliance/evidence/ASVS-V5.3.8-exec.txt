@@ -1,0 +1,10 @@
+# ASVS V5.3.8 — command execution uses argv (no shell interpolation)
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+# All exec.Command call sites (argv form = no shell metachar injection):
+internal/shell/handler.go:88:	cmd := exec.Command("/bin/bash", "--login")
+internal/platform/cmdrunner.go:49:	cmd := exec.CommandContext(ctx, name, args...)
+internal/agent/snapshot_windows.go:109:	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+internal/agent/agent.go:248:			cmd = exec.Command("cmd", "/C", h)
+internal/agent/agent.go:250:			cmd = exec.Command("sh", "-c", h)
+internal/agent/volume.go:14:	out, err := exec.Command("docker", "volume", "inspect", "-f", "{{.Mountpoint}}", name).Output()

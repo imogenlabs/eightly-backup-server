@@ -60,6 +60,13 @@ func caller(r *http.Request) (userID string, isAdmin bool) {
 // Returns nil after writing a 404 if the store is missing or the caller may not
 // access it (404, not 403, to avoid leaking which datastores exist — SA-002).
 func (h *Handler) authorizedGet(w http.ResponseWriter, r *http.Request, name string) *ds.Config {
+	// Honeytoken tripwire: the reserved canary name is never a legitimate
+	// target. Trip it before the existence check so a probe is caught whether or
+	// not the canary store exists (SECURITY honeytoken).
+	if name == auth.CanaryDatastore {
+		uid, _ := caller(r)
+		auth.LogHoneytokenTrip(r, uid, name)
+	}
 	c := h.mgr.Get(name)
 	if c == nil {
 		writeErr(w, http.StatusNotFound, "datastore not found")
@@ -67,10 +74,23 @@ func (h *Handler) authorizedGet(w http.ResponseWriter, r *http.Request, name str
 	}
 	uid, isAdmin := caller(r)
 	if !c.AccessibleBy(uid, isAdmin) {
+		// Cross-tenant access attempt. The client still gets the ambiguous 404
+		// (SA-002, existence not leaked); the server logs the real reason so a
+		// multi-tenant IDOR probe is visible to the SOC (T1530).
+		logCrossTenantDenied(r, uid, name)
 		writeErr(w, http.StatusNotFound, "datastore not found")
 		return nil
 	}
 	return c
+}
+
+// logCrossTenantDenied emits the multi-tenant IDOR detection event.
+func logCrossTenantDenied(r *http.Request, uid, datastore string) {
+	if uid == "" {
+		uid = "anon"
+	}
+	log.Printf("[SECURITY] authz.cross_tenant_denied user=%s datastore=%q method=%s path=%s reason=%q",
+		uid, datastore, r.Method, r.URL.Path, "non-owner access to datastore")
 }
 
 func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {

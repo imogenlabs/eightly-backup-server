@@ -69,6 +69,7 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 		// Default-DENY: any /api/ route with no policy entry fails closed so
 		// new endpoints can never ship role-blind (SA-001).
 		if !matched {
+			logSecurityDenial(r, "authz.unknown_route", anonOrUser(s, r), "no access policy for route (default-deny)")
 			writeJSONErr(w, http.StatusForbidden, "forbidden: no access policy for this route")
 			return
 		}
@@ -83,6 +84,7 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 		// other endpoint — data, config, shell — is denied until an admin
 		// exists (SA-003).
 		if s.Store.Count() == 0 {
+			logSecurityDenial(r, "authz.uninitialized", "anon", "no users configured; endpoint denied until first-boot setup")
 			writeJSONErr(w, http.StatusServiceUnavailable, "server not initialized: complete first-boot setup")
 			return
 		}
@@ -105,6 +107,7 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 		}
 		u := s.Store.ByID(userID)
 		if u == nil {
+			logSecurityDenial(r, "auth.session_forged", userID, "session refers to unknown user")
 			writeJSONErr(w, http.StatusUnauthorized, "session refers to unknown user")
 			return
 		}
@@ -115,6 +118,7 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 		// cookie is stale and rejected. Bearer tokens are independently lifecycle-
 		// managed by the API-token store, so they skip this check. (SA-018)
 		if !usingToken && cookieVer != u.TokenVersion {
+			logSecurityDenial(r, "auth.session_revoked", u.ID, "stale TokenVersion; revoked-cookie replay")
 			writeJSONErr(w, http.StatusUnauthorized, "session revoked")
 			return
 		}
@@ -125,6 +129,7 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 		// are exempt. Cookie-authenticated mutating requests must present a
 		// double-submit token (header == cookie).
 		if !usingToken && isStateChanging(r.Method) && !csrfValid(r) {
+			logSecurityDenial(r, "csrf.rejected", u.ID, "missing or invalid double-submit CSRF token")
 			writeJSONErr(w, http.StatusForbidden, "missing or invalid CSRF token")
 			return
 		}
@@ -138,6 +143,7 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 		}
 
 		if level == accessAdmin && effective.Role != "admin" {
+			logSecurityDenial(r, "authz.rbac_denied", effective.ID, "role="+effective.Role+" reached admin-only route")
 			writeJSONErr(w, http.StatusForbidden, "admin access required")
 			return
 		}
@@ -199,6 +205,13 @@ func (s *Service) RequireAdmin(next http.HandlerFunc) http.HandlerFunc {
 		}
 		u := CurrentUser(r)
 		if u == nil || u.Role != "admin" {
+			id := "anon"
+			reason := "no authenticated user"
+			if u != nil {
+				id = u.ID
+				reason = "role=" + u.Role + " reached admin-only route"
+			}
+			logSecurityDenial(r, "authz.rbac_denied", id, reason)
 			writeJSONErr(w, http.StatusForbidden, "admin access required")
 			return
 		}

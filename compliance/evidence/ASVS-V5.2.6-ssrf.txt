@@ -1,0 +1,23 @@
+# ASVS V5.2.6 — SSRF egress guard (netguard)
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+5:// services: loopback admin panels, RFC1918 hosts, and the cloud metadata
+6:// endpoint (169.254.169.254) that hands out instance credentials.
+9:// loopback, link-local, unique-local, or private (RFC1918 / RFC4193) address
+11:// DNS-rebinding (validate one IP, connect to another), Dialer pins the
+29:		"10.0.0.0/8",     // RFC1918
+30:		"172.16.0.0/12",  // RFC1918
+31:		"192.168.0.0/16", // RFC1918
+32:		"169.254.0.0/16", // link-local incl. cloud metadata (169.254.169.254)
+49:// ipBlocked reports whether ip falls in a denied range (loopback, link-local,
+52:func ipBlocked(ip net.IP) bool {
+72:	if ipBlocked(ip) {
+78:// ValidateHost resolves host (a bare hostname or IP, no scheme/port) and fails
+82:func ValidateHost(host string, allowPrivate bool) error {
+108:// ValidateURL parses rawURL and validates its host. It accepts http(s), as well
+110:func ValidateURL(rawURL string, allowPrivate bool) error {
+122:	return ValidateHost(host, allowPrivate)
+136:	return ValidateHost(host, allowPrivate)
+139:// Dialer returns a DialContext that validates and pins the connection's
+140:// destination IP at dial time, closing the DNS-rebinding window between
+143:func Dialer(allowPrivate bool) func(ctx context.Context, network, addr string) (net.Conn, error) {

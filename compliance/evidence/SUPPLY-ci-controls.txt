@@ -1,0 +1,16 @@
+# SUPPLY — CI controls (SHA-pinned actions + scan gates)
+# timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
+
+# uses: lines (every third-party action must be @<40-hex-sha>):
+25:      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+27:      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+31:      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+69:      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+70:      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+95:      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+96:      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+110:      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+111:      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+
+# unpinned (tag/branch ref) actions — must be empty:
+(none — all SHA-pinned)
