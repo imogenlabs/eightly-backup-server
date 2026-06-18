@@ -203,6 +203,11 @@ func (s *Store) Update(id string, email, role, newPassword string, mustChange *b
 					return nil, fmt.Errorf("cannot demote the last admin")
 				}
 			}
+			if s.users[i].Role != role {
+				// Role change is a privilege change: revoke prior sessions so a
+				// demoted user's old cookie can't keep its old role (SA-018).
+				s.users[i].TokenVersion++
+			}
 			s.users[i].Role = role
 		}
 		if newPassword != "" {
@@ -214,6 +219,8 @@ func (s *Store) Update(id string, email, role, newPassword string, mustChange *b
 				return nil, err
 			}
 			s.users[i].PasswordHash = string(hash)
+			// A password change must invalidate all prior sessions (SA-018).
+			s.users[i].TokenVersion++
 		}
 		if mustChange != nil {
 			s.users[i].MustChangePassword = *mustChange
@@ -252,6 +259,38 @@ func (s *Store) Authenticate(username, password string) (*User, error) {
 	_ = s.save()
 	u := s.users[*found]
 	return &u, nil
+}
+
+// BumpTokenVersion increments a user's token version, invalidating every
+// session cookie previously issued for that user (SA-018). Used on logout.
+// Password and role changes bump the version inside Update so callers don't
+// have to remember. Returns the new version, or an error if the user is gone.
+func (s *Store) BumpTokenVersion(id string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.users {
+		if s.users[i].ID == id {
+			s.users[i].TokenVersion++
+			if err := s.save(); err != nil {
+				s.users[i].TokenVersion--
+				return 0, err
+			}
+			return s.users[i].TokenVersion, nil
+		}
+	}
+	return 0, fmt.Errorf("user not found")
+}
+
+// TokenVersionOf returns the current token version for a user, or 0 if unknown.
+func (s *Store) TokenVersionOf(id string) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i := range s.users {
+		if s.users[i].ID == id {
+			return s.users[i].TokenVersion
+		}
+	}
+	return 0
 }
 
 func (s *Store) VerifyPassword(id, password string) bool {

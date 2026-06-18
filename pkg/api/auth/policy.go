@@ -85,8 +85,10 @@ func buildPolicy() []rule {
 		{Method: "", Prefix: "/api/config/", Level: accessAdmin},
 		{Method: "", Prefix: "/api/agents/enroll-tokens", Level: accessAdmin},
 
-		// --- Node introspection: reads for any user, writes admin-only ---
-		{Method: http.MethodGet, Prefix: "/api/node/", Level: accessUser},
+		// --- Node introspection: admin-only (reads AND writes). The status,
+		//     disks, directories, zfs/*, notes and chunk-stats endpoints expose
+		//     host topology and are host-recon surface, so non-admins are denied
+		//     entirely — there is no operator role (SA-019). ---
 		{Method: "", Prefix: "/api/node/", Level: accessAdmin},
 
 		// --- Admin root shell ---

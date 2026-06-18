@@ -6,12 +6,14 @@ import (
 	"testing"
 )
 
-// cookieFor issues a session cookie for the given user and returns it.
+// cookieFor issues a session cookie for the given user and returns it. The
+// user's current token version is embedded so the cookie passes the revocation
+// check (SA-018).
 func cookieFor(t *testing.T, svc *Service, userID string) *http.Cookie {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	if err := svc.Session.Issue(rec, req, userID); err != nil {
+	if err := svc.Session.Issue(rec, req, userID, svc.Store.TokenVersionOf(userID)); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range rec.Result().Cookies() {
@@ -21,6 +23,15 @@ func cookieFor(t *testing.T, svc *Service, userID string) *http.Cookie {
 	}
 	t.Fatal("no session cookie issued")
 	return nil
+}
+
+// addCSRF attaches a matching CSRF cookie + header to a cookie-authenticated
+// mutating request so it passes the CSRF gate (SA-011). Use for tests that want
+// to exercise RBAC on POST/PUT/DELETE routes.
+func addCSRF(req *http.Request) {
+	const tok = "test-csrf-token"
+	req.AddCookie(&http.Cookie{Name: CSRFCookieName, Value: tok})
+	req.Header.Set(CSRFHeader, tok)
 }
 
 func okHandler() http.Handler {
@@ -56,6 +67,7 @@ func TestMiddleware_NonAdminDeniedOnAdminRoutes(t *testing.T) {
 	for _, rt := range adminRoutes {
 		req := httptest.NewRequest(rt.method, rt.path, nil)
 		req.AddCookie(cookie)
+		addCSRF(req) // pass the CSRF gate so we're testing RBAC, not CSRF
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusForbidden {
@@ -78,6 +90,7 @@ func TestMiddleware_AdminAllowedOnAdminRoutes(t *testing.T) {
 	} {
 		req := httptest.NewRequest(http.MethodPost, path, nil)
 		req.AddCookie(cookie)
+		addCSRF(req)
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -196,7 +209,7 @@ func TestRequiredAccess_Table(t *testing.T) {
 		{"GET", "/api/datastores/foo/status", accessUser, true},
 		{"POST", "/api/datastores/foo/gc", accessAdmin, true},
 		{"DELETE", "/api/datastores/foo", accessAdmin, true},
-		{"GET", "/api/node/status", accessUser, true},
+		{"GET", "/api/node/status", accessAdmin, true}, // node introspection is admin-only (SA-019)
 		{"PUT", "/api/node/notes", accessAdmin, true},
 		{"POST", "/api/config/acl/tokens", accessAdmin, true},
 		{"POST", "/api/agents/enroll-tokens", accessAdmin, true},

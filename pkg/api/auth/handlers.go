@@ -62,10 +62,11 @@ func (s *Service) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeJSONErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.Session.Issue(w, r, u.ID); err != nil {
+	if err := s.Session.Issue(w, r, u.ID, u.TokenVersion); err != nil {
 		writeJSONErr(w, http.StatusInternalServerError, "failed to issue session")
 		return
 	}
+	IssueCSRFCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"success": true,
 		"data":    u.Public(),
@@ -85,15 +86,26 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSONErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
+	// Throttle/lockout before touching the credential store, so a locked client
+	// or account can't keep spending bcrypt cycles (SA-017). The check is by
+	// client IP AND by target username; either being locked blocks the attempt.
+	if retry, ok := s.loginLimiter.allow(clientIP(r), req.Username); !ok {
+		w.Header().Set("Retry-After", retry)
+		writeJSONErr(w, http.StatusTooManyRequests, "too many login attempts; try again later")
+		return
+	}
 	u, err := s.Store.Authenticate(req.Username, req.Password)
 	if err != nil {
+		s.loginLimiter.recordFailure(clientIP(r), req.Username)
 		writeJSONErr(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
-	if err := s.Session.Issue(w, r, u.ID); err != nil {
+	s.loginLimiter.recordSuccess(clientIP(r), req.Username)
+	if err := s.Session.Issue(w, r, u.ID, u.TokenVersion); err != nil {
 		writeJSONErr(w, http.StatusInternalServerError, "failed to issue session")
 		return
 	}
+	IssueCSRFCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"success": true,
 		"data":    u.Public(),
@@ -105,6 +117,11 @@ func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeJSONErr(w, http.StatusMethodNotAllowed, "POST only")
 		return
 	}
+	// Revoke every session for this user, not just clear the current cookie, so
+	// a copy of the cookie taken before logout also stops working (SA-018).
+	if uid, _ := s.Session.UserIDFromRequest(r); uid != "" {
+		_, _ = s.Store.BumpTokenVersion(uid)
+	}
 	s.Session.Clear(w, r)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"success": true})
 }
@@ -114,16 +131,11 @@ func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
 		writeJSONErr(w, http.StatusMethodNotAllowed, "GET only")
 		return
 	}
-	if s.Disabled {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"success": true,
-			"data": PublicUser{
-				ID: "bypass", Username: "admin", Role: "admin",
-				Status: "active",
-			},
-		})
-		return
-	}
+	// Note: /api/auth/me never forges an admin identity, even when the dev-only
+	// auth kill switch is active. It reports the real authenticated user (set in
+	// context by the middleware) or "not logged in". Forging an admin here would
+	// let a kill-switched build report admin to the UI and leak that bypass into
+	// any code that trusts the response (SA-009).
 	u := CurrentUser(r)
 	if u == nil {
 		if s.Store.Count() == 0 {
@@ -165,8 +177,17 @@ func (s *Service) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	must := false
-	if _, err := s.Store.Update(u.ID, "", "", req.NewPassword, &must); err != nil {
+	updated, err := s.Store.Update(u.ID, "", "", req.NewPassword, &must)
+	if err != nil {
 		writeJSONErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Update bumped the token version, invalidating every existing cookie
+	// (including this request's). Re-issue a fresh cookie at the new version so
+	// the caller stays signed in on this device while other sessions are
+	// revoked (SA-018).
+	if err := s.Session.Issue(w, r, updated.ID, updated.TokenVersion); err != nil {
+		writeJSONErr(w, http.StatusInternalServerError, "failed to refresh session")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"success": true})

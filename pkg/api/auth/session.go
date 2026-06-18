@@ -17,7 +17,11 @@ import (
 
 const DefaultSecretPath = "/etc/eightly-backup/auth-secret"
 const CookieName = "ebs_session"
-const DefaultTTL = 12 * time.Hour
+
+// DefaultTTL is the session lifetime. Shortened from 12h to 8h (a single
+// working day) so a leaked cookie has a smaller window even before explicit
+// revocation kicks in (SA-018).
+const DefaultTTL = 8 * time.Hour
 
 type SessionManager struct {
 	secret []byte
@@ -26,6 +30,7 @@ type SessionManager struct {
 
 type sessionPayload struct {
 	UserID  string `json:"u"`
+	Ver     int    `json:"v"`
 	Issued  int64  `json:"i"`
 	Expires int64  `json:"e"`
 	Nonce   string `json:"n"`
@@ -70,33 +75,33 @@ func (m *SessionManager) sign(payload []byte) string {
 	return base64.RawURLEncoding.EncodeToString(payload) + "." + hex.EncodeToString(mac.Sum(nil))
 }
 
-func (m *SessionManager) verify(cookie string) (string, error) {
+func (m *SessionManager) verify(cookie string) (string, int, error) {
 	parts := strings.SplitN(cookie, ".", 2)
 	if len(parts) != 2 {
-		return "", fmt.Errorf("invalid session")
+		return "", 0, fmt.Errorf("invalid session")
 	}
 	payloadB64, sigHex := parts[0], parts[1]
 	payload, err := base64.RawURLEncoding.DecodeString(payloadB64)
 	if err != nil {
-		return "", fmt.Errorf("invalid session")
+		return "", 0, fmt.Errorf("invalid session")
 	}
 	wantMac := hmac.New(sha256.New, m.secret)
 	wantMac.Write(payload)
 	expected := hex.EncodeToString(wantMac.Sum(nil))
 	if !hmac.Equal([]byte(expected), []byte(sigHex)) {
-		return "", fmt.Errorf("invalid session")
+		return "", 0, fmt.Errorf("invalid session")
 	}
 	var p sessionPayload
 	if err := json.Unmarshal(payload, &p); err != nil {
-		return "", fmt.Errorf("invalid session")
+		return "", 0, fmt.Errorf("invalid session")
 	}
 	if time.Now().Unix() > p.Expires {
-		return "", fmt.Errorf("session expired")
+		return "", 0, fmt.Errorf("session expired")
 	}
-	return p.UserID, nil
+	return p.UserID, p.Ver, nil
 }
 
-func (m *SessionManager) Issue(w http.ResponseWriter, r *http.Request, userID string) error {
+func (m *SessionManager) Issue(w http.ResponseWriter, r *http.Request, userID string, tokenVersion int) error {
 	nonce := make([]byte, 8)
 	if _, err := rand.Read(nonce); err != nil {
 		return err
@@ -104,6 +109,7 @@ func (m *SessionManager) Issue(w http.ResponseWriter, r *http.Request, userID st
 	now := time.Now()
 	p := sessionPayload{
 		UserID:  userID,
+		Ver:     tokenVersion,
 		Issued:  now.Unix(),
 		Expires: now.Add(m.ttl).Unix(),
 		Nonce:   hex.EncodeToString(nonce),
@@ -138,16 +144,20 @@ func (m *SessionManager) Clear(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (m *SessionManager) UserIDFromRequest(r *http.Request) string {
+// UserIDFromRequest returns the user ID and the token version embedded in the
+// request's session cookie. An empty user ID means no valid cookie. The caller
+// (middleware) compares the returned version against the user's current
+// TokenVersion to enforce revocation (SA-018).
+func (m *SessionManager) UserIDFromRequest(r *http.Request) (string, int) {
 	c, err := r.Cookie(CookieName)
 	if err != nil || c.Value == "" {
-		return ""
+		return "", 0
 	}
-	id, err := m.verify(c.Value)
+	id, ver, err := m.verify(c.Value)
 	if err != nil {
-		return ""
+		return "", 0
 	}
-	return id
+	return id, ver
 }
 
 func isHTTPS(r *http.Request) bool {

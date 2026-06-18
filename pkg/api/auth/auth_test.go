@@ -48,7 +48,7 @@ func tempService(t *testing.T) *Service {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Service{Store: store, Session: sess}
+	return &Service{Store: store, Session: sess, loginLimiter: newLoginLimiter()}
 }
 
 // --- Store tests ---
@@ -393,7 +393,7 @@ func TestSessionManager_SignVerifyRoundTrip(t *testing.T) {
 	payload, _ := json.Marshal(p)
 	signed := sm.sign(payload)
 
-	userID, err := sm.verify(signed)
+	userID, _, err := sm.verify(signed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,7 +413,7 @@ func TestSessionManager_RejectsExpiredSession(t *testing.T) {
 	payload, _ := json.Marshal(p)
 	signed := sm.sign(payload)
 
-	_, err := sm.verify(signed)
+	_, _, err := sm.verify(signed)
 	if err == nil {
 		t.Fatal("expected error for expired session")
 	}
@@ -436,7 +436,7 @@ func TestSessionManager_RejectsTamperedCookie(t *testing.T) {
 	// Tamper with the signature
 	parts := strings.SplitN(signed, ".", 2)
 	tampered := parts[0] + ".0000000000000000000000000000000000000000000000000000000000000000"
-	_, err := sm.verify(tampered)
+	_, _, err := sm.verify(tampered)
 	if err == nil {
 		t.Fatal("expected error for tampered cookie")
 	}
@@ -467,7 +467,7 @@ func TestSessionManager_RejectsTamperedPayload(t *testing.T) {
 	tamperedPayload := base64.RawURLEncoding.EncodeToString(payload2)
 	tampered := tamperedPayload + "." + parts[1]
 
-	_, err := sm.verify(tampered)
+	_, _, err := sm.verify(tampered)
 	if err == nil {
 		t.Fatal("expected error for tampered payload")
 	}
@@ -475,15 +475,15 @@ func TestSessionManager_RejectsTamperedPayload(t *testing.T) {
 
 func TestSessionManager_RejectsGarbage(t *testing.T) {
 	sm := tempSessionManager(t, DefaultTTL)
-	_, err := sm.verify("not.a.valid.cookie")
+	_, _, err := sm.verify("not.a.valid.cookie")
 	if err == nil {
 		t.Fatal("expected error for garbage")
 	}
-	_, err = sm.verify("nodots")
+	_, _, err = sm.verify("nodots")
 	if err == nil {
 		t.Fatal("expected error for no dots")
 	}
-	_, err = sm.verify("")
+	_, _, err = sm.verify("")
 	if err == nil {
 		t.Fatal("expected error for empty string")
 	}
@@ -494,7 +494,7 @@ func TestSessionManager_IssueAndRecover(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 
-	if err := sm.Issue(rec, req, "user-42"); err != nil {
+	if err := sm.Issue(rec, req, "user-42", 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -514,7 +514,7 @@ func TestSessionManager_IssueAndRecover(t *testing.T) {
 	// Verify we can extract the user ID from the cookie
 	req2 := httptest.NewRequest(http.MethodGet, "/", nil)
 	req2.AddCookie(sessionCookie)
-	uid := sm.UserIDFromRequest(req2)
+	uid, _ := sm.UserIDFromRequest(req2)
 	if uid != "user-42" {
 		t.Fatalf("expected user-42, got %s", uid)
 	}
@@ -536,7 +536,7 @@ func TestSessionManager_SecretPersistence(t *testing.T) {
 
 	// Second manager with same secret file should verify the same token
 	sm2, _ := NewSessionManager(path, DefaultTTL)
-	uid, err := sm2.verify(signed)
+	uid, _, err := sm2.verify(signed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -558,7 +558,7 @@ func TestSessionManager_DifferentSecretRejects(t *testing.T) {
 	payload, _ := json.Marshal(p)
 	signed := sm1.sign(payload)
 
-	_, err := sm2.verify(signed)
+	_, _, err := sm2.verify(signed)
 	if err == nil {
 		t.Fatal("expected error: different secret should reject")
 	}
@@ -691,7 +691,8 @@ func TestMiddleware_AllowsSetupWhenNoUsersConfigured(t *testing.T) {
 	}
 }
 
-func TestMiddleware_PassesThroughWhenDisabled(t *testing.T) {
+// When the dev-only kill switch is on, a LOOPBACK request bypasses auth (SA-009).
+func TestMiddleware_BypassesForLoopbackWhenDisabled(t *testing.T) {
 	svc := tempService(t)
 	svc.Disabled = true
 	svc.Store.Create("admin", "", "admin", "secret123", false)
@@ -701,11 +702,45 @@ func TestMiddleware_PassesThroughWhenDisabled(t *testing.T) {
 	}))
 
 	req := httptest.NewRequest(http.MethodGet, "/api/datastores", nil)
+	req.RemoteAddr = "127.0.0.1:5555"
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 when auth disabled, got %d", rec.Code)
+		t.Fatalf("expected 200 for loopback when auth disabled, got %d", rec.Code)
+	}
+}
+
+// Even with the kill switch on, a NON-loopback request is NOT bypassed: a dev
+// binary accidentally exposed to a network still enforces auth (SA-009).
+func TestMiddleware_DoesNotBypassNonLoopbackWhenDisabled(t *testing.T) {
+	svc := tempService(t)
+	svc.Disabled = true
+	svc.Store.Create("admin", "", "admin", "secret123", false)
+
+	handler := svc.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/datastores", nil)
+	req.RemoteAddr = "203.0.113.7:5555" // public, non-loopback
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for non-loopback even when disabled, got %d", rec.Code)
+	}
+}
+
+// In a production build (no `dev` tag) authDisableRequested must always be false
+// regardless of the env var, so the switch cannot be flipped in prod (SA-009).
+func TestAuthDisableRequested_ProdBuildIgnoresEnv(t *testing.T) {
+	if devKillSwitchBuilt {
+		t.Skip("dev build: kill switch is compiled in")
+	}
+	t.Setenv("EBS_AUTH_DISABLED", "1")
+	if authDisableRequested() {
+		t.Fatal("production build must ignore EBS_AUTH_DISABLED")
 	}
 }
 
@@ -722,7 +757,7 @@ func TestMiddleware_AuthenticatedUserPassesThrough(t *testing.T) {
 	// Issue a session cookie
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	svc.Session.Issue(rec, req, u.ID)
+	svc.Session.Issue(rec, req, u.ID, u.TokenVersion)
 	cookies := rec.Result().Cookies()
 
 	// Use the cookie on a protected request
@@ -756,7 +791,7 @@ func TestMiddleware_RejectsDeletedUserSession(t *testing.T) {
 	// Issue session for bob
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	svc.Session.Issue(rec, req, u.ID)
+	svc.Session.Issue(rec, req, u.ID, u.TokenVersion)
 	cookies := rec.Result().Cookies()
 
 	// Delete bob
@@ -789,7 +824,7 @@ func TestRequireAdmin_AllowsAdmin(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	svc.Session.Issue(rec, req, admin.ID)
+	svc.Session.Issue(rec, req, admin.ID, admin.TokenVersion)
 	cookies := rec.Result().Cookies()
 
 	req2 := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
@@ -817,7 +852,7 @@ func TestRequireAdmin_BlocksNonAdmin(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	svc.Session.Issue(rec, req, user.ID)
+	svc.Session.Issue(rec, req, user.ID, user.TokenVersion)
 	cookies := rec.Result().Cookies()
 
 	req2 := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
@@ -933,7 +968,7 @@ func TestVerify_UsesConstantTimeComparison(t *testing.T) {
 	sigBytes[0] ^= 0x01 // flip one bit
 	tampered := parts[0] + "." + hex.EncodeToString(sigBytes)
 
-	_, err := sm.verify(tampered)
+	_, _, err := sm.verify(tampered)
 	if err == nil {
 		t.Fatal("expected error for bit-flipped signature")
 	}

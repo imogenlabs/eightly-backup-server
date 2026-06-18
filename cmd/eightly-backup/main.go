@@ -140,7 +140,8 @@ func main() {
 	})
 
 	if authService.Disabled {
-		log.Println("[auth] DISABLED via EBS_AUTH_DISABLED=1")
+		log.Println("[auth][SECURITY] AUTHENTICATION KILL SWITCH ACTIVE (dev build, " +
+			"loopback-only). This binary must never run in production.")
 	} else if authService.Store.Count() == 0 {
 		log.Println("[auth] no users configured — first-boot setup screen will be shown")
 	} else {
@@ -158,6 +159,45 @@ func main() {
 	}
 	fmt.Printf("Eight.ly Backup Server %s starting on port %s\n", buildVersion, port)
 
-	handler := authService.Middleware(http.DefaultServeMux)
+	handler := securityHeaders(authService.Middleware(http.DefaultServeMux))
 	log.Fatal(http.ListenAndServe(port, handler))
+}
+
+// securityHeaders wraps the mux to set HTTP response security headers on every
+// response (SA-010). The CSP is restrictive but allows the SPA's own assets:
+// scripts/styles from 'self', inline styles (Vite/Tailwind inject some), images
+// and fonts from 'self' + data:, and connections to 'self' (same-origin API and
+// the WebSocket shell). 'frame-ancestors none' + X-Frame-Options DENY block
+// clickjacking. HSTS is only emitted when the request arrived over TLS so plain
+// HTTP/dev isn't pinned to HTTPS.
+func securityHeaders(next http.Handler) http.Handler {
+	const csp = "default-src 'self'; " +
+		"script-src 'self'; " +
+		"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
+		"font-src 'self' data: https://fonts.gstatic.com; " +
+		"img-src 'self' data: blob:; " +
+		"connect-src 'self' ws: wss:; " +
+		"object-src 'none'; " +
+		"base-uri 'self'; " +
+		"frame-ancestors 'none'"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Content-Security-Policy", csp)
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		if isHTTPSRequest(r) {
+			h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// isHTTPSRequest reports whether the request reached us over TLS, directly or
+// via a TLS-terminating proxy (Cloudflare tunnel sets X-Forwarded-Proto).
+func isHTTPSRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }

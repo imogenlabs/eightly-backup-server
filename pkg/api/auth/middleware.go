@@ -3,8 +3,8 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
-	"os"
 	"strings"
 )
 
@@ -13,8 +13,13 @@ type ctxKey string
 const currentUserKey ctxKey = "ebs.currentUser"
 
 type Service struct {
-	Store    *Store
-	Session  *SessionManager
+	Store   *Store
+	Session *SessionManager
+
+	// Disabled, when true, bypasses authentication. It is ONLY ever set in
+	// binaries compiled with the `dev` build tag (production builds compile the
+	// switch out entirely), and even then the bypass applies to loopback
+	// requests only — see the Middleware. (SA-009)
 	Disabled bool
 
 	// TokenVerifier, if set, resolves an "Authorization: Bearer <token>"
@@ -23,6 +28,9 @@ type Service struct {
 	// cookie session. The role is clamped to the live owner's role in the
 	// middleware so a token can never out-rank its owner (SA-001). Optional.
 	TokenVerifier func(bearer string) (userID, role string, ok bool)
+
+	// loginLimiter throttles failed logins per IP and per username (SA-017).
+	loginLimiter *loginLimiter
 }
 
 func NewService(usersPath, secretPath string) (*Service, error) {
@@ -35,9 +43,10 @@ func NewService(usersPath, secretPath string) (*Service, error) {
 		return nil, err
 	}
 	return &Service{
-		Store:    store,
-		Session:  sess,
-		Disabled: os.Getenv("EBS_AUTH_DISABLED") == "1",
+		Store:        store,
+		Session:      sess,
+		Disabled:     authDisableRequested(),
+		loginLimiter: newLoginLimiter(),
 	}, nil
 }
 
@@ -50,7 +59,7 @@ func isPublic(path string) bool {
 
 func (s *Service) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.Disabled {
+		if s.bypassAllowed(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -78,7 +87,7 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		userID := s.Session.UserIDFromRequest(r)
+		userID, cookieVer := s.Session.UserIDFromRequest(r)
 		tokenRole := ""
 		usingToken := false
 		if userID == "" && s.TokenVerifier != nil {
@@ -97,6 +106,26 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 		u := s.Store.ByID(userID)
 		if u == nil {
 			writeJSONErr(w, http.StatusUnauthorized, "session refers to unknown user")
+			return
+		}
+
+		// Revocation check (cookie sessions only): a cookie carries the token
+		// version that was current when it was issued. If the user's version has
+		// since been bumped (logout, password change, role change, delete) the
+		// cookie is stale and rejected. Bearer tokens are independently lifecycle-
+		// managed by the API-token store, so they skip this check. (SA-018)
+		if !usingToken && cookieVer != u.TokenVersion {
+			writeJSONErr(w, http.StatusUnauthorized, "session revoked")
+			return
+		}
+
+		// CSRF defense for cookie sessions only (SA-011). Bearer-token callers
+		// (agents, inter-server sync) are not CSRF-prone — an attacker's site
+		// can't set an Authorization header on a cross-origin request — so they
+		// are exempt. Cookie-authenticated mutating requests must present a
+		// double-submit token (header == cookie).
+		if !usingToken && isStateChanging(r.Method) && !csrfValid(r) {
+			writeJSONErr(w, http.StatusForbidden, "missing or invalid CSRF token")
 			return
 		}
 
@@ -141,9 +170,30 @@ func norm(role string) string {
 	return "user"
 }
 
+// bypassAllowed reports whether the auth kill switch applies to this request.
+// The switch must be (1) compiled in (dev build) AND enabled, AND (2) the
+// request must originate from loopback. A non-loopback request is never
+// bypassed even on a dev build, so a misconfigured dev binary exposed to a
+// network still enforces auth. (SA-009)
+func (s *Service) bypassAllowed(r *http.Request) bool {
+	return s.Disabled && isLoopbackRequest(r)
+}
+
+// isLoopbackRequest reports whether the request's remote address is a loopback
+// address. Proxy headers (X-Forwarded-For et al.) are deliberately ignored: a
+// reverse proxy would make every request look loopback, defeating the gate.
+func isLoopbackRequest(r *http.Request) bool {
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	return ip != nil && ip.IsLoopback()
+}
+
 func (s *Service) RequireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.Disabled {
+		if s.bypassAllowed(r) {
 			next(w, r)
 			return
 		}
