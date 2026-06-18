@@ -5,6 +5,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Run as a dedicated unprivileged system user (created by the package
+# postinstall). Least privilege by default.
+User=eightly-backup
+Group=eightly-backup
 ExecStart=/usr/bin/eightly-backup
 WorkingDirectory=/usr/share/eightly-backup
 Restart=on-failure
@@ -14,6 +18,34 @@ StandardError=journal
 Environment=EBS_PORT=8007
 Environment=EBS_USERS_PATH=/etc/eightly-backup/users.json
 Environment=EBS_AUTH_SECRET_PATH=/etc/eightly-backup/auth-secret
+
+# --- Hardening (EBS-85 / SA-014) ---
+# Drop all capabilities and forbid privilege escalation.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Read-only root filesystem; only the two data/config dirs are writable.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/eightly-backup /etc/eightly-backup
+# Further isolation that costs nothing for this workload.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+# Bind :8007 without granting CAP_NET_BIND_SERVICE (8007 is unprivileged).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# Trade-off note: the in-app Shell feature (internal/shell, WebSocket PTY)
+# historically expected to run as root so the spawned shell had full host
+# access. Under this hardened unit the PTY inherits the eightly-backup user's
+# (unprivileged) permissions and the restrictions above, so root-only shell
+# actions will fail. That is the intended least-privilege default. An operator
+# who genuinely needs a root shell should run that out-of-band (e.g. real SSH),
+# not by de-hardening this service.
 
 [Install]
 WantedBy=multi-user.target
