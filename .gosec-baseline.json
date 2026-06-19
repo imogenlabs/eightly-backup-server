@@ -1,0 +1,13 @@
+{
+  "_comment": "gosec baseline (EBS-133, mirrors eightly-os EOS-374). Accepted HIGH/HIGH findings only. CI (scripts/gosec-check.sh) gates at -severity high -confidence high, drops the documented noisy/experimental rules (G104 unhandled-errors + the G70x taint family), then fails on any HIGH/HIGH finding NOT listed here. Matched by rule_id + repo-relative file (line numbers and code snippets are stripped, so the key is line-independent and survives gosec-version drift and refactors). EBS-specific accepted pattern: the TOFU cert-pinning idiom in internal/tlspin — InsecureSkipVerify is set only when the package takes over chain verification itself in VerifyConnection (exact pin compare, or trust-store validation, or first-use capture), which is the appliance's agent/EBS-client trust model. Remove an entry only when the underlying code is fixed; add an entry ONLY with security-review sign-off.",
+  "findings": [
+    {
+      "rule_id": "G402",
+      "details": "TLS InsecureSkipVerify set to true.",
+      "file": "internal/tlspin/tlspin.go",
+      "code": "72: \t\t// is taken over rather than skipped insecurely.\n73: \t\tInsecureSkipVerify: verifyOwnChain, //nolint:gosec // verified in VerifyConnection\n74: \t}\n",
+      "cwe": "295",
+      "reason": "Accepted: TOFU cert-pinning idiom. InsecureSkipVerify is only true (verifyOwnChain) because tlspin.New takes over peer verification in cfg.VerifyConnection — it requires an exact SHA-256 fingerprint match against the stored pin, falls back to trust-store chain validation, or captures the fingerprint on first use (TOFU). This is the agent and EBS-client trust model, not disabled verification. gosec flags the InsecureSkipVerify literal and cannot see the VerifyConnection callback; the in-code //nolint comment does not suppress standalone gosec, so the finding is accepted here."
+    }
+  ]
+}

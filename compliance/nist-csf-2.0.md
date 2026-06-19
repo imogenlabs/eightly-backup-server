@@ -3,8 +3,11 @@
 Maps EBS controls to the six CSF 2.0 functions (Govern, Identify, Protect, Detect,
 Respond, Recover). EBS is a self-hosted backup appliance; many GV/RS/RC outcomes
 are **operator-owned** by design and marked as such. We are honest below: EBS is
-strong on **Protect**, reasonable on **Identify**, and **thin on Detect and
-Respond** — those are the next investment, not a claimed strength.
+strong on **Protect**, reasonable on **Identify**, and — after the ENT-1/ENT-2
+detection work (EBS-121..129) — has a **working Detect/Respond floor** (structured
+`[SECURITY]` events, a honeytoken, an expected-detections harness, and an IR
+runbook). The one true residual Detect gap is automated correlation/alerting,
+which stays operator-owned.
 
 Status key: **[Met]** · **[Partial]** · **[Gap]** · **[Operator]** (operator-owned by design).
 
@@ -42,31 +45,28 @@ Status key: **[Met]** · **[Partial]** · **[Gap]** · **[Operator]** (operator-
 | PR.IR-01 — Networks/SSRF protected | `netguard` egress guard blocks internal/metadata targets, pins dial-time IP. `internal/netguard/netguard.go` | [Met] |
 | PR.IR-01 (DoS) | HTTP server timeouts (slowloris) + bounded/fuzz-gated `.fidx` reader. `main.go`, `internal/backup/` | [Met] |
 
-## DETECT (DE) — THIN (honest)
+## DETECT (DE)
 
 | Outcome | EBS posture | Status |
 |---------|-------------|--------|
 | DE.CM-01 — Networks/services monitored | No built-in network monitoring; operator runs their own (firewall/IDS in front). | [Operator] |
-| DE.CM-03 — Personnel/access activity monitored | Auth failures and lockouts emit `[auth][SECURITY]` log lines an operator can scrape; **there is no built-in audit-event store, SIEM feed, or alerting pipeline.** This is the headline gap. `loginlimit.go` | [Partial] |
-| DE.AE-02 — Events analyzed | No correlation/anomaly engine. Logs go to journald; analysis is operator-side. | [Gap] |
-| DE.AE-06 — Detections shared/alerted | A brute-force burst log line exists; no honeytokens, no expected-detections harness, no alert routing. (Phase 5 — not yet built for EBS.) | [Gap] |
+| DE.CM-03 — Personnel/access activity monitored | ENT-1 (EBS-121..129) instrumented the access-control paths: every authn/authz decision now emits a structured, greppable `[SECURITY]` event — `auth.unauthenticated` (anon probe of a protected route), `authz.rbac_denied` (low-priv hits admin route), `authz.cross_tenant_denied` (IDOR), `authz.unknown_route` (endpoint enum), `reader.path_traversal_rejected`, `csrf.rejected`, plus the existing brute-force/lockout lines. `pkg/api/auth/seclog.go`, `middleware.go`, `loginlimit.go`, `pkg/api/{reader,datastore}/handlers.go`. Shipping to journald (no proprietary SIEM); off-box forwarding is operator-configured. | [Met] |
+| DE.AE-02 — Events analyzed | No built-in correlation/anomaly engine; events land in journald and analysis is operator-side (their SIEM). This stays a deliberate appliance boundary, not a regression. | [Gap] |
+| DE.AE-06 — Detections shared/alerted | ENT-1 added a `__canary__` honeytoken datastore that emits `honeytoken.trip severity=high` on any access (`pkg/api/auth/seclog.go:LogHoneytokenTrip`), and the confirmed attack set is mapped to its required event in `pentest/expected-detections.yaml` with a CI-graded harness (`pentest/harness/run.sh --assert-detections`, mode-aware per EBS-130). Operator-side alert *routing* (webhook/Gotify on those events) is still operator-configured. `pentest/`, `docs/audit/EBS-detection-gap.md` | [Met] |
 
-**Detect remediation (next investment):** structured audit-event log with a hash
-chain; an `expected-detections` map (every confirmed attack → the event it must
-emit); optional webhook/Gotify alert on lockout + privilege-change events.
+**Detect residual (operator-owned):** event *correlation* and *alert routing* are
+the operator's SIEM responsibility — EBS emits the high-fidelity structured
+signal (DE.CM-03, DE.AE-06) and ships it to journald; ingesting, correlating, and
+paging on it is the operator's stack. The DE.AE-02 gap is that deliberate boundary.
 
-## RESPOND (RS) — THIN (honest)
+## RESPOND (RS)
 
 | Outcome | EBS posture | Status |
 |---------|-------------|--------|
-| RS.MA-01 — Incident response plan executed | **No EBS-specific incident-response runbook ships in this branch** (Phase 5 deliverable, not yet authored for EBS). | [Gap] |
-| RS.AN — Incidents analyzed | Operator-side from journald logs. | [Operator] |
-| RS.MI-01 — Incidents contained | Session revocation (`BumpTokenVersion`), API-token disable, and the kill-switch give an operator real containment levers — but no documented playbook ties them together. | [Partial] |
+| RS.MA-01 — Incident response plan executed | `docs/INCIDENT-RESPONSE.md` ships an EBS-specific runbook (detect → triage → contain → eradicate → recover → post-mortem) with the concrete commands: key facts (unit, binary, rollback paths, config/data roots), the journal queries that surface each `[SECURITY]` event, and the containment levers below. | [Met] |
+| RS.AN — Incidents analyzed | Operator-side from the journald `[SECURITY]` event stream (now structured per ENT-1); the runbook lists the exact `journalctl` greps per event class. | [Operator] |
+| RS.MI-01 — Incidents contained | Session revocation (`BumpTokenVersion`), API-token disable, the auth kill-switch, and binary rollback are now tied together as a documented containment playbook in `docs/INCIDENT-RESPONSE.md` (the missing "playbook ties them together" piece is closed). | [Met] |
 | RS.CO — Coordination/disclosure | `SECURITY.md` provides a vuln-intake / coordinated-disclosure flow. | [Met] |
-
-**Respond remediation:** author `docs/INCIDENT-RESPONSE.md` (detect → triage →
-contain → eradicate → recover → post-mortem) with the concrete EBS commands
-(revoke sessions, disable tokens, rotate auth secret, roll back binary).
 
 ## RECOVER (RC)
 
@@ -84,12 +84,15 @@ contain → eradicate → recover → post-mortem) with the concrete EBS command
 | Govern   | 2 | 2 | 0 | 1 |
 | Identify | 4 | 2 | 0 | 0 |
 | Protect  | 12 | 0 | 0 | 0 |
-| Detect   | 0 | 1 | 2 | 1 |
-| Respond  | 1 | 2 | 1 | 1 |
+| Detect   | 2 | 0 | 1 | 1 |
+| Respond  | 3 | 0 | 0 | 1 |
 | Recover  | 0 | 1 | 0 | 1 |
 
 **Verdict:** Protect is comprehensive and evidenced. Identify is solid (SBOM-backed).
-Detect and Respond are the honest weak spots — EBS prevents and contains well but
-does not yet *observe* or *orchestrate response* on its own; both are operator-owned
-today and are the explicit next investment (structured audit chain + IR runbook,
-the Phase 5 deliverables not present in this Phase 7 branch).
+Detect and Respond — historically the weak spots — were materially closed by the
+ENT-1/ENT-2 detection work (EBS-121..129): EBS now emits structured `[SECURITY]`
+events on every access-control decision, ships a `__canary__` honeytoken, grades
+itself against an expected-detections harness, and carries an EBS-specific IR
+runbook. The single remaining Detect gap (DE.AE-02) is automated event
+*correlation/anomaly analysis* — a deliberate appliance boundary delegated to the
+operator's SIEM, with EBS supplying the high-fidelity signal to ingest.

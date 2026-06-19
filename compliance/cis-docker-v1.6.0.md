@@ -39,11 +39,15 @@ The runtime stage installs only `ca-certificates` and `tzdata` via `apk add --no
 Build toolchains (node, Go) live in earlier stages and are discarded — only the
 compiled static binary and built web assets are `COPY`'d into the runtime image.
 
-### 4.6 Ensure HEALTHCHECK instructions have been added — [Partial]
-The image has no `HEALTHCHECK`; the app serves an unauthenticated `/api/health`
-(see `pkg/api/health/`) that the operator wires as the compose/orchestrator
-healthcheck. Documented as operator responsibility, not baked in, so the probe
-URL stays deployment-agnostic.
+### 4.6 Ensure HEALTHCHECK instructions have been added — [Partial — accepted]
+The image has no baked-in `HEALTHCHECK`; the app serves an unauthenticated
+`/api/health` (see `pkg/api/health/`) that the operator wires as the
+compose/orchestrator healthcheck. **Compensating control:** the health endpoint
+exists and is documented; deliberately not hard-coded into the image so the probe
+URL/interval stays deployment-agnostic, and the minimal Alpine runtime ships no
+`curl`/`wget` to invoke from a `HEALTHCHECK CMD` without bloating the image. The
+EBS-121..129 detection/authz work does not change this infra-shape trade-off, so
+it is recorded as an accepted residual (see `compliance/posture.md`), not a fix.
 Evidence: `evidence/CIS-4.6-healthcheck.txt`
 
 ### 4.7 Ensure update instructions are not used alone — [Met]
@@ -95,11 +99,14 @@ service). For the container shape, the operator must not use `--network host`;
 `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX` limits the socket families it
 can open either way.
 
-### 5.10 Ensure memory usage is limited — [Partial]
-No `MemoryMax=` in the unit; the chunk-store/`.fidx` reader enforces *application*
-memory bounds (the EBS-108 fuzz gate runs the reader under `GOMEMLIMIT=1GiB` in CI).
-A `MemoryMax=` directive is the recommended operator add-on for hostile multi-tenant
-hosts; left unset by default to avoid OOM-killing legitimate large restores.
+### 5.10 Ensure memory usage is limited — [Partial — accepted]
+No `MemoryMax=` in the unit. **Compensating control:** the chunk-store/`.fidx`
+reader enforces *application*-level memory bounds (the EBS-108 fuzz gate runs the
+reader under `GOMEMLIMIT=1GiB` in CI), so a crafted index cannot drive an
+unbounded allocation regardless of the cgroup cap. A hard `MemoryMax=` directive
+is left unset by default because it OOM-kills legitimate large restores on
+correctly-sized hosts; it is the recommended operator add-on for hostile
+multi-tenant boxes and is documented as such. Accepted residual (`posture.md`).
 
 ### 5.12 Ensure root filesystem is mounted read-only — [Met]
 `ProtectSystem=strict` + scoped `ReadWritePaths` = read-only root with only the
@@ -129,6 +136,10 @@ shell). Evidence: `evidence/ASVS-V5.3.8-exec.txt`.
 
 | Item | Status | Note |
 |------|--------|------|
-| 4.6 HEALTHCHECK | Partial | App `/api/health` exists; operator wires the probe |
-| 5.10 MemoryMax | Partial | App-level bounds + CI fuzz gate; add `MemoryMax=` for hostile hosts |
+| 4.6 HEALTHCHECK | Partial — accepted | App `/api/health` exists; operator wires the probe (minimal Alpine ships no curl/wget to bake a CMD). Accepted residual. |
+| 5.10 MemoryMax | Partial — accepted | App-level bounds + CI fuzz gate (`GOMEMLIMIT=1GiB`); add `MemoryMax=` for hostile hosts. Accepted residual. |
 | 5.1 AppArmor/seccomp | Operator | systemd `ProtectSystem`/`RestrictNamespaces` cover most of the surface; operators on a Docker host should add a seccomp/AppArmor profile |
+
+Both Partial rows are **accepted appliance trade-offs** (infra-shape choices the
+EBS-121..129 detection/authz remediation does not bear on), with the compensating
+controls noted above and registered in `compliance/posture.md`.

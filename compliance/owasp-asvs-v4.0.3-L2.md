@@ -83,7 +83,8 @@ Evidence: `evidence/ASVS-V6-crypto-at-rest.txt`
 |-----|---------|--------|
 | V7.1.1 | API errors return a generic JSON `{success,error}` shape; verbose internals are not leaked to clients (error-verbosity reduction, Wave 4). `writeJSONErr`, `middleware.go` | [Met] |
 | V7.2.1 | Auth decisions and lockouts are logged (`[auth][SECURITY] …`). `loginlimit.go` | [Met] |
-| V7.4.1 | Centralized off-box log shipping is operator-configured (journald → operator's stack). | [Partial] |
+| V7.2.2 | **Security-relevant events logged** with a consistent `[SECURITY]` tag and attacker attribution (ip/user/method/path): ENT-1 (EBS-121..129) instrumented authn (`auth.unauthenticated`), authz (`authz.rbac_denied`, `authz.cross_tenant_denied`, `authz.unknown_route`), input rejection (`reader.path_traversal_rejected`), CSRF (`csrf.rejected`), and a `honeytoken.trip` decoy — each greppable and contract-tested (`pentest/expected-detections.yaml`). `pkg/api/auth/seclog.go`, `middleware.go`, `pkg/api/{reader,datastore}/handlers.go` | [Met] |
+| V7.4.1 | Local emission is comprehensive (V7.2.2); **off-box** centralized shipping is operator-configured (journald → operator's SIEM). Accepted appliance boundary: EBS emits the high-fidelity structured signal; transport off-host is the operator's stack. | [Partial — accepted] |
 
 ## V8 — Data Protection
 
@@ -136,10 +137,12 @@ Evidence: `evidence/ASVS-V14.4-headers.txt`
 
 | Bucket | Met | Partial | Gap | N/A |
 |--------|-----|---------|-----|-----|
-| Mapped L2 requirements | 41 | 4 | 1 | 1 |
+| Mapped L2 requirements | 42 | 3 | 1 | 1 |
 
 **Gaps (honest):**
-- V2.1.7 breach-list check — air-gapped appliance, deferred; operators front EBS with SSO if they need it.
-- V3.3.4 separate idle timeout — 8h absolute TTL only.
-- V7.4.1 off-box log shipping — journald is local; operator ships to their SIEM.
-- V13 rate-limiting on non-auth endpoints — login is throttled; bulk data endpoints rely on auth + timeouts, not a per-route quota.
+- V2.1.7 breach-list check — air-gapped appliance, deferred; operators front EBS with SSO if they need it. *(Gap)*
+
+**Accepted partials (compensating control documented):**
+- V3.3.4 separate idle timeout — 8h absolute TTL only; shortened from 12h, `HttpOnly`/`SameSite=Lax`/`Secure`. Idle-disconnect deferred.
+- V7.4.1 off-box log shipping — local `[SECURITY]` emission is comprehensive (V7.2.2, ENT-1); only the off-host *transport* is operator-configured (their SIEM ingests journald). EBS supplies the signal; routing it off-box is the deliberate appliance/operator boundary.
+- V13 rate-limiting on non-auth endpoints — login is throttled (V2.2.1); bulk data endpoints rely on auth + server timeouts (V13.1.3), not a per-route quota.

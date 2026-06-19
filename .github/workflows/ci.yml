@@ -102,6 +102,34 @@ jobs:
       - name: govulncheck ./...
         run: govulncheck ./...
 
+  gosec:
+    name: gosec (security baseline)
+    runs-on: [self-hosted, linux, x64]
+    if: github.event_name != 'schedule'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+
+      - name: Install gosec
+        run: go install github.com/securego/gosec/v2/cmd/gosec@latest
+
+      # Runs gosec with a reviewed exclusion set + a committed baseline so only
+      # net-new meaningful findings fail the build (EBS-133, mirrors EOS-374).
+      # Of 169 raw findings, 103 (61%) are G104 unhandled-errors and most HIGH
+      # findings are gosec's experimental taint-analysis rules (G70x) firing on
+      # EBS's intended file/subprocess behaviour. The script gates on HIGH
+      # severity + HIGH confidence, drops the documented noisy rules, and
+      # subtracts the accepted findings in .gosec-baseline.json (the TOFU
+      # cert-pinning TLS pattern in internal/tlspin). See scripts/gosec-check.sh
+      # and .gosec-baseline.json for the full rationale.
+      - name: Run gosec baseline check
+        env:
+          GOSEC_BIN: gosec
+        run: ./scripts/gosec-check.sh
+
   integration:
     name: Integration (nightly, full suite)
     runs-on: [self-hosted, linux, x64]
