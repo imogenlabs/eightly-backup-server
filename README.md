@@ -231,6 +231,19 @@ EBS integrates natively with Eight.ly OS:
 - WelcomePage, LoginModal, SetupScreen
 - iconsax-react icons (EOS sidebar pattern)
 
+## Security
+
+- **RBAC** — per-endpoint role enforcement with datastore-owner isolation (one tenant cannot reach another's backups)
+- **Encryption at rest** — AES-256-GCM; cloud/remote secrets encrypted, never stored in plaintext
+- **Session & request hardening** — CSRF protection, security headers, login throttle, revocable sessions
+- **SSRF egress guard** — outbound dials validated with dial-time DNS-rebind defense; TLS TOFU cert pinning
+- **Signed manifests** — backup manifests are HMAC-verified; a strict mode rejects unsigned legacy manifests on read
+- **Non-root** — hardened systemd unit running as an unprivileged `eightly-backup` user
+- **Detection, not just prevention** — denials, forged/revoked sessions, and probe attempts emit structured `[SECURITY]` events; a honeytoken datastore trips a high-severity alert
+- **Tamper-evident audit log** — hash-chained `audit_log` with an admin verification endpoint; editing or deleting history breaks the chain
+- **Supply chain** — `govulncheck` and a `gosec` baseline gate the CI build
+- **Audited** — taken through an 11-phase enterprise security gauntlet (prevention, detection, threat model + residual-risk register, CIS/OWASP-ASVS/NIST compliance binder, coordinated-disclosure surface)
+
 ## Pricing
 
 **Free with every Eight.ly license.** EBS is a companion product — install it on a separate server and point your Eight.ly OS instance at it.
