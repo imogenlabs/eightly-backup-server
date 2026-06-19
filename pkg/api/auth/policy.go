@@ -88,6 +88,11 @@ func buildPolicy() []rule {
 		{Method: "", Prefix: "/api/config/", Level: accessAdmin},
 		{Method: "", Prefix: "/api/agents/enroll-tokens", Level: accessAdmin},
 
+		// --- Security audit store (EBS-125): the tamper-evident security event
+		//     log and its chain verifier are recon-sensitive (they reveal who
+		//     probed what) and admin-only. ---
+		{Method: "", Prefix: "/api/audit/", Level: accessAdmin},
+
 		// --- Node introspection: admin-only (reads AND writes). The status,
 		//     disks, directories, zfs/*, notes and chunk-stats endpoints expose
 		//     host topology and are host-recon surface, so non-admins are denied

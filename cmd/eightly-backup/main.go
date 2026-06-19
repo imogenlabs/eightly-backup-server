@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/imogenlabs/eightly-backup-server/internal/audit"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	cfgstore "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/internal/mountwatch"
@@ -25,6 +27,7 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 	pkgbackup "github.com/imogenlabs/eightly-backup-server/pkg/api/backup"
 	pkgcfg "github.com/imogenlabs/eightly-backup-server/pkg/api/config"
+	pkgaudit "github.com/imogenlabs/eightly-backup-server/pkg/api/audit"
 	pkgds "github.com/imogenlabs/eightly-backup-server/pkg/api/datastore"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/health"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/node"
@@ -42,6 +45,34 @@ func main() {
 	)
 	if err != nil {
 		log.Fatalf("auth service init failed: %v", err)
+	}
+
+	// EBS-125: durable, tamper-evident security audit store. Installed as the
+	// process-global default so the auth seclog hook routes [SECURITY] events
+	// into it (in addition to the journal). A failure to open is non-fatal — the
+	// journal logging still works and the audit API simply returns 503 — so a bad
+	// disk can't keep the server from booting.
+	auditPath := audit.DefaultPath
+	if p := os.Getenv("EBS_AUDIT_DB_PATH"); p != "" {
+		auditPath = p
+	}
+	auditStore, err := audit.Open(auditPath)
+	if err != nil {
+		log.Printf("[audit] failed to open audit store at %s: %v (continuing without durable audit)", auditPath, err)
+	} else {
+		audit.SetDefault(auditStore)
+		defer auditStore.Close()
+		log.Printf("[audit] tamper-evident security audit store ready at %s", auditPath)
+	}
+
+	// EBS-126 (RR-06): strict manifest-signature mode. When
+	// EBS_REQUIRE_SIGNED_MANIFESTS=1, every server read path rejects unsigned
+	// legacy manifests (tampered signatures are already rejected). Default OFF for
+	// backward compatibility with datastores that predate manifest signing — see
+	// docs/manifest-signing.md for the upgrade path.
+	if requireSignedManifestsEnabled() {
+		chunkfmt.SetRequireSignedManifests(true)
+		log.Println("[manifest] strict mode ON: unsigned manifests will be rejected on read (EBS-126)")
 	}
 
 	healthHandler := health.NewHandler()
@@ -105,6 +136,9 @@ func main() {
 
 	readerHandler := pkgreader.NewHandler(dsMgr)
 	readerHandler.RegisterRoutes(http.DefaultServeMux)
+
+	auditHandler := pkgaudit.NewHandler(auditStore)
+	auditHandler.RegisterRoutes(http.DefaultServeMux)
 
 	shellHandler := shell.NewHandler(authService)
 	shellHandler.RegisterRoutes(http.DefaultServeMux)
@@ -287,6 +321,18 @@ func securityHeaders(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// requireSignedManifestsEnabled reports whether EBS_REQUIRE_SIGNED_MANIFESTS
+// requests strict manifest-signature mode (EBS-126). Truthy values: 1, true,
+// yes, on (case-insensitive); anything else (including unset) is off.
+func requireSignedManifestsEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("EBS_REQUIRE_SIGNED_MANIFESTS"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 // isHTTPSRequest reports whether the request reached us over TLS, directly or

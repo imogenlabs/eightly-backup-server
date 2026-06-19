@@ -146,7 +146,11 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (*RestoreResu
 		}
 		var mk chunkfmt.MasterKey
 		copy(mk[:], cfg.MasterKey)
-		if verr := chunkfmt.VerifyManifestSignature(manifest, mk.HMACKey()); verr != nil {
+		// A keyed datastore always signs its manifests, so an unsigned manifest on
+		// a keyed restore is itself suspect (a stripped signature). Require one
+		// (EBS-126 strict semantics for the keyed agent path) so a forged unsigned
+		// manifest can't slip past by simply omitting the signature field.
+		if verr := chunkfmt.EnforceManifestSignature(manifest, mk.HMACKey(), true); verr != nil {
 			return nil, fmt.Errorf("refusing to restore: manifest signature invalid: %w", verr)
 		}
 	}

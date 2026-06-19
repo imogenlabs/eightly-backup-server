@@ -270,6 +270,45 @@ func TestReadManifest_RejectsTampered(t *testing.T) {
 	}
 }
 
+// EBS-126 (RR-06): an UNSIGNED legacy manifest is served when strict mode is OFF
+// (default) but rejected once require_signed_manifests is ON. This is the read
+// surface the flag protects.
+func TestReadManifest_StrictModeRejectsUnsigned(t *testing.T) {
+	mux, dir := setup(t)
+
+	snapDir := filepath.Join(dir, "vm", "100", "2026-02-02T00:00:00Z")
+	if err := os.MkdirAll(snapDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// An unsigned manifest (no Signature field) — the legacy / stripped case.
+	m := &chunkfmt.Manifest{
+		BackupType: "vm", BackupID: "100",
+		Files: []chunkfmt.ManifestFile{{Filename: "disk.fidx", Size: 3, CSum: "abc"}},
+	}
+	if err := chunkfmt.WriteManifest(snapDir, m); err != nil {
+		t.Fatal(err)
+	}
+
+	url := "/api/reader/mystore/vm/100/2026-02-02T00:00:00Z"
+
+	// Strict OFF (default): the unsigned manifest is served — backward compatible.
+	chunkfmt.SetRequireSignedManifests(false)
+	t.Cleanup(func() { chunkfmt.SetRequireSignedManifests(false) })
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, url, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("strict OFF: unsigned manifest should be served, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Strict ON: the unsigned manifest is now rejected (the RR-06 gap is closed).
+	chunkfmt.SetRequireSignedManifests(true)
+	w2 := httptest.NewRecorder()
+	mux.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, url, nil))
+	if w2.Code != http.StatusConflict {
+		t.Fatalf("strict ON: unsigned manifest should be rejected (409), got %d: %s", w2.Code, w2.Body.String())
+	}
+}
+
 func TestNonGetReturns405(t *testing.T) {
 	mux, _ := setup(t)
 

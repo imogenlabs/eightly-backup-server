@@ -122,12 +122,12 @@ func verifySnapshot(snapPath string, plainStore, encStore *ChunkStore, hmacKey [
 	}
 
 	// Fail closed on a tampered manifest (SA-006). A signed manifest whose HMAC
-	// does not verify is reported and the snapshot is not trusted further.
-	if manifest.Signature != "" {
-		if verr := chunkfmt.VerifyManifestSignature(manifest, hmacKey); verr != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("manifest signature %s: %v", snapPath, verr))
-			return
-		}
+	// does not verify is reported and the snapshot is not trusted further. In
+	// strict mode (require_signed_manifests, EBS-126) an unsigned legacy manifest
+	// is rejected here too (RR-06).
+	if verr := chunkfmt.EnforceManifestSignature(manifest, hmacKey, chunkfmt.RequireSignedManifests()); verr != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("manifest signature %s: %v", snapPath, verr))
+		return
 	}
 
 	encrypted := manifest.Encrypted

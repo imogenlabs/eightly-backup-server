@@ -7,8 +7,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 )
+
+// requireSignedManifests is the process-wide strict-mode flag (EBS-126). When
+// set, every manifest read path rejects unsigned legacy manifests. It defaults
+// to false (backward compatible) and is normally configured once at startup
+// from EBS_REQUIRE_SIGNED_MANIFESTS via SetRequireSignedManifests. It's an
+// atomic so a config hot-reload or a test can flip it without a data race.
+var requireSignedManifests atomic.Bool
+
+// SetRequireSignedManifests sets the process-wide strict-mode flag. Call once at
+// startup (main reads EBS_REQUIRE_SIGNED_MANIFESTS) — and from tests.
+func SetRequireSignedManifests(v bool) { requireSignedManifests.Store(v) }
+
+// RequireSignedManifests reports the current strict-mode setting.
+func RequireSignedManifests() bool { return requireSignedManifests.Load() }
 
 type ManifestFile struct {
 	Filename string `json:"filename"`
@@ -111,6 +126,35 @@ func SignManifestStruct(m *Manifest, key [32]byte) error {
 	m.Signature = SignManifest(key, data)
 	m.KeyFingerprint = KeyFingerprint(key)
 	return nil
+}
+
+// ErrManifestUnsigned is returned by EnforceManifestSignature when strict mode
+// (require_signed_manifests) is on and a legacy, unsigned manifest is read. It
+// is distinct from a signature-verification failure so callers can message the
+// two cases differently.
+var ErrManifestUnsigned = fmt.Errorf("manifest is unsigned and strict mode requires a signature")
+
+// EnforceManifestSignature applies the read-time manifest-signature policy
+// (EBS-126, RR-06) in one place so every read path enforces it identically:
+//
+//   - A SIGNED manifest is always verified; a tampered/invalid signature is
+//     rejected regardless of mode (this was already the behavior — SA-006).
+//   - An UNSIGNED (legacy) manifest is accepted only when requireSigned is
+//     false. When requireSigned is true it is rejected with ErrManifestUnsigned,
+//     closing the gap where a stripped-signature manifest was trusted on read.
+//
+// The default (requireSigned=false) preserves backward compatibility: existing
+// datastores with pre-signing snapshots keep restoring. Operators that have
+// fully migrated to signed manifests flip the flag to fail closed on any
+// unsigned manifest.
+func EnforceManifestSignature(m *Manifest, key [32]byte, requireSigned bool) error {
+	if m.Signature == "" {
+		if requireSigned {
+			return ErrManifestUnsigned
+		}
+		return nil
+	}
+	return VerifyManifestSignature(m, key)
 }
 
 // VerifyManifestSignature verifies the HMAC-SHA256 signature on a manifest.

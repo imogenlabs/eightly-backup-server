@@ -186,24 +186,25 @@ func (h *Handler) handleListSnapshot(w http.ResponseWriter, datastorePath, snapD
 	}
 	// Fail closed on a tampered manifest (SA-006): verify the HMAC with the
 	// datastore's manifest subkey before serving it. Unsigned legacy manifests
-	// (no signature) are served as-is for backward compatibility.
-	if m.Signature != "" {
-		if err := verifyManifest(datastorePath, m); err != nil {
-			writeErr(w, http.StatusConflict, "manifest integrity check failed")
-			return
-		}
+	// (no signature) are served as-is for backward compatibility — UNLESS strict
+	// mode (require_signed_manifests, EBS-126) is on, in which case an unsigned
+	// manifest is rejected too (RR-06).
+	if err := verifyManifest(datastorePath, m); err != nil {
+		writeErr(w, http.StatusConflict, "manifest integrity check failed")
+		return
 	}
 	writeOK(w, m)
 }
 
-// verifyManifest checks a manifest's HMAC against the datastore's manifest
-// subkey (HKDF-derived, separate from the chunk-encryption key — SA-006).
+// verifyManifest applies the read-time signature policy to a manifest, checking
+// its HMAC against the datastore's manifest subkey (HKDF-derived, separate from
+// the chunk-encryption key — SA-006) and honoring strict mode (EBS-126).
 func verifyManifest(datastorePath string, m *chunkfmt.Manifest) error {
 	mk, err := chunkfmt.LoadOrCreateMasterKey(datastorePath)
 	if err != nil {
 		return err
 	}
-	return chunkfmt.VerifyManifestSignature(m, mk.HMACKey())
+	return chunkfmt.EnforceManifestSignature(m, mk.HMACKey(), chunkfmt.RequireSignedManifests())
 }
 
 func (h *Handler) handleDownloadFile(w http.ResponseWriter, r *http.Request, snapDir, filename string) {

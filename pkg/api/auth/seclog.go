@@ -3,6 +3,8 @@ package auth
 import (
 	"log"
 	"net/http"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/audit"
 )
 
 // CanaryDatastore is a reserved datastore/backup name that no legitimate flow
@@ -29,6 +31,17 @@ func logSecurityDenial(r *http.Request, event, user, reason string) {
 	}
 	log.Printf("[SECURITY] %s user=%s ip=%s method=%s path=%s reason=%q",
 		event, user, clientIP(r), r.Method, r.URL.Path, reason)
+	// EBS-125: also persist to the durable, hash-chained audit store. Best-effort
+	// — a store failure is logged inside Record and never affects the decision the
+	// caller already made.
+	audit.Record(audit.Event{
+		Event:  event,
+		User:   user,
+		IP:     clientIP(r),
+		Method: r.Method,
+		Path:   r.URL.Path,
+		Reason: reason,
+	})
 }
 
 // LogHoneytokenTrip records a high-severity honeytoken event: a request reached
@@ -38,8 +51,18 @@ func LogHoneytokenTrip(r *http.Request, user, target string) {
 	if user == "" {
 		user = "anon"
 	}
+	reason := "reserved canary datastore touched: " + target
 	log.Printf("[SECURITY] honeytoken.trip severity=high user=%s ip=%s method=%s path=%s reason=%q",
-		user, clientIP(r), r.Method, r.URL.Path, "reserved canary datastore touched: "+target)
+		user, clientIP(r), r.Method, r.URL.Path, reason)
+	audit.Record(audit.Event{
+		Event:    "honeytoken.trip",
+		Severity: "high",
+		User:     user,
+		IP:       clientIP(r),
+		Method:   r.Method,
+		Path:     r.URL.Path,
+		Reason:   reason,
+	})
 }
 
 // anonOrUser best-effort resolves the actor at a point in the middleware before
