@@ -16,6 +16,7 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/internal/session"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/apierr"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
 
@@ -101,10 +102,10 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 		// Over the concurrency cap maps to 429 so clients can back off (EBS-115);
 		// everything else (bad type/id, missing store) is a 400.
 		if errors.Is(err, session.ErrTooManySessions) {
-			writeErr(w, http.StatusTooManyRequests, err.Error())
+			apierr.WriteError(w, r, http.StatusTooManyRequests, "too many concurrent backup sessions; retry shortly", nil)
 			return
 		}
-		writeErr(w, http.StatusBadRequest, err.Error())
+		apierr.WriteError(w, r, http.StatusBadRequest, "could not start backup session", err)
 		return
 	}
 	writeOK(w, sess)
@@ -225,7 +226,7 @@ func (h *Handler) handleUploadChunk(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		apierr.WriteError(w, r, http.StatusBadRequest, "could not store chunk", err)
 		return
 	}
 
@@ -317,7 +318,7 @@ func (h *Handler) handleCancel(w http.ResponseWriter, r *http.Request, sessionID
 		return
 	}
 	if err := h.sessions.Cancel(sessionID); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		apierr.WriteError(w, r, http.StatusBadRequest, "could not cancel session", err)
 		return
 	}
 	writeOK(w, nil)

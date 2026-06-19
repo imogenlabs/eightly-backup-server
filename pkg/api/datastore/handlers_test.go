@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
@@ -108,6 +109,51 @@ func TestDatastores_Create(t *testing.T) {
 	// Verify the directory was created
 	if _, err := os.Stat(dsPath); os.IsNotExist(err) {
 		t.Fatal("expected datastore directory to be created")
+	}
+}
+
+// TestDatastores_CreateMkdirError_NoPathDisclosure is the EBS-127 regression
+// gate: when os.MkdirAll fails (here because the requested path's parent is a
+// regular file, not a directory), the client must get a sanitized 500 whose
+// body contains neither the absolute server path nor the raw OS error text.
+// The real, path-bearing error is logged server-side instead.
+//
+// SABOTAGE CHECK: revert store.go's MkdirAll branch to
+//   return nil, fmt.Errorf("cannot create directory %s: %w", path, err)
+// and this test goes RED (the response then contains the temp path + "not a
+// directory"). Green only on the sanitized fix.
+func TestDatastores_CreateMkdirError_NoPathDisclosure(t *testing.T) {
+	_, mux, dir := setup(t)
+
+	// Make a regular file, then ask to create a datastore *inside* it. MkdirAll
+	// can't create a child of a file → ENOTDIR, surfacing the path in the raw error.
+	fileBlock := filepath.Join(dir, "iam-a-file")
+	if err := os.WriteFile(fileBlock, []byte("x"), 0600); err != nil {
+		t.Fatalf("seed file: %v", err)
+	}
+	badPath := filepath.Join(fileBlock, "child", "store")
+
+	body, _ := json.Marshal(map[string]string{"name": "leaky", "path": badPath})
+	req := httptest.NewRequest(http.MethodPost, "/api/datastores", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on mkdir failure, got %d: %s", rec.Code, rec.Body.String())
+	}
+	resp := decode(t, rec)
+	if resp.Success {
+		t.Fatal("expected success=false")
+	}
+	bodyStr := rec.Body.String()
+	// The disclosure assertions: no server path, no raw OS error fragments.
+	for _, leak := range []string{badPath, fileBlock, dir, "not a directory", "mkdir", "ENOTDIR", "/tmp", "/var"} {
+		if leak != "" && strings.Contains(bodyStr, leak) {
+			t.Fatalf("response leaked server detail %q: %s", leak, bodyStr)
+		}
+	}
+	if resp.Error != ds.ErrCreateDir.Error() {
+		t.Fatalf("expected sanitized error %q, got %q", ds.ErrCreateDir.Error(), resp.Error)
 	}
 }
 

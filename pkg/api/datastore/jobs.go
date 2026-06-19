@@ -10,6 +10,7 @@ import (
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/internal/syncengine"
 	"github.com/imogenlabs/eightly-backup-server/internal/tasks"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/apierr"
 )
 
 func (h *Handler) handlePruneGC(w http.ResponseWriter, r *http.Request, dsName, jobName string) {
@@ -33,7 +34,7 @@ func (h *Handler) handlePruneGC(w http.ResponseWriter, r *http.Request, dsName, 
 		}
 		created, err := jm.PruneGC.Create(job)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not create prune-gc job", err)
 			return
 		}
 		writeOK(w, created)
@@ -43,7 +44,7 @@ func (h *Handler) handlePruneGC(w http.ResponseWriter, r *http.Request, dsName, 
 			return
 		}
 		if err := jm.PruneGC.Delete(jobName); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not delete prune-gc job", err)
 			return
 		}
 		writeOK(w, nil)
@@ -85,7 +86,7 @@ func (h *Handler) handleSyncJobs(w http.ResponseWriter, r *http.Request, dsName,
 		}
 		created, err := jm.SyncJobs.Create(job)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not create sync job", err)
 			return
 		}
 		writeOK(w, created)
@@ -102,7 +103,7 @@ func (h *Handler) handleSyncJobs(w http.ResponseWriter, r *http.Request, dsName,
 		job.Name = jobName
 		updated, err := jm.SyncJobs.Update(jobName, job)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not update sync job", err)
 			return
 		}
 		writeOK(w, updated)
@@ -112,7 +113,7 @@ func (h *Handler) handleSyncJobs(w http.ResponseWriter, r *http.Request, dsName,
 			return
 		}
 		if err := jm.SyncJobs.Delete(jobName); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not delete sync job", err)
 			return
 		}
 		writeOK(w, nil)
@@ -201,7 +202,7 @@ func (h *Handler) handleVerifyJobs(w http.ResponseWriter, r *http.Request, dsNam
 		}
 		created, err := jm.VerifyJobs.Create(job)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not create verify job", err)
 			return
 		}
 		writeOK(w, created)
@@ -211,7 +212,7 @@ func (h *Handler) handleVerifyJobs(w http.ResponseWriter, r *http.Request, dsNam
 			return
 		}
 		if err := jm.VerifyJobs.Delete(jobName); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not delete verify job", err)
 			return
 		}
 		writeOK(w, nil)

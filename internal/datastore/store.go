@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"regexp"
 	"sync"
@@ -13,6 +14,19 @@ import (
 )
 
 const configPath = "/var/lib/eightly-backup/datastores.json"
+
+// Sanitized errors for datastore creation. The underlying os.MkdirAll /
+// AtomicWriteJSON errors carry the absolute server path, so they are logged
+// server-side and never returned to the client (EBS-127). ErrInvalidName,
+// ErrPathRequired and ErrAlreadyExists are caller-input validation errors that
+// are safe to surface verbatim.
+var (
+	ErrCreateDir     = errors.New("could not create datastore directory")
+	ErrSaveConfig    = errors.New("could not save datastore configuration")
+	ErrInvalidName   = errors.New("invalid datastore name: must be alphanumeric")
+	ErrPathRequired  = errors.New("path is required")
+	ErrAlreadyExists = errors.New("datastore already exists")
+)
 
 var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 
@@ -114,10 +128,10 @@ func (m *Manager) Get(name string) *Config {
 
 func (m *Manager) Create(name, path, comment, owner string) (*Config, error) {
 	if !validName.MatchString(name) {
-		return nil, fmt.Errorf("invalid datastore name: must be alphanumeric")
+		return nil, ErrInvalidName
 	}
 	if path == "" {
-		return nil, fmt.Errorf("path is required")
+		return nil, ErrPathRequired
 	}
 
 	m.mu.Lock()
@@ -125,13 +139,17 @@ func (m *Manager) Create(name, path, comment, owner string) (*Config, error) {
 
 	for _, s := range m.stores {
 		if s.Name == name {
-			return nil, fmt.Errorf("datastore '%s' already exists", name)
+			return nil, ErrAlreadyExists
 		}
 	}
 
 	// The datastore root holds all backup data; restrict to owner (SA-020 / EBS-91).
 	if err := os.MkdirAll(path, 0700); err != nil {
-		return nil, fmt.Errorf("cannot create directory %s: %w", path, err)
+		// The raw os.MkdirAll error exposes the absolute server path and OS
+		// internals; log it server-side and hand the client a sanitized error
+		// (EBS-127). ErrCreateDir lets the handler still pick the right status.
+		log.Printf("[datastore] mkdir failed for datastore %q at %q: %v", name, path, err)
+		return nil, ErrCreateDir
 	}
 
 	c := Config{
@@ -144,7 +162,10 @@ func (m *Manager) Create(name, path, comment, owner string) (*Config, error) {
 	m.stores = append(m.stores, c)
 	if err := m.save(); err != nil {
 		m.stores = m.stores[:len(m.stores)-1]
-		return nil, err
+		// The AtomicWriteJSON error carries the config file path; log it and
+		// return a sanitized sentinel (EBS-127).
+		log.Printf("[datastore] save failed after creating datastore %q: %v", name, err)
+		return nil, ErrSaveConfig
 	}
 	return &c, nil
 }

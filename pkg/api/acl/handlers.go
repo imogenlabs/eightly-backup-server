@@ -7,6 +7,7 @@ import (
 	"time"
 
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/apierr"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
 
@@ -66,7 +67,7 @@ func (h *Handler) handleTokensList(w http.ResponseWriter, r *http.Request) {
 
 		item, err := h.mgr.APITokens.Create(req)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not create API token", err)
 			return
 		}
 		// Return the plaintext token exactly once; it is never persisted or
@@ -92,7 +93,7 @@ func (h *Handler) handleTokensItem(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodDelete:
 		if err := h.mgr.APITokens.Delete(name); err != nil {
-			writeErr(w, http.StatusNotFound, err.Error())
+			apierr.WriteError(w, r, http.StatusNotFound, "could not delete API token", err)
 			return
 		}
 		writeOK(w, nil)
@@ -116,7 +117,7 @@ func (h *Handler) handlePermissionsList(w http.ResponseWriter, r *http.Request) 
 		req.CreatedAt = time.Now().UTC()
 		item, err := h.mgr.Permissions.Create(req)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not create permission", err)
 			return
 		}
 		writeOK(w, item)
@@ -135,7 +136,7 @@ func (h *Handler) handlePermissionsItem(w http.ResponseWriter, r *http.Request) 
 	switch r.Method {
 	case http.MethodDelete:
 		if err := h.mgr.Permissions.Delete(name); err != nil {
-			writeErr(w, http.StatusNotFound, err.Error())
+			apierr.WriteError(w, r, http.StatusNotFound, "could not delete permission", err)
 			return
 		}
 		writeOK(w, nil)

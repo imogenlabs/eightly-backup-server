@@ -9,6 +9,7 @@ import (
 
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
 	"github.com/imogenlabs/eightly-backup-server/internal/notify"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/apierr"
 )
 
 type Handler struct {
@@ -48,7 +49,7 @@ func (h *Handler) handleRemotesList(w http.ResponseWriter, r *http.Request) {
 		req.CreatedAt = time.Now().UTC()
 		item, err := h.mgr.Remotes.Create(req)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not create remote", err)
 			return
 		}
 		writeOK(w, maskRemote(*item))
@@ -116,7 +117,7 @@ func (h *Handler) handleS3List(w http.ResponseWriter, r *http.Request) {
 		req.CreatedAt = time.Now().UTC()
 		item, err := h.mgr.S3Targets.Create(req)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not create S3 target", err)
 			return
 		}
 		writeOK(w, maskS3(*item))
@@ -155,13 +156,13 @@ func (h *Handler) handleS3Item(w http.ResponseWriter, r *http.Request) {
 		}
 		item, err := h.mgr.S3Targets.Update(name, req)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not update S3 target", err)
 			return
 		}
 		writeOK(w, maskS3(*item))
 	case http.MethodDelete:
 		if err := h.mgr.S3Targets.Delete(name); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not delete S3 target", err)
 			return
 		}
 		writeOK(w, nil)
@@ -209,13 +210,13 @@ func (h *Handler) handleRemotesItem(w http.ResponseWriter, r *http.Request) {
 		}
 		item, err := h.mgr.Remotes.Update(name, req)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not update remote", err)
 			return
 		}
 		writeOK(w, maskRemote(*item))
 	case http.MethodDelete:
 		if err := h.mgr.Remotes.Delete(name); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not delete remote", err)
 			return
 		}
 		writeOK(w, nil)
@@ -239,7 +240,7 @@ func (h *Handler) handleTrafficList(w http.ResponseWriter, r *http.Request) {
 		req.CreatedAt = time.Now().UTC()
 		item, err := h.mgr.TrafficControl.Create(req)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not create traffic rule", err)
 			return
 		}
 		writeOK(w, item)
@@ -272,13 +273,13 @@ func (h *Handler) handleTrafficItem(w http.ResponseWriter, r *http.Request) {
 		req.Name = name
 		item, err := h.mgr.TrafficControl.Update(name, req)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not update traffic rule", err)
 			return
 		}
 		writeOK(w, item)
 	case http.MethodDelete:
 		if err := h.mgr.TrafficControl.Delete(name); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not delete traffic rule", err)
 			return
 		}
 		writeOK(w, nil)
@@ -302,7 +303,7 @@ func (h *Handler) handleNotificationsList(w http.ResponseWriter, r *http.Request
 		req.CreatedAt = time.Now().UTC()
 		item, err := h.mgr.Notifications.Create(req)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not create notification target", err)
 			return
 		}
 		writeOK(w, item)
@@ -341,13 +342,13 @@ func (h *Handler) handleNotificationsItem(w http.ResponseWriter, r *http.Request
 		req.Name = name
 		item, err := h.mgr.Notifications.Update(name, req)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not update notification target", err)
 			return
 		}
 		writeOK(w, item)
 	case http.MethodDelete:
 		if err := h.mgr.Notifications.Delete(name); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not delete notification target", err)
 			return
 		}
 		writeOK(w, nil)

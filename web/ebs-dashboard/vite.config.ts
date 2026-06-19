@@ -14,6 +14,9 @@ export default defineConfig({
     emptyOutDir: true,
     target: 'es2020',
     chunkSizeWarningLimit: 700,
+    // EBS-129: never emit source maps to the served tree — they expose the
+    // full TypeScript source, comments, and internal structure of the admin UI.
+    sourcemap: false,
   },
   server: {
     port: 5174,

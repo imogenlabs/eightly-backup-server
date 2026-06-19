@@ -2,6 +2,7 @@ package datastore
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/apierr"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
 
@@ -118,7 +120,16 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		owner, _ := caller(r)
 		c, err := h.mgr.Create(req.Name, req.Path, req.Comment, owner)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			// ErrCreateDir / ErrSaveConfig are server-side filesystem failures —
+			// the real, path-bearing error is already logged inside Create, so
+			// the client gets a 500 with the sanitized sentinel text (no path).
+			// The validation sentinels are pure caller input and are safe to
+			// surface verbatim at 400 (EBS-127 / EBS-128).
+			if errors.Is(err, ds.ErrCreateDir) || errors.Is(err, ds.ErrSaveConfig) {
+				apierr.WriteError(w, r, http.StatusInternalServerError, err.Error(), nil)
+			} else {
+				apierr.WriteError(w, r, http.StatusBadRequest, err.Error(), nil)
+			}
 			return
 		}
 		cs := bkp.NewChunkStore(c.Path)
@@ -202,7 +213,7 @@ func (h *Handler) handleItem(w http.ResponseWriter, r *http.Request, name string
 		writeOK(w, c)
 	case http.MethodDelete:
 		if err := h.mgr.Delete(name); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not delete datastore", err)
 			return
 		}
 		writeOK(w, nil)
@@ -265,13 +276,13 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request, name str
 		}
 		updated, err := h.mgr.UpdateComment(name, req.Comment)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not update datastore options", err)
 			return
 		}
 		if req.Removable != nil {
 			updated, err = h.mgr.SetRemovable(name, *req.Removable)
 			if err != nil {
-				writeErr(w, http.StatusBadRequest, err.Error())
+				apierr.WriteError(w, r, http.StatusBadRequest, "could not update datastore options", err)
 				return
 			}
 		}
@@ -323,7 +334,7 @@ func (h *Handler) handlePermissions(w http.ResponseWriter, r *http.Request, name
 		perm.CreatedAt = time.Now().UTC()
 		created, err := h.cfgMgr.Permissions.Create(perm)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not create permission", err)
 			return
 		}
 		writeOK(w, created)

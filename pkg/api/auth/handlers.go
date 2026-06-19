@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/apierr"
 )
 
 func (s *Service) RegisterRoutes(mux *http.ServeMux) {
@@ -63,7 +65,7 @@ func (s *Service) handleSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := s.Store.Create(req.Username, req.Email, "admin", req.Password, false)
 	if err != nil {
-		writeJSONErr(w, http.StatusBadRequest, err.Error())
+		apierr.WriteError(w, r, http.StatusBadRequest, "could not create admin account", err)
 		return
 	}
 	if err := s.Session.Issue(w, r, u.ID, u.TokenVersion); err != nil {
@@ -183,7 +185,7 @@ func (s *Service) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	must := false
 	updated, err := s.Store.Update(u.ID, "", "", req.NewPassword, &must)
 	if err != nil {
-		writeJSONErr(w, http.StatusBadRequest, err.Error())
+		apierr.WriteError(w, r, http.StatusBadRequest, "could not change password", err)
 		return
 	}
 	// Update bumped the token version, invalidating every existing cookie
@@ -225,7 +227,7 @@ func (s *Service) handleUsersCollection(w http.ResponseWriter, r *http.Request) 
 		}
 		u, err := s.Store.Create(req.Username, req.Email, req.Role, req.Password, true)
 		if err != nil {
-			writeJSONErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not create user", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -260,7 +262,7 @@ func (s *Service) handleUsersItem(w http.ResponseWriter, r *http.Request) {
 		}
 		must := true
 		if _, err := s.Store.Update(id, "", "", req.NewPassword, &must); err != nil {
-			writeJSONErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not reset password", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"success": true})
@@ -289,7 +291,7 @@ func (s *Service) handleUsersItem(w http.ResponseWriter, r *http.Request) {
 		}
 		u, err := s.Store.Update(id, req.Email, req.Role, "", nil)
 		if err != nil {
-			writeJSONErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not update user", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -303,7 +305,7 @@ func (s *Service) handleUsersItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.Store.Delete(id); err != nil {
-			writeJSONErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not delete user", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"success": true})

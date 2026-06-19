@@ -11,6 +11,7 @@ import (
 	"time"
 
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
+	"github.com/imogenlabs/eightly-backup-server/pkg/api/apierr"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
 
@@ -71,7 +72,7 @@ func (h *Handler) handleEnrollTokens(w http.ResponseWriter, r *http.Request) {
 		}
 		item, err := h.mgr.EnrollTokens.Create(et)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			apierr.WriteError(w, r, http.StatusBadRequest, "could not create enrollment token", err)
 			return
 		}
 		// Plaintext returned exactly once; only the hash is stored.
@@ -88,7 +89,7 @@ func (h *Handler) handleEnrollTokenItem(w http.ResponseWriter, r *http.Request) 
 	}
 	name := strings.TrimPrefix(r.URL.Path, "/api/agents/enroll-tokens/")
 	if err := h.mgr.EnrollTokens.Delete(name); err != nil {
-		writeErr(w, http.StatusNotFound, err.Error())
+		apierr.WriteError(w, r, http.StatusNotFound, "could not delete enrollment token", err)
 		return
 	}
 	writeOK(w, map[string]string{"deleted": name})
