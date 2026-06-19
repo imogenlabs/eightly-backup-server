@@ -160,6 +160,24 @@ func (m *SessionManager) UserIDFromRequest(r *http.Request) (string, int) {
 	return id, ver
 }
 
+// InspectRequestCookie classifies the request's session cookie for detection
+// purposes. It returns whether a non-empty session cookie was PRESENT and, if so,
+// whether it verified. A present-but-failed cookie (bad HMAC signature, malformed
+// payload, or expired) is the T1606 forgery/replay signal: the caller (middleware)
+// can emit a distinct security event for it instead of folding it into the
+// no-cookie anonymous path. This never changes control flow — verify() is the
+// authority for actual authentication; this only adds observability. (EBS-122)
+func (m *SessionManager) InspectRequestCookie(r *http.Request) (present, valid bool) {
+	c, err := r.Cookie(CookieName)
+	if err != nil || c.Value == "" {
+		return false, false
+	}
+	if _, _, err := m.verify(c.Value); err != nil {
+		return true, false
+	}
+	return true, true
+}
+
 func isHTTPS(r *http.Request) bool {
 	if r.TLS != nil {
 		return true

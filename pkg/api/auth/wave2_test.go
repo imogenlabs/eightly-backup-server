@@ -346,6 +346,60 @@ func TestLoginLimiter_LockoutExpires(t *testing.T) {
 	}
 }
 
+// TestLoginLimiter_EmitsSubThresholdFailedLogin is the EBS-123 / T1078 regression
+// gate. Before this fix recordFailure only logged at the burst (10) and lockout (5)
+// floors, so a single failed login — or low-and-slow stuffing that never crosses a
+// floor — was invisible. Every failed attempt must now emit a low-severity
+// [SECURITY] auth.login_failed line carrying the IP/username, BELOW the lockout
+// threshold.
+//
+// SABOTAGE: delete the auth.login_failed log.Printf in loginlimit.go:bump and this
+// goes RED (a single failure logs nothing); restore it and it goes GREEN.
+func TestLoginLimiter_EmitsSubThresholdFailedLogin(t *testing.T) {
+	t.Run("single_failure_below_threshold", func(t *testing.T) {
+		l := newLoginLimiter()
+		base := time.Now()
+		l.now = func() time.Time { return base }
+		out := captureLog(func() {
+			l.recordFailure("203.0.113.7", "bob") // ONE failure, far below lockoutThreshold
+		})
+		if !strings.Contains(out, "[SECURITY]") || !strings.Contains(out, "auth.login_failed") {
+			t.Fatalf("a single failed login must emit auth.login_failed, got:\n%s", out)
+		}
+		if !strings.Contains(out, "severity=low") {
+			t.Fatalf("auth.login_failed must be low severity, got:\n%s", out)
+		}
+		// Both the IP key and the username key must be represented (bump runs once
+		// per key), so an analyst can correlate by either.
+		if !strings.Contains(out, `ip="203.0.113.7"`) || !strings.Contains(out, `user="bob"`) {
+			t.Fatalf("auth.login_failed must carry IP and username, got:\n%s", out)
+		}
+		// It must NOT have escalated to the loud burst/lockout lines on attempt 1.
+		if strings.Contains(out, "brute-force suspected") || strings.Contains(out, "locked out") {
+			t.Fatalf("single failure must not trip burst/lockout lines, got:\n%s", out)
+		}
+	})
+
+	// Rapid repeats are rate-limited: the first failure logs, the immediate next
+	// few (within failLogInterval) do not flood — but the streak still advances to
+	// the loud lockout line. This keeps the journal readable under a spray.
+	t.Run("rate_limited_under_flood", func(t *testing.T) {
+		l := newLoginLimiter()
+		base := time.Now()
+		l.now = func() time.Time { return base } // time frozen -> all within failLogInterval
+		out := captureLog(func() {
+			for i := 0; i < 3; i++ {
+				l.recordFailure("203.0.113.8", "carol")
+			}
+		})
+		// 3 failures * 2 keys = 6 bumps, but with time frozen only the FIRST bump of
+		// each key emits a login_failed line -> exactly 2 auth.login_failed lines.
+		if got := strings.Count(out, "auth.login_failed"); got != 2 {
+			t.Fatalf("expected 2 rate-limited auth.login_failed lines (one per key), got %d:\n%s", got, out)
+		}
+	})
+}
+
 // The login handler returns 429 once the limiter is tripped.
 func TestHandleLogin_ThrottlesAfterRepeatedFailures(t *testing.T) {
 	svc := tempService(t)

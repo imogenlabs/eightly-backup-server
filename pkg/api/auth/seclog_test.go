@@ -191,6 +191,91 @@ func TestMiddleware_EmitsUnauthenticatedEvent(t *testing.T) {
 	}
 }
 
+// TestMiddleware_EmitsSessionInvalidEvent is the EBS-122 / T1606 regression gate.
+// A request carrying a PRESENT-but-invalid session cookie (tampered HMAC, malformed
+// payload, or expired) used to be indistinguishable from a no-cookie anonymous hit:
+// UserIDFromRequest returned "" for both, and the middleware emitted at most
+// auth.unauthenticated (and NOTHING at all on the auth-probe paths). A forged or
+// replayed cookie is never legitimate traffic and must now emit a DISTINCT
+// auth.session_invalid event — even on the auth-probe paths the SPA polls (those
+// fire only with NO cookie).
+//
+// SABOTAGE: remove the InspectRequestCookie branch in middleware.go's userID==""
+// path and the bad-cookie sub-tests go RED (they fall back to auth.unauthenticated,
+// or to silence on the probe paths); restore it and they go GREEN.
+func TestMiddleware_EmitsSessionInvalidEvent(t *testing.T) {
+	// A tampered/garbage cookie on a protected route must emit auth.session_invalid,
+	// NOT auth.unauthenticated (the present-cookie path takes precedence).
+	t.Run("tampered_cookie_protected_route", func(t *testing.T) {
+		svc := tempService(t)
+		svc.Store.Create("admin", "", "admin", "secret123", false)
+		handler := svc.Middleware(okHandler())
+		out := captureLog(func() {
+			req := httptest.NewRequest(http.MethodGet, "/api/datastores", nil)
+			req.AddCookie(&http.Cookie{Name: CookieName, Value: "not-a-valid-signed-cookie.deadbeef"})
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+		})
+		requireSecEvent(t, out, "auth.session_invalid")
+		if strings.Contains(out, "auth.unauthenticated") {
+			t.Fatalf("a present-but-bad cookie must emit session_invalid, not unauthenticated:\n%s", out)
+		}
+	})
+
+	// A cookie whose HMAC was flipped (good structure, wrong signature) is the
+	// classic forgery: it must trip session_invalid.
+	t.Run("forged_hmac_cookie", func(t *testing.T) {
+		svc := tempService(t)
+		user, _ := svc.Store.Create("bob", "", "user", "secret123", false)
+		good := cookieFor(t, svc, user.ID)
+		forged := *good
+		// Flip the last character of the signature so the HMAC no longer verifies.
+		b := []byte(forged.Value)
+		if b[len(b)-1] == 'a' {
+			b[len(b)-1] = 'b'
+		} else {
+			b[len(b)-1] = 'a'
+		}
+		forged.Value = string(b)
+		handler := svc.Middleware(okHandler())
+		out := captureLog(func() {
+			req := httptest.NewRequest(http.MethodGet, "/api/datastores", nil)
+			req.AddCookie(&forged)
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+		})
+		requireSecEvent(t, out, "auth.session_invalid")
+	})
+
+	// A bad cookie even on an auth-probe path (which suppresses auth.unauthenticated)
+	// must STILL emit session_invalid — a forged cookie is not pre-login noise.
+	t.Run("bad_cookie_on_auth_probe_path", func(t *testing.T) {
+		svc := tempService(t)
+		svc.Store.Create("admin", "", "admin", "secret123", false)
+		handler := svc.Middleware(okHandler())
+		out := captureLog(func() {
+			req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+			req.AddCookie(&http.Cookie{Name: CookieName, Value: "garbage.cookie"})
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+		})
+		requireSecEvent(t, out, "auth.session_invalid")
+	})
+
+	// A genuinely anonymous request (NO cookie) must NOT emit session_invalid — it
+	// stays on the auth.unauthenticated path. Guards against over-firing.
+	t.Run("no_cookie_is_not_session_invalid", func(t *testing.T) {
+		svc := tempService(t)
+		svc.Store.Create("admin", "", "admin", "secret123", false)
+		handler := svc.Middleware(okHandler())
+		out := captureLog(func() {
+			req := httptest.NewRequest(http.MethodGet, "/api/datastores", nil)
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+		})
+		if strings.Contains(out, "auth.session_invalid") {
+			t.Fatalf("a no-cookie request must NOT emit session_invalid:\n%s", out)
+		}
+		requireSecEvent(t, out, "auth.unauthenticated")
+	})
+}
+
 func requireSecEvent(t *testing.T, out, event string) {
 	t.Helper()
 	if !strings.Contains(out, "[SECURITY]") {

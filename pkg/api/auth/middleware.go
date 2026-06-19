@@ -121,6 +121,20 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 			}
 		}
 		if userID == "" {
+			// Distinguish a PRESENT-but-invalid session cookie from a genuinely
+			// anonymous (no-cookie) request. A cookie that fails verification —
+			// tampered HMAC signature, malformed payload, or an expired/replayed
+			// one — is the T1606 session-forgery/replay signal and must NOT be
+			// folded into the ordinary anonymous path (it was previously silent:
+			// UserIDFromRequest returned "" for both cases). A bad cookie is never
+			// legitimate traffic, so it is logged even on the auth-probe paths the
+			// SPA polls pre-login (those fire only with NO cookie). (EBS-122)
+			if present, _ := s.Session.InspectRequestCookie(r); present {
+				logSecurityDenial(r, "auth.session_invalid", "anon",
+					"present session cookie failed verification (bad signature, malformed, or expired)")
+				writeJSONErr(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
 			// Anonymous request to a route that REQUIRES auth (level is
 			// accessUser/accessAdmin here — accessPublic short-circuited above).
 			// This is the most common recon class (A1): an unauthenticated

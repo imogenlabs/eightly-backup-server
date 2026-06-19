@@ -34,8 +34,14 @@ and **T1530 (cross-tenant datastore IDOR)** — both are the very attacks Wave 1
 were built to stop, and both were invisible when attempted.
 
 **After ENT-1: 8 emitted / 5 partial / 3 silent** — see the "ENT-1 remediation"
-section below. The per-TTP findings that follow document the *original* gap state
-(the audit record); each fixed one carries a ✅-RESOLVED note.
+section below.
+
+**After EBS-121..124: 11 emitted / 5 partial / 0 silent** — the three residual
+silent gaps (T1078 sub-threshold login, T1606 session forgery/replay,
+T1499_slowloris timed-out client) are closed, and T1530/T1083 detection is extended
+to the reader/restore surface. See the "EBS-121..124 remediation" section below.
+The per-TTP findings that follow document the *original* gap state (the audit
+record); each fixed one carries a ✅-RESOLVED note.
 
 ## Per-TTP findings
 
@@ -80,25 +86,31 @@ the prevention shipped, the detection did not.
 **Fix:** log `[authz][SECURITY] denied user=<id> role=<role> method=<m>
 path=<p>` on every `accessAdmin`/`accessUnknown` denial.
 
-### ❌ T1530 — Cross-tenant datastore IDOR — SILENT — **FINDING (highest priority)**
-`pkg/api/datastore/handlers.go:62-72` (`authorizedGet`) calls
-`Config.AccessibleBy` (`internal/datastore/store.go:93`) and on failure returns
-`404 "datastore not found"` — deliberately a 404 to avoid leaking existence
-(SA-002) — but logs **nothing**. A user enumerating or probing another tenant's
-datastores leaves no trace. The defining attack against a backup server is
-silent.
-**Fix:** log `[authz][SECURITY] cross-tenant denied user=<id> datastore=<name>`
-inside the `!AccessibleBy` branch (server-side only; the client still gets the
-ambiguous 404).
+### ✅ T1530 — Cross-tenant datastore IDOR — EMITTED (ENT-1 + EBS-121)
+**(✅-RESOLVED)** ENT-1 added `authz.cross_tenant_denied` in the datastore
+**collection** handler's `authorizedGet` `!AccessibleBy` branch (still 404 to the
+client — SA-002; the server logs the real reason). EBS-121 extended the same event
+to the **reader/restore** surface (`pkg/api/reader/handlers.go:handleRouter`),
+whose identical ownership check was previously a silent 404 — so a cross-tenant
+IDOR probe is now observable on both surfaces. The anonymous form of either is
+caught at the auth gate (`auth.unauthenticated`).
+Regression gate: `reader/detection_test.go::TestReader_CrossTenantEmitsSecurityEvent`
+(sabotage-proven: drop `logCrossTenantDenied` in the reader → RED).
 
-### ❌ T1606 — Forged / replayed session cookie — SILENT — **FINDING**
-`middleware.go:103` (bad/absent session → 401 "unauthorized"), `:108` (session
-→ unknown user → 401), and `:118` (revoked: stale `TokenVersion` → 401 "session
-revoked") all return without logging. A tampered HMAC cookie, a session for a
-deleted user, and a **post-logout replay** are indistinguishable from a normal
-unauthenticated hit, and none are logged.
-**Fix:** log the `:108` (unknown-user session — should never happen benignly)
-and `:118` (revoked-cookie replay — a real attack signal) branches.
+### ✅ T1606 — Forged / replayed session cookie — EMITTED (ENT-1 + EBS-122)
+**(✅-RESOLVED)** ENT-1 instrumented the unknown-user (`auth.session_forged`) and
+stale-`TokenVersion` (`auth.session_revoked`) legs. EBS-122 closed the last silent
+leg: a **present-but-invalid** cookie (tampered HMAC, malformed payload, or
+expired) used to be folded into the no-cookie path — `UserIDFromRequest` returned
+`""` for both, so the middleware emitted at most `auth.unauthenticated`, and on the
+auth-probe paths (`/api/auth/me`, `/api/auth/logout`) it emitted **nothing**. The
+middleware now classifies the cookie via `SessionManager.InspectRequestCookie` and
+emits a distinct `[SECURITY] auth.session_invalid` for a present-but-failed cookie
+— logged even on the auth-probe paths (a forged cookie is never pre-login noise).
+A genuinely anonymous (no-cookie) request stays on the `auth.unauthenticated` path.
+All three forgery/replay legs are now observable.
+Regression gate: `seclog_test.go::TestMiddleware_EmitsSessionInvalidEvent`
+(sabotage-proven: drop the `InspectRequestCookie` branch → RED).
 
 ### ❌ T1190 — Unknown-route probing (default-DENY fallthrough) — SILENT — **FINDING**
 `middleware.go:72` fail-closes any unmatched `/api/` route with
@@ -113,13 +125,17 @@ zero `log` calls. A CSRF attempt — a cross-origin forced logout, password
 change, or datastore delete — is silent.
 **Fix:** log CSRF rejections with method + path + origin.
 
-### ❌ T1083 — Reader path-traversal / restore escape — SILENT — **FINDING**
-`pkg/api/reader/handlers.go:94` (`validSegment` reject → 400 "invalid path
-segment") and `:100` (`withinRoot` reject → 400 "invalid path") block `..` /
-separators / absolute escapes (SA-023/EBS-94) without logging. Restore-path
-probing is invisible.
-**Fix:** log rejected segments — a literal `..` in a restore path is never
-legitimate and is a high-fidelity attack signal.
+### ✅ T1083 — Reader path-traversal / restore escape — EMITTED (ENT-1 + EBS-121)
+**(✅-RESOLVED)** ENT-1 added `reader.path_traversal_rejected` on the per-segment
+`validSegment` reject (a literal `..`/separator in one path component). EBS-121
+added a **distinct** `[SECURITY] reader.path_denied` for the `withinRoot`
+path-confinement backstop: every segment passed `validSegment` but the
+joined+resolved snapshot dir still landed outside the datastore root — a
+higher-order escape kept as its own greppable event so an analyst can tell a
+segment-level probe from a confinement failure. Restore-path probing is no longer
+invisible.
+Regression gate: `reader/detection_test.go::TestReader_PathDeniedEmitsSecurityEvent`
+(sabotage-proven: revert `logPathDenied` → `logTraversalReject` → RED).
 
 ### ❌ T1006 — backup_id traversal (write path) — SILENT — **FINDING**
 The backup upload/finish path (`pkg/api/backup/handlers.go`) and prune
@@ -147,20 +163,33 @@ caps the body at 4 MiB via `http.MaxBytesReader`. Both reject **to the caller**
 without a server log. A crafted-index OOM probe is invisible.
 **Fix:** log oversized-index and MaxBytes rejections.
 
-### ❌ T1499 (slowloris) — slow-body DoS — SILENT — **FINDING**
-`http.Server` Read/ReadHeader/Write/Idle timeouts (asserted by
-`cmd/eightly-backup/timeouts_test.go`) cut slow clients, but a timed-out
-connection produces no app-layer log. **FINDING** (lowest priority — slowloris
-detection is usually better placed at the reverse proxy / Cloudflare tunnel EBS
-runs behind).
+### ✅ T1499 (slowloris) — slow-body DoS — EMITTED (EBS-124)
+**(✅-RESOLVED)** The `http.Server` Read/ReadHeader/Write/Idle timeouts (asserted
+by `cmd/eightly-backup/timeouts_test.go`) still cut slow clients (prevention
+unchanged), but the timed-out connection produced no app-layer log. EBS-124
+installs an `http.Server.ConnState` hook (`timeoutDropTracker`) that emits a
+**sampled** `[SECURITY] net.timeout_drop` when a connection is closed before
+completing a request — it entered `StateActive` (began reading a request) but never
+reached `StateIdle` (completed one), or was closed straight from `StateNew`.
+Sampling = the first drop plus one per 50 thereafter, each carrying the client IP
+and a running total, so a flood leaves an ongoing trail without flooding the
+journal. Reverse-proxy / Cloudflare-tunnel slowloris detection remains
+complementary, but the app layer is no longer blind.
+Regression gate: `cmd/eightly-backup/timeouts_test.go::TestSlowloris_TimeoutDropEmitsSecurityEvent`
+(sabotage-proven: remove `srv.ConnState = …` → RED — connection still dropped, but
+nothing logged).
 
-### ❌ T1078 — sub-threshold credential probing — SILENT — **FINDING**
-A failed login below the burst/lockout floor logs nothing — `recordFailure`
-(`loginlimit.go`) only emits at ≥10 failures (alert) or at lockout. The first 9
-guesses against a known account, or **low-and-slow** stuffing that never crosses
-the threshold, are undetectable. **FINDING.**
-**Fix:** log every failed login at info level (with IP + username) so the
-sub-threshold tail is visible to a scraper even before the loud burst line.
+### ✅ T1078 — sub-threshold credential probing — EMITTED (EBS-123)
+**(✅-RESOLVED)** `recordFailure` used to emit only at ≥10 failures (burst alert)
+or at lockout, so the first 9 guesses against a known account — or low-and-slow
+stuffing that never crosses a floor — were invisible. EBS-123 emits a
+low-severity `[auth][SECURITY] auth.login_failed severity=low` line for **every**
+failed attempt, below those floors, carrying the offending IP or username (`bump`
+runs once per key). It is rate-limited (the first failure of a fresh streak always
+logs, then at most one per `failLogInterval` = 5s per key) so a rapid spray doesn't
+flood the journal; the loud burst/lockout lines still fire on top.
+Regression gate: `wave2_test.go::TestLoginLimiter_EmitsSubThresholdFailedLogin`
+(sabotage-proven: drop the `auth.login_failed` emit in `bump` → RED).
 
 ## Systemic recommendations (cheapest → highest leverage)
 
@@ -256,10 +285,39 @@ and (b) an anonymous request to a public route or an auth-probe path emits
 nothing. Sabotage-verified: deleting the `logSecurityDenial` call turns the
 `protected_route` sub-tests RED; restoring it turns them GREEN.
 
+## EBS-121..124 remediation — the three silent gaps closed
+
+ENT-1 left three genuinely silent gaps plus a missing detection leg on the reader
+surface. EBS-121..124 closed all of them. Each fix reuses/extends the existing
+`[SECURITY]` structured journal pattern (`pkg/api/auth/seclog.go` and the
+per-package `log.Printf("[SECURITY] …")` helpers) — EBS detection is the systemd
+journal (`journalctl -u eightly-backup -o cat`); there is still no audit DB.
+
+| Finding | TTP | New event | Source | Sabotage-proven gate |
+|---------|-----|-----------|--------|----------------------|
+| EBS-121 | T1083 | `reader.path_denied` | `pkg/api/reader/handlers.go:logPathDenied` (withinRoot backstop, distinct from per-segment `reader.path_traversal_rejected`) | `reader/detection_test.go::TestReader_PathDeniedEmitsSecurityEvent` |
+| EBS-121 | T1530 | `authz.cross_tenant_denied` (reader) | `pkg/api/reader/handlers.go:logCrossTenantDenied` (mirrors the datastore handler; the reader's identical 404 was silent) | `reader/detection_test.go::TestReader_CrossTenantEmitsSecurityEvent` |
+| EBS-122 | T1606 | `auth.session_invalid` | `pkg/api/auth/middleware.go` (`SessionManager.InspectRequestCookie` distinguishes a present-but-bad cookie from no cookie) | `auth/seclog_test.go::TestMiddleware_EmitsSessionInvalidEvent` |
+| EBS-123 | T1078 | `auth.login_failed severity=low` | `pkg/api/auth/loginlimit.go:bump` (per failed login, rate-limited, below the lockout floor) | `auth/wave2_test.go::TestLoginLimiter_EmitsSubThresholdFailedLogin` |
+| EBS-124 | T1499_slowloris | `net.timeout_drop` (sampled) | `cmd/eightly-backup/main.go` (`http.Server.ConnState` → `timeoutDropTracker`) | `cmd/eightly-backup/timeouts_test.go::TestSlowloris_TimeoutDropEmitsSecurityEvent` |
+
+Each gate is sabotage-proven (revert the emit → the test goes RED on the
+vulnerable code; restore → GREEN), and the `-race` detector is clean on all three
+touched packages (`pkg/api/auth`, `pkg/api/reader`, `cmd/eightly-backup`).
+
+**Resulting status:** 11 emitted / 5 partial / 0 silent. The 5 remaining `partial`
+rows are the *authenticated* tail of attacks whose anonymous form is caught at the
+gate (T1006_backupid, T1090, T1090_rebind, T1499_fidx — handler/netguard-level
+rejects not yet `[SECURITY]`-tagged) plus T1485_gc (operational, not
+security-categorized). They are out of scope for EBS-121..124 and tracked
+separately.
+
 ## What was NOT tested (honesty clause)
 This is a **source-review** detection audit — no live attack was fired against a
 running EBS (no owned EBS instance was in scope for this worktree run). The
 `status` values are derived from reading every emit point, not from observing
-the journal under attack. The `pentest/README.md` harness is the live-validation
-step; run it against an owned EBS dev box to confirm each `emitted` line fires
-and each `silent` line stays silent.
+the journal under attack. The EBS-121..124 events ARE proven to fire by the
+sabotage-driven unit/integration tests above (the slowloris one stands up the real
+`http.Server` and trickles headers), but the `pentest/README.md` harness is the
+live-validation step; run it against an owned EBS dev box to confirm each
+`emitted` line fires and each `silent`/`partial` line behaves as documented.

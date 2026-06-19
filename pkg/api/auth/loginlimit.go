@@ -27,11 +27,12 @@ type loginLimiter struct {
 }
 
 type attemptState struct {
-	failures   int
-	lockUntil  time.Time
-	lockoutNum int // how many times this identity has been locked out
-	lastSeen   time.Time
-	alerted    int // failures count at last alert, to rate-limit alerts
+	failures    int
+	lockUntil   time.Time
+	lockoutNum  int // how many times this identity has been locked out
+	lastSeen    time.Time
+	alerted     int       // failures count at last alert, to rate-limit alerts
+	lastFailLog time.Time // last time a per-failure detection line was emitted (EBS-123)
 }
 
 const (
@@ -40,6 +41,11 @@ const (
 	maxLockout          = 15 * time.Minute
 	burstAlertThreshold = 10
 	entryTTL            = 30 * time.Minute
+	// failLogInterval rate-limits the per-failure detection line (EBS-123) so a
+	// flood of guesses against one identity emits at most one low-severity line
+	// per interval after the first — the loud burst (10) and lockout (5) lines
+	// still fire on top. The very first failure of a fresh streak always logs.
+	failLogInterval = 5 * time.Second
 )
 
 func newLoginLimiter() *loginLimiter {
@@ -96,6 +102,18 @@ func (l *loginLimiter) bump(m map[string]*attemptState, key string, now time.Tim
 	}
 	s.failures++
 	s.lastSeen = now
+
+	// Per-failure detection line (EBS-123 / T1078). The burst (10) and lockout
+	// (5) lines below only fire once a streak crosses those floors; a single, or
+	// low-and-slow sub-threshold, credential probe was previously invisible. Emit
+	// a low-severity [SECURITY] auth.login_failed for every failed attempt — the
+	// first of a fresh streak always, then rate-limited to one per failLogInterval
+	// so a rapid spray doesn't flood the journal (the loud burst line covers that).
+	if s.failures == 1 || now.Sub(s.lastFailLog) >= failLogInterval {
+		log.Printf("[auth][SECURITY] auth.login_failed severity=low %s=%q failures=%d reason=%q (EBS-123)",
+			kind, key, s.failures, "failed login below lockout threshold")
+		s.lastFailLog = now
+	}
 
 	if s.failures >= burstAlertThreshold && s.failures != s.alerted {
 		log.Printf("[auth][SECURITY] login brute-force suspected: %d consecutive failures for %s %q (SA-017)",

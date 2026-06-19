@@ -53,9 +53,13 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 
 	// Multi-tenant isolation: non-admins may only read datastores they own.
 	// Return 404 (not 403) so the existence of other tenants' stores is not
-	// disclosed (SA-002).
+	// disclosed (SA-002). The client still gets the ambiguous 404, but the server
+	// logs the real reason so a cross-tenant IDOR probe against the RESTORE/READ
+	// surface is visible to the SOC — the datastore handler already does this for
+	// its own collection; the reader's identical check was silent (EBS-121, T1530).
 	uid, isAdmin := callerIdentity(r)
 	if !cfg.AccessibleBy(uid, isAdmin) {
+		logCrossTenantDenied(r, uid, storeName)
 		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
 	}
@@ -105,7 +109,12 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 
 	snapDir := filepath.Join(cfg.Path, backupType, backupID, timestamp)
 	if !withinRoot(cfg.Path, snapDir) {
-		logTraversalReject(r, "resolved path escapes datastore root")
+		// Distinct from the per-segment traversal reject above: the individual
+		// segments passed validSegment, but the JOINED+resolved path still landed
+		// outside the datastore root (the path-confinement backstop, SA-023/EBS-94).
+		// Emit reader.path_denied so this confinement failure is greppable on its
+		// own — it is a higher-order escape than a literal ".." in one segment.
+		logPathDenied(r, "resolved path escapes datastore root")
 		writeErr(w, http.StatusBadRequest, "invalid path")
 		return
 	}
@@ -277,6 +286,32 @@ func logTraversalReject(r *http.Request, reason string) {
 	}
 	log.Printf("[SECURITY] reader.path_traversal_rejected user=%s ip=%s method=%s path=%s reason=%q",
 		uid, clientIPOf(r), r.Method, r.URL.Path, reason)
+}
+
+// logPathDenied emits the path-confinement detection event for the withinRoot
+// backstop: every segment was individually valid, but the joined+resolved path
+// escaped the datastore root. Distinct from reader.path_traversal_rejected so the
+// confinement failure (a higher-order escape) is greppable on its own (EBS-121).
+func logPathDenied(r *http.Request, reason string) {
+	uid, _ := callerIdentity(r)
+	if uid == "" {
+		uid = "anon"
+	}
+	log.Printf("[SECURITY] reader.path_denied user=%s ip=%s method=%s path=%s reason=%q",
+		uid, clientIPOf(r), r.Method, r.URL.Path, reason)
+}
+
+// logCrossTenantDenied emits the multi-tenant IDOR detection event for the reader
+// surface: a non-owner reached for another tenant's datastore. The client gets the
+// ambiguous 404 (SA-002, existence not leaked); the server records the real reason
+// so an IDOR probe against restore/read is visible to the SOC (EBS-121 / T1530).
+// Mirrors pkg/api/datastore/handlers.go:logCrossTenantDenied.
+func logCrossTenantDenied(r *http.Request, uid, datastore string) {
+	if uid == "" {
+		uid = "anon"
+	}
+	log.Printf("[SECURITY] authz.cross_tenant_denied user=%s datastore=%q method=%s path=%s reason=%q",
+		uid, datastore, r.Method, r.URL.Path, "non-owner access to datastore")
 }
 
 // clientIPOf returns the transport peer IP without the port.

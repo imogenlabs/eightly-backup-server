@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	cfgstore "github.com/imogenlabs/eightly-backup-server/internal/config"
@@ -158,7 +160,7 @@ func main() {
 // large, slow-but-legitimate backup uploads/downloads streaming through the
 // reader/backup handlers aren't severed mid-transfer.
 func newHTTPServer(addr string, handler http.Handler) *http.Server {
-	return &http.Server{
+	srv := &http.Server{
 		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -166,6 +168,95 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 		WriteTimeout:      6 * time.Hour,
 		IdleTimeout:       120 * time.Second,
 	}
+	// EBS-124 / T1499_slowloris detection. The timeouts above PREVENT slowloris
+	// (verified by timeouts_test.go), but a timed-out connection is torn down by
+	// net/http with no app-layer trace, so the DoS attempt is invisible to the
+	// SOC. ConnState observes the connection lifecycle and emits a SAMPLED
+	// [SECURITY] net.timeout_drop when a connection is closed without ever having
+	// completed a request — i.e. it entered StateActive (started a request) but
+	// never reached StateIdle (finished one), or was closed straight from StateNew
+	// having sent nothing. That is the slowloris signature. Sampling bounds the log
+	// volume under a flood (one line per sampleEveryN drops + the first).
+	srv.ConnState = newTimeoutDropTracker().connState
+	return srv
+}
+
+// timeoutDropTracker tracks per-connection state to detect connections that are
+// closed before completing a request (slowloris / header-trickle / idle-timeout
+// drops) and emits a sampled [SECURITY] net.timeout_drop event (EBS-124).
+type timeoutDropTracker struct {
+	mu       sync.Mutex
+	progress map[net.Conn]connProgress // connections that have started but not completed a request
+	drops    uint64                    // count of timeout-drops observed, for sampling
+}
+
+// connProgress records what a connection has done so far.
+type connProgress struct {
+	active   bool // has entered StateActive (began reading a request)
+	served   bool // has reached StateIdle at least once (completed a request)
+	remoteIP string
+}
+
+// sampleEveryN: after the first drop, emit one net.timeout_drop line per this
+// many drops so a flood of slow connections doesn't drown the journal while the
+// attack still leaves a clear, ongoing trail.
+const sampleEveryN = 50
+
+func newTimeoutDropTracker() *timeoutDropTracker {
+	return &timeoutDropTracker{progress: make(map[net.Conn]connProgress)}
+}
+
+// connState is the http.Server.ConnState hook. It is called for every state
+// transition of every connection and must be cheap and non-blocking.
+func (t *timeoutDropTracker) connState(c net.Conn, state http.ConnState) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch state {
+	case http.StateNew:
+		t.progress[c] = connProgress{remoteIP: hostOnly(c.RemoteAddr())}
+	case http.StateActive:
+		p := t.progress[c]
+		p.active = true
+		t.progress[c] = p
+	case http.StateIdle:
+		// A request completed; the connection is now reusable. Clear the
+		// in-flight flag so a subsequent clean close is not mis-flagged.
+		p := t.progress[c]
+		p.served = true
+		p.active = false
+		t.progress[c] = p
+	case http.StateClosed, http.StateHijacked:
+		p, tracked := t.progress[c]
+		delete(t.progress, c)
+		if !tracked {
+			return
+		}
+		// A drop worth flagging: the connection was closed while a request was
+		// in flight (active, never completed) OR it was closed straight from
+		// StateNew having never served or started anything (pure idle/connect
+		// trickle). A connection that served at least one request and closed from
+		// idle is a normal keep-alive teardown — not a drop.
+		if state == http.StateClosed && (p.active || !p.served) {
+			n := t.drops
+			t.drops++
+			if n == 0 || n%sampleEveryN == 0 {
+				log.Printf("[SECURITY] net.timeout_drop ip=%s total_drops=%d reason=%q",
+					p.remoteIP, t.drops, "connection closed before completing a request (slowloris/timeout)")
+			}
+		}
+	}
+}
+
+// hostOnly strips the port from a net.Addr's string form, best-effort.
+func hostOnly(a net.Addr) string {
+	if a == nil {
+		return "unknown"
+	}
+	s := a.String()
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		return h
+	}
+	return s
 }
 
 // securityHeaders wraps the mux to set HTTP response security headers on every
