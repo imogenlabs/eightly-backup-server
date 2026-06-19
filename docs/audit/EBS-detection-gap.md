@@ -28,10 +28,14 @@ SSRF egress guard, path confinement, DoS bounds), but it added almost no
   package (webhook/gotify/SMTP) exists but is wired to **backup-job** outcomes,
   not security events. No `ALERT_WEBHOOK_URL`-style security sink.
 
-**Score: 3 emitted / 1 partial / 11 silent.** The two costliest silent gaps for
-a multi-tenant backup server are **T1068 (RBAC denial)** and **T1530 (cross-tenant
-datastore IDOR)** — both are the very attacks Wave 1–4 were built to stop, and
-both are invisible when attempted.
+**Original score (pre-ENT-1): 3 emitted / 1 partial / 11 silent.** The two
+costliest silent gaps for a multi-tenant backup server were **T1068 (RBAC denial)**
+and **T1530 (cross-tenant datastore IDOR)** — both are the very attacks Wave 1–4
+were built to stop, and both were invisible when attempted.
+
+**After ENT-1: 8 emitted / 5 partial / 3 silent** — see the "ENT-1 remediation"
+section below. The per-TTP findings that follow document the *original* gap state
+(the audit record); each fixed one carries a ✅-RESOLVED note.
 
 ## Per-TTP findings
 
@@ -176,6 +180,81 @@ sub-threshold tail is visible to a scraper even before the loud burst line.
    exists today.
 6. **A security alert sink**: reuse `internal/notify` (already SSRF-guarded) to
    POST `[SECURITY]` events to an operator webhook, gated by an env var.
+
+## ENT-1 remediation — detection layer wired (gauntlet/ebs-ent1-finish)
+
+The systemic recommendation #1/#2/#3 above were implemented: a `[SECURITY]`-tagged
+`logSecurityDenial` helper (`pkg/api/auth/seclog.go`) now fires at every
+authenticated-denial point, and the datastore/reader handlers + honeytoken trip
+emit their own `[SECURITY]` lines. That closed the **authenticated** half of the
+gap (T1068 `authz.rbac_denied`, T1530 `authz.cross_tenant_denied`, T1083
+`reader.path_traversal_rejected`, T1659 `csrf.rejected`, T1190
+`authz.unknown_route`, plus `auth.session_forged` / `auth.session_revoked`).
+
+### The anonymous-recon hole (found by a live harness run, not unit tests)
+
+The first ENT-1 cut left a hole the unit tests didn't catch: the whole API is
+wrapped by `authService.Middleware(http.DefaultServeMux)`
+(`cmd/eightly-backup/main.go:147`), so an **anonymous** attacker is rejected with
+a **401 at the auth gate** (`middleware.go`, the `userID == ""` branch) **before**
+reaching any of the instrumented authenticated-denial paths. Anonymous probing of
+`/api/users`, `/api/config/`, `/api/node/`, `/api/reader/`, `/api/datastores/`,
+`/api/backup`, `/api/shell/` and unknown routes — recon class **A1, the most
+common attacker** — was therefore *still silent* even after the first fix. The
+instrumented denial code only runs for an already-authenticated principal.
+
+### The fix
+
+`middleware.go` now emits `auth.unauthenticated` at the `userID == ""` branch for
+any route whose policy level is `accessUser` or `accessAdmin` (the `accessPublic`
+tier short-circuits earlier, so it is never reached here):
+
+```
+[SECURITY] auth.unauthenticated user=anon ip=<remoteaddr> method=<m> path=<p> required=<user|admin>
+```
+
+**Scope / noise control.** The event is suppressed for the self-service
+auth-probe paths the browser SPA legitimately polls while logged out —
+`/api/auth/me` (AuthProvider calls it on *every* pre-login page load to discover
+session state) and `/api/auth/logout`. Without that exclusion, every
+unauthenticated dashboard visit would spam a `[SECURITY]` line. Verified noise
+analysis: the SPA, while `unauthenticated`, renders only the WelcomePage +
+LoginModal and fires no protected-route data fetches; its only pre-login API
+calls are `/api/auth/me` (excluded) and the public `/api/auth/status`,
+`/api/auth/login`, `/api/auth/setup`, `/api/health`. So legitimate pre-login
+traffic produces **zero** `auth.unauthenticated` events, while a probe of any
+genuine data/admin route trips it.
+
+### Resulting status changes
+
+| TTP | Before | After ENT-1 | Event(s) |
+|-----|--------|-------------|----------|
+| T1595_anon (new) | — | ✅ emitted | `auth.unauthenticated` |
+| T1068 | ❌ silent | ✅ emitted | `authz.rbac_denied` (authed) + `auth.unauthenticated` (anon) |
+| T1190_unknownroute | ❌ silent | ✅ emitted | `authz.unknown_route` |
+| T1530 | ❌ silent | ✅ emitted | `authz.cross_tenant_denied` (authed) + `auth.unauthenticated` (anon) |
+| T1083 | ❌ silent | ✅ emitted | `reader.path_traversal_rejected` (authed) + `auth.unauthenticated` (anon) |
+| T1659 | ❌ silent | ✅ emitted | `csrf.rejected` (authed) + `auth.unauthenticated` (anon) |
+| T1006_backupid | ❌ silent | 🟡 partial | `auth.unauthenticated` (anon); authed handler-segment reject still unlogged |
+| T1090 / T1090_rebind | ❌ silent | 🟡 partial | `auth.unauthenticated` (anon); authed-admin netguard reject still unlogged |
+| T1499_fidx | ❌ silent | 🟡 partial | `auth.unauthenticated` (anon); authed oversized-index reject still unlogged |
+| T1078, T1606, T1499_slowloris | ❌ silent | ❌ silent | residual FINDINGs (unchanged) |
+
+The remaining genuine gaps are **T1078** (sub-threshold credential probing — a
+single failed login is invisible until the burst/lockout threshold), **T1606**
+(forged/revoked-cookie replay returns 401 without a dedicated event), and
+**T1499_slowloris** (a timed-out slow client logs nothing at the app layer). The
+three `partial` rows are the *authenticated* tail of attacks whose anonymous form
+is now caught at the gate; logging the handler/netguard rejections themselves
+would close them.
+
+### Regression gate (sabotage-proven)
+
+`pkg/api/auth/seclog_test.go::TestMiddleware_EmitsUnauthenticatedEvent` asserts
+(a) an anonymous request to each protected route emits `auth.unauthenticated`,
+and (b) an anonymous request to a public route or an auth-probe path emits
+nothing. Sabotage-verified: deleting the `logSecurityDenial` call turns the
+`protected_route` sub-tests RED; restoring it turns them GREEN.
 
 ## What was NOT tested (honesty clause)
 This is a **source-review** detection audit — no live attack was fired against a

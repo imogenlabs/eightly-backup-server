@@ -121,6 +121,22 @@ func (r rule) matches(method, path string) bool {
 	return strings.HasPrefix(path, r.Prefix)
 }
 
+// levelName renders an access level as a stable, greppable token for security
+// log lines. Used by the middleware's anonymous-denial event so an analyst can
+// see whether the probed route required a user or admin.
+func levelName(a access) string {
+	switch a {
+	case accessPublic:
+		return "public"
+	case accessUser:
+		return "user"
+	case accessAdmin:
+		return "admin"
+	default:
+		return "unknown"
+	}
+}
+
 // requiredAccess returns the access level required for a request, and whether a
 // rule matched. A non-/api/ path (static asset) is always public. An /api/ path
 // with no matching rule returns (accessUnknown, false) → caller must deny.

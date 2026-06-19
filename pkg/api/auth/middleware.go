@@ -57,6 +57,25 @@ func isPublic(path string) bool {
 	return ok && level == accessPublic
 }
 
+// authProbePaths are protected (accessUser) self-service endpoints that the
+// browser SPA legitimately calls while UNauthenticated as part of normal
+// session discovery — the dashboard polls /api/auth/me on every pre-login load,
+// and a stale-cookie tab may fire /api/auth/logout. These return 401 for an
+// anonymous caller (correct), but an anonymous 401 on them is ordinary, expected
+// traffic, not recon. They are excluded from the anon-denial [SECURITY] event so
+// legitimate pre-login page loads produce zero security-log noise. (ENT-1)
+var authProbePaths = map[string]struct{}{
+	"/api/auth/me":     {},
+	"/api/auth/logout": {},
+}
+
+// isAuthProbePath reports whether path is a self-service auth-probe endpoint the
+// SPA hits while logged out (see authProbePaths).
+func isAuthProbePath(path string) bool {
+	_, ok := authProbePaths[path]
+	return ok
+}
+
 func (s *Service) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.bypassAllowed(r) {
@@ -102,6 +121,23 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 			}
 		}
 		if userID == "" {
+			// Anonymous request to a route that REQUIRES auth (level is
+			// accessUser/accessAdmin here — accessPublic short-circuited above).
+			// This is the most common recon class (A1): an unauthenticated
+			// attacker probing protected surface (/api/users, /api/config,
+			// /api/node, /api/reader, /api/datastores, /api/shell, ...) is
+			// rejected at the gate BEFORE reaching any of the instrumented
+			// authenticated-denial paths, so the attempt was previously silent.
+			// Emit a greppable [SECURITY] event so anon probing is visible.
+			//
+			// Self-service auth-probe paths (/api/auth/me, /api/auth/logout) are
+			// excluded: the SPA polls /api/auth/me on every pre-login page load
+			// to discover session state, so logging them would fire a [SECURITY]
+			// line on ordinary unauthenticated dashboard visits (pure noise).
+			if !isAuthProbePath(r.URL.Path) {
+				logSecurityDenial(r, "auth.unauthenticated", "anon",
+					"unauthenticated request to protected route required="+levelName(level))
+			}
 			writeJSONErr(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}

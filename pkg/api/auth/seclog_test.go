@@ -129,6 +129,68 @@ func TestHoneytokenTrip_Emits(t *testing.T) {
 	}
 }
 
+// TestMiddleware_EmitsUnauthenticatedEvent is the ENT-1 anonymous-recon
+// detection gate. An UNauthenticated request to a PROTECTED route is rejected
+// at the auth gate (401) before reaching any of the authenticated-denial paths,
+// so the attempt used to be entirely silent. It must now emit
+// "auth.unauthenticated". Conversely, an anonymous request to a PUBLIC route, or
+// to a self-service auth-probe path the SPA polls pre-login, must emit NOTHING —
+// otherwise every pre-login dashboard load spams a [SECURITY] line.
+//
+// SABOTAGE: delete the logSecurityDenial call in middleware.go's userID=="" branch
+// and the "protected_route" sub-test goes RED; restore it and it goes GREEN.
+func TestMiddleware_EmitsUnauthenticatedEvent(t *testing.T) {
+	// Protected routes (accessUser / accessAdmin) probed by an anon caller: MUST emit.
+	protected := []struct{ method, path string }{
+		{http.MethodGet, "/api/users"},        // accessAdmin
+		{http.MethodGet, "/api/config/system"},// accessAdmin
+		{http.MethodGet, "/api/node/info"},    // accessAdmin
+		{http.MethodPost, "/api/shell/open"},  // accessAdmin
+		{http.MethodGet, "/api/datastores"},   // accessUser
+		{http.MethodGet, "/api/reader/store/x/y/z/f"}, // accessUser
+		{http.MethodGet, "/api/backup/list"},  // accessUser
+	}
+	for _, tc := range protected {
+		tc := tc
+		t.Run("protected_route "+tc.method+" "+tc.path, func(t *testing.T) {
+			svc := tempService(t)
+			svc.Store.Create("admin", "", "admin", "secret123", false) // store initialized
+			handler := svc.Middleware(okHandler())
+			out := captureLog(func() {
+				// No cookie, no bearer -> anonymous.
+				req := httptest.NewRequest(tc.method, tc.path, nil)
+				handler.ServeHTTP(httptest.NewRecorder(), req)
+			})
+			requireSecEvent(t, out, "auth.unauthenticated")
+		})
+	}
+
+	// Public routes + self-service auth-probe paths: anon 401/200 is normal — MUST be silent.
+	quiet := []struct{ method, path string }{
+		{http.MethodGet, "/api/health"},      // accessPublic
+		{http.MethodPost, "/api/auth/login"}, // accessPublic
+		{http.MethodGet, "/api/auth/status"}, // accessPublic
+		{http.MethodGet, "/api/auth/me"},     // accessUser but SPA polls it pre-login -> excluded
+		{http.MethodPost, "/api/auth/logout"},// accessUser but stale-cookie logout -> excluded
+	}
+	for _, tc := range quiet {
+		tc := tc
+		t.Run("silent_route "+tc.method+" "+tc.path, func(t *testing.T) {
+			svc := tempService(t)
+			svc.Store.Create("admin", "", "admin", "secret123", false)
+			handler := svc.Middleware(okHandler())
+			out := captureLog(func() {
+				req := httptest.NewRequest(tc.method, tc.path, nil)
+				handler.ServeHTTP(httptest.NewRecorder(), req)
+			})
+			if strings.Contains(out, "auth.unauthenticated") {
+				t.Fatalf("expected NO auth.unauthenticated event for %s %s (pre-login noise), got:\n%s",
+					tc.method, tc.path, out)
+			}
+		})
+	}
+}
+
 func requireSecEvent(t *testing.T, out, event string) {
 	t.Helper()
 	if !strings.Contains(out, "[SECURITY]") {
