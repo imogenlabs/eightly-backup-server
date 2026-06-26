@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # gosec-check.sh (EBS-133) — run gosec with a reviewed exclusion set + baseline,
-# fail CI only on net-new meaningful findings. Mirrors the eightly-os EOS-374 gate.
+# fail CI only on net-new meaningful findings. Mirrors the eightly EOS-374 gate.
 #
 # gosec has no native "baseline diff", so we run it to JSON, drop the documented
 # noisy/experimental rules via the gate below, then subtract the accepted findings

@@ -252,7 +252,7 @@ EBS integrates natively with Eight.ly OS:
 
 | Repo | Purpose |
 |------|---------|
-| [imogenlabs/eightly-os](https://github.com/imogenlabs/eightly-os) | Eight.ly OS — the NAS operating system EBS backs up |
+| [imogenlabs/eightly](https://github.com/imogenlabs/eightly) | Eight.ly OS — the NAS operating system EBS backs up |
 | [imogenlabs/eightly](https://github.com/imogenlabs/eightly) | Eight.ly Container Edition |
 | [imogenlabs/eightly-os-mobile](https://github.com/imogenlabs/eightly-os-mobile) | Eight.ly tablet companion app |
 
