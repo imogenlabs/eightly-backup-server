@@ -46,6 +46,10 @@ func RunCmd(ctx context.Context, opts *RunOpts, name string, args ...string) (st
 		return "", fmt.Errorf("command queue full: %w", ctx.Err())
 	}
 
+	// name+args go straight to execve as a literal argv slice — no shell is
+	// invoked, so there is no shell-injection vector. This is the secure,
+	// centralized exec choke point (callers pass fixed argv, not user strings).
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 	cmd := exec.CommandContext(ctx, name, args...)
 	if opts != nil {
 		if opts.Dir != "" {

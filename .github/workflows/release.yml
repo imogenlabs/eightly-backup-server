@@ -30,7 +30,12 @@ jobs:
           go-version-file: go.mod
       - name: Resolve version
         id: ver
-        run: echo "version=${GITHUB_REF_NAME:-${{ github.event.inputs.tag }}}" >> "$GITHUB_OUTPUT"
+        # Pass the dispatch input through an env var, never inline ${{ }} into
+        # the script — inline interpolation is a shell-injection vector
+        # (a crafted `tag` input could run arbitrary commands).
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: echo "version=${GITHUB_REF_NAME:-$INPUT_TAG}" >> "$GITHUB_OUTPUT"
       - name: Build frontend
         working-directory: web/ebs-dashboard
         run: npm ci && npm run build

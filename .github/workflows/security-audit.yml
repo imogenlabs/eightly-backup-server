@@ -93,7 +93,7 @@ jobs:
           retention-days: 30
 
   semgrep:
-    name: Semgrep SAST (--config auto)
+    name: Semgrep SAST (p/default)
     runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -108,14 +108,19 @@ jobs:
 
       - name: Run Semgrep
         run: |
-          semgrep --config auto \
+          # Pinned ruleset (p/default), NOT --config auto: auto requires metrics
+          # to be ON (it tailors rules via the metrics endpoint), which is
+          # incompatible with our --metrics off privacy stance. p/default is a
+          # curated registry ruleset that runs fully offline of metrics.
+          # Documented false positives are suppressed inline with `nosemgrep`.
+          semgrep --config p/default \
             --json --output semgrep-results.json \
             --metrics off \
             --exclude web/ebs-dashboard/node_modules \
             --exclude web/static \
             . || echo "::warning::Semgrep completed with findings"
           # Fail only on ERROR-severity rules so the gate stays signal, not noise.
-          semgrep --config auto \
+          semgrep --config p/default \
             --severity ERROR \
             --error \
             --metrics off \

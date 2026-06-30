@@ -12,6 +12,10 @@ const outDir = process.argv[2];
 if (!outDir) { console.error('Usage: render-attestation.cjs <binder-dir>'); process.exit(1); }
 
 function run(cmd) {
+  // Every caller passes a hardcoded literal command (git rev-parse, uname,
+  // go version, …). No external/user input reaches execSync — this is a
+  // build-time compliance helper, not a request handler.
+  // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process
   try { return execSync(cmd, { encoding: 'utf8', timeout: 10000 }).trim(); } catch { return null; }
 }
 function fileHash(p) {
