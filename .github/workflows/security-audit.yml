@@ -98,14 +98,13 @@ jobs:
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
-      - name: Install Semgrep (isolated venv)
+      - name: Install Semgrep (user space)
         run: |
-          # A venv sidesteps PEP 668 "externally-managed-environment", which
-          # blocks `pip install --user` on the runner's system Python.
-          python3 -m venv "$RUNNER_TEMP/semgrep-venv"
-          "$RUNNER_TEMP/semgrep-venv/bin/python" -m pip install --upgrade pip
-          "$RUNNER_TEMP/semgrep-venv/bin/python" -m pip install semgrep
-          echo "$RUNNER_TEMP/semgrep-venv/bin" >> "$GITHUB_PATH"
+          # --break-system-packages overrides PEP 668 ("externally-managed-
+          # environment") on the runner's system Python. A venv isn't an option
+          # here: the minimal runner image has no ensurepip/python3-venv module.
+          python3 -m pip install --user --break-system-packages semgrep
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Run Semgrep
         run: |
@@ -279,9 +278,14 @@ jobs:
         working-directory: web/ebs-dashboard
         run: |
           npm ci --no-audit --no-fund
+          # --excludePackages drops the dashboard's OWN package (UNLICENSED,
+          # private — it's part of AGPL-3.0 EBS, not a redistributed dep). The
+          # allowlist governs DEPENDENCIES only (parity with the go-licenses
+          # --ignore of the main module).
           npx --yes license-checker-rseidelsohn \
             --production \
             --onlyAllow "${LICENSE_ALLOWLIST}" \
+            --excludePackages "ebs-dashboard@0.0.0" \
             --summary
 
   summary:
