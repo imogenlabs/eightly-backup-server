@@ -5,6 +5,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestSMTPRebind_DialTimeInternalRejected is the sabotage-provable regression
@@ -106,11 +107,15 @@ func TestSMTPRebind_DialReachesListenerWhenAllowed(t *testing.T) {
 
 	// allowPrivate=true => guard bypassed => the dial reaches the loopback listener.
 	_ = sendSMTP(endpoint, true, "subject", "body") // handshake error is fine
+	// Block (with a generous timeout) rather than a non-blocking default: the
+	// accept goroutine runs concurrently with sendSMTP, so a bare select/default
+	// races it and flakes when accept() hasn't fired yet. The dial WILL reach the
+	// listener (guard bypassed); we only need to wait for the accept to register.
 	select {
 	case <-accepted:
 		// Good: the listener was reachable, so the rejection in the other test is
 		// the guard, not an unreachable target.
-	default:
+	case <-time.After(5 * time.Second):
 		t.Fatal("loopback SMTP listener was never reached even with allowPrivate=true; " +
 			"the rebind harness is not exercising a real dial")
 	}

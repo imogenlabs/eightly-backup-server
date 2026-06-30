@@ -1,0 +1,14 @@
+# Trivy ignore file — documented false positives only. Each entry must be
+# scoped (path) and justified. Reviewed under EBS-136.
+
+misconfigurations:
+  # AVD-DS-0031: "Possible exposure of secret env" — Trivy's heuristic flags any
+  # ENV whose name contains SECRET/KEY/TOKEN. EBS_AUTH_SECRET_PATH is a PATH
+  # (/etc/eightly-backup/auth-secret), not a secret value: the auth secret is
+  # generated/mounted into that file at runtime and is never baked into the
+  # image. Pointing at a secret file is the secure pattern, so this is a false
+  # positive. (The secret-value check still applies to any real ENV elsewhere.)
+  - id: AVD-DS-0031
+    paths:
+      - "Dockerfile"
+    statement: "EBS_AUTH_SECRET_PATH is a filesystem path to the runtime secret file, not a secret value (EBS-136)."
