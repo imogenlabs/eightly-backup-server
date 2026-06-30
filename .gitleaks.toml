@@ -1,0 +1,17 @@
+# gitleaks config for EBS. Extends the default ruleset; the allowlist below
+# scopes paths that legitimately contain secret-SHAPED strings (detection
+# patterns, example placeholders) but no real secrets. Reviewed under EBS-136.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Security-tooling definition files contain secret-shaped patterns (PEM headers, secret-env key names) as part of their detectors, not real secrets."
+paths = [
+  # The bundle-secret scanner's own PATTERN string + its comments necessarily
+  # spell out PEM headers and secret key-names; gitleaks should not flag them.
+  '''\.github/workflows/security-audit\.yml''',
+  # This config + the Trivy ignore file describe what to detect/ignore.
+  '''\.gitleaks\.toml''',
+  '''\.trivyignore\.yaml''',
+]

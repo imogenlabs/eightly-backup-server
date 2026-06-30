@@ -154,9 +154,12 @@ jobs:
       - name: Scan full git history
         # The binary (not gitleaks-action, which now needs a paid org license).
         # --redact keeps secrets out of CI logs; a hit fails the job.
+        # --config loads .gitleaks.toml (allowlists scanner-config files that
+        # legitimately contain secret-shaped detection patterns).
         run: |
           gitleaks detect \
             --source . \
+            --config .gitleaks.toml \
             --redact \
             --report-format json \
             --report-path gitleaks-report.json \
@@ -238,7 +241,7 @@ jobs:
           # config keys EBS uses (agent secret, session secret, sqlcipher key,
           # alert webhook). A hit in a shipped client bundle is a hard failure.
           # The PEM alternative requires real base64 key MATERIAL after the
-          # header — a bare "-----BEGIN PRIVATE KEY-----" alone is a UI textarea
+          # header — a bare PEM private-key header alone is a UI textarea
           # placeholder (Certificates upload form), not an embedded secret.
           PATTERN='eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|AGENT_SECRET|agent_secret|SESSION_SECRET|session_secret|SQLCIPHER_KEY|sqlcipher_key|ALERT_WEBHOOK_SECRET|alert_webhook_secret|-----BEGIN [A-Z ]*PRIVATE KEY-----[A-Za-z0-9+/=[:space:]]{40,}|eos_[A-Za-z0-9]{24,}'
           if grep -rEn "$PATTERN" web/static/ ; then
