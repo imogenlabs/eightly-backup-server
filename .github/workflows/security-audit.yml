@@ -27,9 +27,10 @@ concurrency:
 env:
   TRIVY_VERSION: '0.69.3'
   GITLEAKS_VERSION: '8.21.2'
-  # License whitelist for the Go module graph + npm production deps. EBS ships
-  # Apache-2.0 (see NOTICE); permissive families only — copyleft (GPL/AGPL/LGPL)
-  # is a build-failing finding.
+  # License whitelist for the Go module graph + npm production deps. EBS itself
+  # is AGPL-3.0 (EBS-60); this allowlist governs
+  # DEPENDENCIES only — permissive families pass, copyleft (GPL/AGPL/LGPL) in a
+  # dependency is a build-failing finding.
   LICENSE_ALLOWLIST: 'Apache-2.0;MIT;ISC;BSD-2-Clause;BSD-3-Clause;CC0-1.0;Unlicense;0BSD;Python-2.0;BlueOak-1.0.0;MPL-2.0'
 
 jobs:
@@ -55,10 +56,12 @@ jobs:
           # Three scanners in one pass: dependency CVEs, embedded secrets, IaC
           # misconfig (Dockerfiles, compose). --ignore-unfixed keeps the gate
           # actionable; CRITICAL fails the build, HIGH is reported.
+          # --ignorefile scopes documented false positives (see .trivyignore.yaml).
           trivy fs . \
             --scanners vuln,secret,misconfig \
             --severity CRITICAL,HIGH,MEDIUM \
             --ignore-unfixed \
+            --ignorefile .trivyignore.yaml \
             --format json \
             --output trivy-results/trivy-fs.json \
             --exit-code 0
@@ -66,6 +69,7 @@ jobs:
           trivy fs . \
             --scanners vuln,secret,misconfig \
             --severity CRITICAL,HIGH \
+            --ignorefile .trivyignore.yaml \
             --format sarif \
             --output trivy-results/trivy-fs.sarif \
             --exit-code 0
@@ -75,11 +79,13 @@ jobs:
             --scanners vuln,secret,misconfig \
             --severity CRITICAL \
             --ignore-unfixed \
+            --ignorefile .trivyignore.yaml \
             --exit-code 1 \
             --no-progress
 
       - name: Upload Trivy results
         if: always()
+        continue-on-error: true   # diagnostic artifact — a full org artifact quota must not fail the security gate
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: trivy-fs-${{ github.sha }}
@@ -92,11 +98,14 @@ jobs:
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
-      - name: Install Semgrep (user space)
+      - name: Install Semgrep (isolated venv)
         run: |
-          python3 -m pip install --user --upgrade pip
-          python3 -m pip install --user semgrep
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          # A venv sidesteps PEP 668 "externally-managed-environment", which
+          # blocks `pip install --user` on the runner's system Python.
+          python3 -m venv "$RUNNER_TEMP/semgrep-venv"
+          "$RUNNER_TEMP/semgrep-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/semgrep-venv/bin/python" -m pip install semgrep
+          echo "$RUNNER_TEMP/semgrep-venv/bin" >> "$GITHUB_PATH"
 
       - name: Run Semgrep
         run: |
@@ -117,6 +126,7 @@ jobs:
 
       - name: Upload Semgrep results
         if: always()
+        continue-on-error: true   # diagnostic artifact — a full org artifact quota must not fail the security gate
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: semgrep-${{ github.sha }}
@@ -154,6 +164,7 @@ jobs:
 
       - name: Upload gitleaks report
         if: always()
+        continue-on-error: true   # diagnostic artifact — a full org artifact quota must not fail the security gate
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: gitleaks-${{ github.sha }}
@@ -198,6 +209,7 @@ jobs:
             -output sbom-go.cdx.json \
             .
       - name: Upload SBOM
+        continue-on-error: true   # diagnostic artifact — a full org artifact quota must not fail the security gate
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: sbom-go-cyclonedx-${{ github.sha }}
@@ -225,7 +237,10 @@ jobs:
           # JWT-shaped tokens (header.payload.signature) and the named secret
           # config keys EBS uses (agent secret, session secret, sqlcipher key,
           # alert webhook). A hit in a shipped client bundle is a hard failure.
-          PATTERN='eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|AGENT_SECRET|agent_secret|SESSION_SECRET|session_secret|SQLCIPHER_KEY|sqlcipher_key|ALERT_WEBHOOK_SECRET|alert_webhook_secret|-----BEGIN [A-Z ]*PRIVATE KEY-----|eos_[A-Za-z0-9]{24,}'
+          # The PEM alternative requires real base64 key MATERIAL after the
+          # header — a bare "-----BEGIN PRIVATE KEY-----" alone is a UI textarea
+          # placeholder (Certificates upload form), not an embedded secret.
+          PATTERN='eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|AGENT_SECRET|agent_secret|SESSION_SECRET|session_secret|SQLCIPHER_KEY|sqlcipher_key|ALERT_WEBHOOK_SECRET|alert_webhook_secret|-----BEGIN [A-Z ]*PRIVATE KEY-----[A-Za-z0-9+/=[:space:]]{40,}|eos_[A-Za-z0-9]{24,}'
           if grep -rEn "$PATTERN" web/static/ ; then
             echo "::error::Secret-shaped string found in client bundle (web/static)"
             exit 1
@@ -248,10 +263,14 @@ jobs:
       - name: Go module licenses (go-licenses)
         run: |
           go install github.com/google/go-licenses@v1.6.0
-          # Forbid the copyleft families outright; report everything else.
+          # Forbid copyleft families in DEPENDENCIES. EBS itself is deliberately
+          # AGPL-3.0 (EBS-60), so the
+          # project's own module is --ignore'd here — this gate is about what we
+          # pull IN, not our own license choice.
           "$(go env GOPATH)/bin/go-licenses" check ./... \
             --disallowed_types=forbidden,restricted \
-            || { echo "::error::Disallowed (copyleft/forbidden) license in Go dependency graph"; exit 1; }
+            --ignore github.com/imogenlabs/eightly-backup-server \
+            || { echo "::error::Disallowed (copyleft/forbidden) license in a Go DEPENDENCY"; exit 1; }
 
       - name: npm production licenses (whitelist)
         working-directory: web/ebs-dashboard
