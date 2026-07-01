@@ -1,8 +1,20 @@
 name: Deploy EBS
 
 on:
+  # dev branch push → dev VM (doc-only merges skipped). Prod NEVER deploys on a
+  # branch push — only a v* release tag or a manual workflow_dispatch(prod).
   push:
-    branches: [dev, main]
+    branches: [dev]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '**.png'
+      - '**.jpg'
+      - '**.jpeg'
+      - '**.gif'
+      - '**.svg'
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       target:
@@ -17,14 +29,10 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: deploy-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
     name: Build Artifacts
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
@@ -61,9 +69,12 @@ jobs:
   deploy-dev:
     name: Deploy to Dev
     needs: build
-    if: github.ref == 'refs/heads/dev' || (github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'dev')
-    runs-on: ubuntu-latest
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/dev') || (github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'dev')
+    runs-on: [self-hosted, linux, x64]
     environment: dev
+    concurrency:
+      group: deploy-dev
+      cancel-in-progress: false
     steps:
       - name: Download artifacts
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
@@ -72,8 +83,11 @@ jobs:
 
       - name: Install cloudflared
         run: |
-          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
-          sudo dpkg -i cloudflared.deb
+          # Self-hosted runners are persistent — only fetch/install if missing.
+          if ! command -v cloudflared >/dev/null 2>&1; then
+            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
+            sudo dpkg -i cloudflared.deb
+          fi
 
       - name: Setup SSH
         run: |
@@ -117,9 +131,16 @@ jobs:
   deploy-prod:
     name: Deploy to Prod
     needs: build
-    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'prod')
-    runs-on: ubuntu-latest
+    # Prod only on a v* release tag PUSH or an explicit manual dispatch(prod).
+    # The tag clause is scoped to push events so a workflow_dispatch launched
+    # from a tag ref is still governed purely by the target input (never an
+    # accidental prod deploy). A branch push can NEVER reach this job.
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'prod')
+    runs-on: [self-hosted, linux, x64]
     environment: production
+    concurrency:
+      group: deploy-prod
+      cancel-in-progress: false
     steps:
       - name: Download artifacts
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
@@ -128,8 +149,11 @@ jobs:
 
       - name: Install cloudflared
         run: |
-          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
-          sudo dpkg -i cloudflared.deb
+          # Self-hosted runners are persistent — only fetch/install if missing.
+          if ! command -v cloudflared >/dev/null 2>&1; then
+            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
+            sudo dpkg -i cloudflared.deb
+          fi
 
       - name: Setup SSH
         run: |

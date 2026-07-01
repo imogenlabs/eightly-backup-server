@@ -6,6 +6,24 @@ on:
     paths-ignore:
       - '**.md'
       - 'docs/**'
+      - '**.png'
+      - '**.jpg'
+      - '**.jpeg'
+      - '**.gif'
+      - '**.svg'
+  # ci.yml is the ONE workflow that runs on a push to main/dev (fast build +
+  # -short gate). deploy/pentest/evidence-binder/coverage no longer run on push
+  # (EBS-137) to keep load off the slow self-hosted runners.
+  push:
+    branches: [main, dev]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '**.png'
+      - '**.jpg'
+      - '**.jpeg'
+      - '**.gif'
+      - '**.svg'
   schedule:
     - cron: '0 7 * * *'   # nightly full integration suite (self-hosted runners, free)
 
@@ -27,11 +45,11 @@ jobs:
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
           go-version-file: 'go.mod'
-          cache: false
+          cache: true
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '20'
-          cache: ''
+          cache: 'npm'
           cache-dependency-path: web/ebs-dashboard/package-lock.json
 
       - name: Go vet
@@ -70,7 +88,7 @@ jobs:
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
           go-version-file: 'go.mod'
-          cache: false
+          cache: true
       # Tree-wide gate (the EOS-342 analog): every package must pass under -short.
       # This catches the goroutine-leak / hang class of regression that the
       # per-PR build job skips for speed.
@@ -96,7 +114,7 @@ jobs:
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
           go-version-file: 'go.mod'
-          cache: false
+          cache: true
       - name: Install govulncheck
         run: go install golang.org/x/vuln/cmd/govulncheck@latest
       - name: govulncheck ./...
@@ -111,7 +129,7 @@ jobs:
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
           go-version-file: 'go.mod'
-          cache: false
+          cache: true
 
       - name: Install gosec
         run: go install github.com/securego/gosec/v2/cmd/gosec@latest
@@ -139,6 +157,6 @@ jobs:
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
           go-version-file: 'go.mod'
-          cache: false
+          cache: true
       - name: Full test suite
         run: go test ./... -count=1 -timeout 900s -p 4
