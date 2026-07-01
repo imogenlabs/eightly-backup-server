@@ -14,14 +14,11 @@ name: Evidence binder
 # land independently.
 
 on:
+  # The evidence binder is a RELEASE artifact, not a per-push gate — rebuild it
+  # on a v* release tag (and on demand), not on every push to main (EBS-137).
   push:
-    branches: [main]
-    paths:
-      - 'compliance/**'
-      - 'go.mod'
-      - 'go.sum'
-      - 'web/ebs-dashboard/package-lock.json'
-      - '.github/workflows/evidence-binder.yml'
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       reason:

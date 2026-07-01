@@ -1,8 +1,8 @@
 name: Code Coverage
 
 on:
-  push:
-    branches: [main]
+  # PR-only (EBS-137) — coverage is a per-change report, and dropping the
+  # push:main run keeps load off the slow self-hosted runners.
   pull_request:
     branches: [main, dev]
 
