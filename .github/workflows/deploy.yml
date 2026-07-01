@@ -83,10 +83,14 @@ jobs:
 
       - name: Install cloudflared
         run: |
-          # Self-hosted runners are persistent — only fetch/install if missing.
+          # Self-hosted runners are persistent + run as `runner` with NO
+          # passwordless sudo, so install the standalone binary to a user path
+          # (not the .deb via dpkg). Same pattern as security-audit.yml.
           if ! command -v cloudflared >/dev/null 2>&1; then
-            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
-            sudo dpkg -i cloudflared.deb
+            mkdir -p "$HOME/.local/bin"
+            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o "$HOME/.local/bin/cloudflared"
+            chmod +x "$HOME/.local/bin/cloudflared"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           fi
 
       - name: Setup SSH
@@ -149,10 +153,14 @@ jobs:
 
       - name: Install cloudflared
         run: |
-          # Self-hosted runners are persistent — only fetch/install if missing.
+          # Self-hosted runners are persistent + run as `runner` with NO
+          # passwordless sudo, so install the standalone binary to a user path
+          # (not the .deb via dpkg). Same pattern as security-audit.yml.
           if ! command -v cloudflared >/dev/null 2>&1; then
-            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
-            sudo dpkg -i cloudflared.deb
+            mkdir -p "$HOME/.local/bin"
+            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o "$HOME/.local/bin/cloudflared"
+            chmod +x "$HOME/.local/bin/cloudflared"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           fi
 
       - name: Setup SSH
