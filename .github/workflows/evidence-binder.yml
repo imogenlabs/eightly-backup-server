@@ -53,6 +53,13 @@ jobs:
           go-version-file: 'go.mod'
           cache: false
 
+      # build-binder.sh shells out to `node` twice (render-binder-index.cjs,
+      # render-attestation.cjs). Pin it explicitly rather than relying on a
+      # node that happens to be preinstalled on the runner.
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '20'
+
       - name: Check for Phase-7 binder scripts
         id: binder
         run: |

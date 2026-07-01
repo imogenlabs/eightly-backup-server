@@ -54,9 +54,10 @@ node compliance/render-attestation.cjs "${DIST}" > "${DIST}/attestation.json"
 echo "  Computing manifest..."
 ( cd "${DIST}" && find . -type f -not -name manifest.sha256 -print0 | sort -z | xargs -0 shasum -a 256 > manifest.sha256 )
 
-# 7. Zip.
+# 7. Zip. Use Python's stdlib zipper (present on every runner) rather than the
+# `zip` binary, which isn't installed on the self-hosted runners (was exit 127).
 echo "  Zipping..."
-( cd compliance/dist && rm -f "${ID}.zip" && zip -qr "${ID}.zip" "${ID}" )
+( cd compliance/dist && rm -f "${ID}.zip" && python3 -m zipfile -c "${ID}.zip" "${ID}" )
 
 echo ""
 echo "Binder built: compliance/dist/${ID}.zip"

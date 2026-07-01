@@ -24,7 +24,7 @@ concurrency:
 jobs:
   build:
     name: Build Artifacts
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
@@ -62,7 +62,7 @@ jobs:
     name: Deploy to Dev
     needs: build
     if: github.ref == 'refs/heads/dev' || (github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'dev')
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     environment: dev
     steps:
       - name: Download artifacts
@@ -72,8 +72,11 @@ jobs:
 
       - name: Install cloudflared
         run: |
-          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
-          sudo dpkg -i cloudflared.deb
+          # Self-hosted runners are persistent — only fetch/install if missing.
+          if ! command -v cloudflared >/dev/null 2>&1; then
+            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
+            sudo dpkg -i cloudflared.deb
+          fi
 
       - name: Setup SSH
         run: |
@@ -118,7 +121,7 @@ jobs:
     name: Deploy to Prod
     needs: build
     if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'prod')
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     environment: production
     steps:
       - name: Download artifacts
@@ -128,8 +131,11 @@ jobs:
 
       - name: Install cloudflared
         run: |
-          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
-          sudo dpkg -i cloudflared.deb
+          # Self-hosted runners are persistent — only fetch/install if missing.
+          if ! command -v cloudflared >/dev/null 2>&1; then
+            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
+            sudo dpkg -i cloudflared.deb
+          fi
 
       - name: Setup SSH
         run: |
