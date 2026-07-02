@@ -6,13 +6,13 @@ cadence that backs the supply-chain claims in the framework binders.
 
 | Activity | Cadence | Mechanism | SLA |
 |----------|---------|-----------|-----|
-| Reachable-vuln scan | Every PR + nightly | `govulncheck ./...` (CI gate, build-failing) | Critical/High: patch before merge |
+| Reachable-vuln scan | Every PR + every push to `main`/`dev` | `govulncheck ./...` (ci.yml gate, build-failing) | Critical/High: patch before merge |
 | Go module updates | Weekly | `go get -u ./... && go mod tidy`, reviewed | Routine: 7 days; security: 48h |
 | Base image digests | Monthly + on advisory | Re-pin `FROM …@sha256:` in `Dockerfile` | Security: 72h |
 | SBOM regeneration | Every release + on dep change | `bash compliance/sbom.sh` | n/a |
 | License gate | Every PR (with SBOM) | `collect-evidence.sh` → `Non-permissive (review)` must be 0 | Block on any REVIEW |
 | CI action SHAs | On action release / advisory | Re-pin `uses: …@<sha>` | Security: 72h |
-| Evidence binder rebuild | Nightly + every release | `bash compliance/build-binder.sh` | n/a |
+| Evidence binder rebuild | Every release (`v*` tag) + on demand | `bash compliance/build-binder.sh` (evidence-binder.yml: tag + `workflow_dispatch`, EBS-137) | n/a |
 
 **Current snapshot** (regenerate with `collect-evidence.sh`):
 - govulncheck: **0 reachable** vulnerabilities (18 in required modules, none called).
