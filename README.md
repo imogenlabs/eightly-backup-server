@@ -184,6 +184,20 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "-X main.buildVersion=v0
 cd web/ebs-dashboard && npm install && npm run build
 ```
 
+## Deploying (maintainers)
+
+CI/CD runs on self-hosted runners (`.github/workflows/`). The deploy triggers are
+deliberate — **a merge to `main` deploys nothing**:
+
+| Target | How to deploy |
+|--------|---------------|
+| **dev** (`backup-dev.eight.ly`) | Push to the `dev` branch (auto; skipped for docs-only changes) |
+| **prod** (`backup.eight.ly`) | Push a `v*` tag, **or** Actions → **Deploy EBS** → Run workflow → `target=prod` |
+
+A `v*` tag also runs `release.yml` (publishes the GHCR image + `.deb` to a GitHub
+Release). Prod deploys are intentionally decoupled from `main` so a routine merge
+can never touch production. (Set under EBS-137.)
+
 ## Tech Stack
 
 | Layer | Technology |
