@@ -207,11 +207,11 @@ can never touch production. (Set under EBS-137.)
 | Auth | HMAC-SHA256 signed cookies (revocable), bcrypt user store, per-endpoint RBAC (default-deny), CSRF + login throttling |
 | Database | SQLite (WAL mode) |
 | Shell | WebSocket PTY with xterm.js (admin only) |
-| Themes | 13 themes (Obsidian default) |
+| Themes | 14 themes (Obsidian default) |
 
 ## Architecture
 
-108 Go files, ~17,900 lines, 300+ test functions; `go test -short ./...` green tree-wide.
+155 Go files, ~26,600 lines, 450+ test functions; `go test -short ./...` green tree-wide.
 
 ```
 cmd/eightly-backup/main.go     — entry point, HTTP mux, security-header + auth middleware
@@ -240,7 +240,7 @@ EBS integrates natively with Eight.ly OS:
 ## Frontend
 
 - 16 pages
-- 13 themes with per-theme Google Fonts typography
+- 14 themes with per-theme Google Fonts typography
 - Skeleton loading on all pages
 - WelcomePage, LoginModal, SetupScreen
 - iconsax-react icons (EOS sidebar pattern)
