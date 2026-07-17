@@ -19,6 +19,7 @@ const Certificates = lazy(() => import('./pages/Configuration/Certificates'));
 const Notifications = lazy(() => import('./pages/Configuration/Notifications'));
 const Shell = lazy(() => import('./pages/Administration/Shell'));
 const StorageDisks = lazy(() => import('./pages/Administration/StorageDisks'));
+const DatastoreList = lazy(() => import('./pages/Datastore/DatastoreList'));
 const AddDatastore = lazy(() => import('./pages/Datastore/AddDatastore'));
 const DatastoreDetail = lazy(() => import('./pages/Datastore/DatastoreDetail'));
 
@@ -76,6 +77,7 @@ export default function App() {
                 <Route path="configuration/notifications" element={<Notifications />} />
                 <Route path="administration/shell" element={<Shell />} />
                 <Route path="administration/storage-disks" element={<StorageDisks />} />
+                <Route path="datastore" element={<DatastoreList />} />
                 <Route path="datastore/add" element={<AddDatastore />} />
                 <Route path="datastore/:name" element={<DatastoreDetail />} />
               </Route>

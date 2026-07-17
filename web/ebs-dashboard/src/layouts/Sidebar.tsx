@@ -64,6 +64,7 @@ const navTree: NavItem[] = [
     label: 'Datastore',
     icon: ix(Box1, '#ff8c1a'),
     children: [
+      { to: '/datastore', label: 'All Datastores', icon: ix(Box1, '#ff8c1a') },
       { to: '/datastore/add', label: 'Add Datastore', icon: ix(AddSquare, '#4ade80') },
     ],
   },
@@ -254,6 +255,7 @@ function TreeItem({
   return (
     <NavLink
       to={item.to}
+      end={item.to === '/datastore'}
       style={({ isActive }) => ({
         backgroundColor: 'transparent',
         color: isActive ? 'var(--color-text, var(--foreground))' : 'var(--color-textMuted, var(--muted-foreground))',
