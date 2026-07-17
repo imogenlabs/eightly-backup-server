@@ -37,7 +37,7 @@ bash compliance/test-binder-reproducibility.sh # 4. prove reproducibility
 
 `collect-evidence.sh` runs static evidence (greps, Dockerfile/systemd directives,
 `go vet`, `govulncheck`, SBOM/license parse) unconditionally. Set
-`EVIDENCE_HOST=https://ebs-dev.eight.ly` to additionally capture live header /
+`EVIDENCE_HOST=https://backup-dev.eight.ly` to additionally capture live header /
 route-gating probes; without it those degrade gracefully to a "skipped" note.
 
 ## Headline gates (this run)

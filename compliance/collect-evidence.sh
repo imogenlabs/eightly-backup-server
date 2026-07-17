@@ -20,7 +20,7 @@ OUT="${OUT:-compliance/evidence}"
 mkdir -p "$OUT"
 TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 HEAD=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
-HOST="${EVIDENCE_HOST:-}"   # e.g. https://ebs-dev.eight.ly — empty = skip live probes
+HOST="${EVIDENCE_HOST:-}"   # e.g. https://backup-dev.eight.ly — empty = skip live probes
 
 export GOCACHE="${GOCACHE:-/Volumes/Data/.gocache}"
 export TMPDIR="${TMPDIR:-/Volumes/Data/tmp}"
@@ -202,7 +202,7 @@ if [ -n "$HOST" ]; then
     done
   } > "$OUT/LIVE-route-gating.txt"
 else
-  { hdr "LIVE probes"; echo "(EVIDENCE_HOST not set — live-host evidence skipped; set EVIDENCE_HOST=https://ebs-dev.eight.ly to capture)"; } > "$OUT/LIVE-skipped.txt"
+  { hdr "LIVE probes"; echo "(EVIDENCE_HOST not set — live-host evidence skipped; set EVIDENCE_HOST=https://backup-dev.eight.ly to capture)"; } > "$OUT/LIVE-skipped.txt"
 fi
 
 echo "Evidence collected to $OUT/ ($(ls "$OUT" | wc -l | tr -d ' ') files) at $TS ($HEAD)"
