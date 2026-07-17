@@ -44,6 +44,14 @@ func (m *Manager) ConsumeEnrollToken(plaintext, agent string, now time.Time) (us
 	if !strings.HasPrefix(plaintext, EnrollTokenPrefix) {
 		return "", false
 	}
+	// Consuming is a read-modify-write spanning two separately-locked store
+	// calls (List, then Update), so the store's own lock cannot make it atomic.
+	// Serialize the whole check-and-set here or concurrent enrollments can each
+	// observe Used==false and mint an agent token from one single-use token
+	// (EBS-147). This is the only place that sets Used.
+	m.enrollMu.Lock()
+	defer m.enrollMu.Unlock()
+
 	want := HashToken(plaintext)
 	for _, t := range m.EnrollTokens.List() {
 		if t.SecretHash == "" || t.Used {

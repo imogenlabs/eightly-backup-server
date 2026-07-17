@@ -294,6 +294,12 @@ type Manager struct {
 	APITokens      *Store[APIToken]
 	EnrollTokens   *Store[EnrollToken]
 	Permissions    *Store[Permission]
+
+	// enrollMu serializes ConsumeEnrollToken. The store's own RWMutex is not
+	// enough: consuming is a read-modify-write across two separately-locked
+	// calls (List then Update), so without this two concurrent enrollments can
+	// both see Used==false and both consume a single-use token (EBS-147).
+	enrollMu sync.Mutex
 }
 
 func NewManager() (*Manager, error) {

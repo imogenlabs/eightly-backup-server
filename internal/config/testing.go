@@ -12,12 +12,20 @@ func NewTestManager(dir string) *Manager {
 	notif := &Store[Notification]{filePath: filepath.Join(dir, "notifications.json")}
 	notif.load()
 	tokens := &Store[APIToken]{filePath: filepath.Join(dir, "api-tokens.json")}
-	enrolltokens := &Store[EnrollToken]{filePath: filepath.Join(dir, "enroll-tokens.json")}
 	tokens.load()
+	enrolltokens := &Store[EnrollToken]{filePath: filepath.Join(dir, "enroll-tokens.json")}
+	// enrolltokens.load() was missing: items stayed nil, which ranges fine but
+	// makes the first save() write `null` instead of `[]` (EBS-147).
+	enrolltokens.load()
+	// S3Targets was left nil entirely, so any handler test touching it
+	// nil-dereferenced.
+	s3 := &Store[S3Target]{filePath: filepath.Join(dir, "s3-targets.json")}
+	s3.load()
 	perms := &Store[Permission]{filePath: filepath.Join(dir, "permissions.json")}
 	perms.load()
 	return &Manager{
 		Remotes:        remotes,
+		S3Targets:      s3,
 		TrafficControl: tc,
 		Notifications:  notif,
 		APITokens:      tokens,
