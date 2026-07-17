@@ -17,9 +17,22 @@ permissions:
   contents: write
   packages: write
 
+# Runs on the self-hosted pool. ubuntu-latest is billing-dead for this org —
+# jobs there are refused before their first step (the same failure EBS-137 hit
+# on deploy.yml). Since release.yml is the only producer of the GHCR image, the
+# .deb, the agent binaries and the GitHub Release, a v* tag was deploying prod
+# while publishing nothing, and every install path in the README pointed at
+# artifacts that were never built (EBS-143).
+#
+# The image is a separate job on purpose. It is the only part needing a working
+# Docker daemon, so isolating it means a Docker problem costs us the image and
+# not the .deb, the agent binaries or the Release. They share no artifacts (the
+# Dockerfile builds the frontend in its own stage), so they also run in parallel.
+
 jobs:
   release:
-    runs-on: ubuntu-latest
+    name: Binaries, .deb and GitHub Release
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
@@ -44,27 +57,11 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
             go build -ldflags "-s -w -X main.buildVersion=${{ steps.ver.outputs.version }}" \
             -o eightly-backup ./cmd/eightly-backup/
-      - name: Log in to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Build and push image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          push: true
-          build-args: VERSION=${{ steps.ver.outputs.version }}
-          tags: |
-            ghcr.io/imogenlabs/eightly-backup-server:${{ steps.ver.outputs.version }}
-            ghcr.io/imogenlabs/eightly-backup-server:latest
       - name: Build .deb (nfpm)
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
+          # No sudo on the runners (EBS-138); go install lands in GOPATH/bin.
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
           export VERSION="${VERSION#v}"   # deb versions are numeric, drop leading v
           "$(go env GOPATH)/bin/nfpm" pkg --packager deb --config nfpm.yaml \
@@ -91,3 +88,44 @@ jobs:
             eightly-backup
             eightly-backup_*.deb
             dist/ebs-agent-*
+
+  image:
+    name: GHCR image
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Resolve version
+        id: ver
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: echo "version=${GITHUB_REF_NAME:-$INPUT_TAG}" >> "$GITHUB_OUTPUT"
+      - name: Check the Docker daemon
+        # Fail here, loudly and early, rather than minutes into a build.
+        # `docker --version` and `docker buildx version` both answer without a
+        # daemon, so neither is a usable check — `docker info` talks to it.
+        run: |
+          if ! command -v docker >/dev/null 2>&1; then
+            echo "::error::docker is not installed on this runner; the GHCR image cannot be built here."
+            exit 1
+          fi
+          if ! docker info --format 'server={{.ServerVersion}} storage={{.Driver}}' 2>&1; then
+            echo "::error::docker is installed but the daemon is unreachable (is the runner user in the docker group?). The GHCR image cannot be built here."
+            exit 1
+          fi
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build and push image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: true
+          build-args: VERSION=${{ steps.ver.outputs.version }}
+          tags: |
+            ghcr.io/imogenlabs/eightly-backup-server:${{ steps.ver.outputs.version }}
+            ghcr.io/imogenlabs/eightly-backup-server:latest
