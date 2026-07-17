@@ -9,6 +9,18 @@ export default function Shell() {
   const [error, setError] = useState('');
   const xtermRef = useRef<any>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  // EBS-153: hold the ResizeObserver so it can actually be disconnected.
+  // connect() is async, so the cleanup closure it returned was a Promise that
+  // React never invoked — every Reconnect leaked another observer.
+  const roRef = useRef<ResizeObserver | null>(null);
+
+  // Read a theme token as a concrete colour. xterm renders to a canvas and
+  // cannot use `var(--x)`, so the values are resolved from the CSS variables
+  // the theme sets (EBS-153, replacing the hardcoded #0f0f0f/#ff8c1a).
+  const token = (name: string, fallback: string) => {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return v || fallback;
+  };
 
   const connect = async () => {
     setError('');
@@ -21,16 +33,19 @@ export default function Shell() {
     if (xtermRef.current) {
       xtermRef.current.dispose();
     }
+    // Disconnect any observer from a prior connect before making a new one.
+    roRef.current?.disconnect();
 
+    const bg = token('--card', '#0f0f0f');
     const term = new Terminal({
       cursorBlink: true,
       fontSize: 14,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
       theme: {
-        background: '#0f0f0f',
-        foreground: '#e0e0e0',
-        cursor: '#ff8c1a',
-        selectionBackground: '#ff8c1a44',
+        background: bg,
+        foreground: token('--card-foreground', '#e0e0e0'),
+        cursor: token('--primary', '#ff8c1a'),
+        selectionBackground: token('--primary', '#ff8c1a') + '44',
       },
     });
 
@@ -79,17 +94,13 @@ export default function Shell() {
 
     const resizeObserver = new ResizeObserver(() => fitAddon.fit());
     resizeObserver.observe(termRef.current);
-
-    return () => {
-      resizeObserver.disconnect();
-      ws.close();
-      term.dispose();
-    };
+    roRef.current = resizeObserver;
   };
 
   useEffect(() => {
     connect();
     return () => {
+      roRef.current?.disconnect();
       if (wsRef.current) wsRef.current.close();
       if (xtermRef.current) xtermRef.current.dispose();
     };
@@ -121,8 +132,8 @@ export default function Shell() {
           )}
           <div
             ref={termRef}
-            className="w-full"
-            style={{ height: 'calc(100vh - 220px)', minHeight: '400px', background: '#0f0f0f' }}
+            className="w-full bg-card"
+            style={{ height: 'calc(100vh - 220px)', minHeight: '400px' }}
           />
         </CardContent>
       </Card>

@@ -1,14 +1,20 @@
-import { useTheme } from "next-themes"
 import { Toaster as Sonner } from "sonner"
+import { useTheme } from "@/contexts/ThemeContext"
 
 type ToasterProps = React.ComponentProps<typeof Sonner>
 
+// EBS-153: this used to import useTheme from next-themes, which is never
+// provided anywhere in the app, so the Toaster was pinned to theme="system"
+// and ignored the real theme. It now reads ThemeContext, and next-themes is
+// dropped as a dependency.
 const Toaster = ({ ...props }: ToasterProps) => {
-  const { theme = "system" } = useTheme()
+  const { themeConfig } = useTheme()
+  const mode: ToasterProps["theme"] =
+    themeConfig?.category === "light" ? "light" : "dark"
 
   return (
     <Sonner
-      theme={theme as ToasterProps["theme"]}
+      theme={mode}
       className="toaster group"
       toastOptions={{
         classNames: {
