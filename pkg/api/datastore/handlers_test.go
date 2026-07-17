@@ -119,7 +119,9 @@ func TestDatastores_Create(t *testing.T) {
 // The real, path-bearing error is logged server-side instead.
 //
 // SABOTAGE CHECK: revert store.go's MkdirAll branch to
-//   return nil, fmt.Errorf("cannot create directory %s: %w", path, err)
+//
+//	return nil, fmt.Errorf("cannot create directory %s: %w", path, err)
+//
 // and this test goes RED (the response then contains the temp path + "not a
 // directory"). Green only on the sanitized fix.
 func TestDatastores_CreateMkdirError_NoPathDisclosure(t *testing.T) {
@@ -643,4 +645,81 @@ func TestDatastores_SubResource_OwnershipIsolation(t *testing.T) {
 				rec.Code, rec.Body.String())
 		}
 	})
+}
+
+// EBS-148. Comment was a plain string, so a body that only set removable
+// decoded Comment as "" and UpdateComment silently blanked it. A user toggling
+// the removable-disk switch lost their comment with no indication.
+//
+// SABOTAGE: change Comment back to `string` in handleOptions -> RED.
+func TestDatastores_OptionsPut_RemovableOnlyKeepsComment(t *testing.T) {
+	_, mux, dir := setup(t)
+
+	body, _ := json.Marshal(map[string]string{
+		"name": "keepcomment", "path": filepath.Join(dir, "keepcomment"), "comment": "important note",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/datastores", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create failed: %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Toggle removable ONLY. The comment must survive.
+	upd, _ := json.Marshal(map[string]bool{"removable": true})
+	req = httptest.NewRequest(http.MethodPut, "/api/datastores/keepcomment/options", bytes.NewReader(upd))
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put options failed: %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var c ds.Config
+	json.Unmarshal(decode(t, rec).Data, &c)
+	if c.Comment != "important note" {
+		t.Fatalf("removable-only PUT blanked the comment: got %q, want %q", c.Comment, "important note")
+	}
+	if !c.Removable {
+		t.Fatal("removable was not applied")
+	}
+}
+
+// The mirror case: a comment-only PUT must not reset removable.
+func TestDatastores_OptionsPut_CommentOnlyKeepsRemovable(t *testing.T) {
+	_, mux, dir := setup(t)
+
+	body, _ := json.Marshal(map[string]string{
+		"name": "keepremovable", "path": filepath.Join(dir, "keepremovable"),
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/datastores", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create failed: %d: %s", rec.Code, rec.Body.String())
+	}
+
+	upd, _ := json.Marshal(map[string]bool{"removable": true})
+	req = httptest.NewRequest(http.MethodPut, "/api/datastores/keepremovable/options", bytes.NewReader(upd))
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("set removable failed: %d", rec.Code)
+	}
+
+	upd2, _ := json.Marshal(map[string]string{"comment": "just the comment"})
+	req = httptest.NewRequest(http.MethodPut, "/api/datastores/keepremovable/options", bytes.NewReader(upd2))
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put comment failed: %d", rec.Code)
+	}
+
+	var c ds.Config
+	json.Unmarshal(decode(t, rec).Data, &c)
+	if !c.Removable {
+		t.Fatal("comment-only PUT reset removable")
+	}
+	if c.Comment != "just the comment" {
+		t.Fatalf("comment not applied: %q", c.Comment)
+	}
 }

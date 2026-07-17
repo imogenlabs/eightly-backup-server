@@ -266,25 +266,23 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request, name str
 	case http.MethodGet:
 		writeOK(w, optionsResponse(*c))
 	case http.MethodPut:
+		// Both fields are pointers so an omitted field means "leave it alone".
+		// Comment used to be a plain string, so a body of {"removable":true}
+		// decoded it as "" and silently blanked the user's comment (EBS-148).
 		var req struct {
-			Comment   string `json:"comment"`
-			Removable *bool  `json:"removable"`
+			Comment   *string `json:"comment"`
+			Removable *bool   `json:"removable"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
 			return
 		}
-		updated, err := h.mgr.UpdateComment(name, req.Comment)
+		// One call, one save: chaining two updates could commit the comment and
+		// then fail on removable, leaving the datastore half-updated.
+		updated, err := h.mgr.UpdateOptions(name, req.Comment, req.Removable)
 		if err != nil {
 			apierr.WriteError(w, r, http.StatusBadRequest, "could not update datastore options", err)
 			return
-		}
-		if req.Removable != nil {
-			updated, err = h.mgr.SetRemovable(name, *req.Removable)
-			if err != nil {
-				apierr.WriteError(w, r, http.StatusBadRequest, "could not update datastore options", err)
-				return
-			}
 		}
 		writeOK(w, optionsResponse(*updated))
 	default:

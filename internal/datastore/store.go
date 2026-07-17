@@ -170,6 +170,37 @@ func (m *Manager) Create(name, path, comment, owner string) (*Config, error) {
 	return &c, nil
 }
 
+// UpdateOptions applies the editable datastore options in one operation. Both
+// arguments are optional: nil means "leave this field alone", so a caller can
+// change one without silently clobbering the other (EBS-148).
+//
+// Prefer this over chaining UpdateComment + SetRemovable, which takes the lock
+// and writes the file twice — if the second write fails, the first is already
+// committed and the datastore is left half-updated.
+func (m *Manager) UpdateOptions(name string, comment *string, removable *bool) (*Config, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.stores {
+		if m.stores[i].Name != name {
+			continue
+		}
+		old := m.stores[i]
+		if comment != nil {
+			m.stores[i].Comment = *comment
+		}
+		if removable != nil {
+			m.stores[i].Removable = *removable
+		}
+		if err := m.save(); err != nil {
+			m.stores[i] = old // don't leave memory disagreeing with disk
+			return nil, err
+		}
+		c := m.stores[i]
+		return &c, nil
+	}
+	return nil, fmt.Errorf("datastore '%s' not found", name)
+}
+
 func (m *Manager) UpdateComment(name, comment string) (*Config, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
