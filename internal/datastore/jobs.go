@@ -5,12 +5,51 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"sync"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/platform"
 )
 
 var jobNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
+
+// Schedules are the only cadences the scheduler understands. It is NOT a cron
+// parser: internal/scheduler maps these four names to fixed intervals and
+// treats everything else as daily. Accepting an arbitrary string here meant a
+// job configured with a cron expression like "0 2 * * *" silently ran daily at
+// whatever time it happened to be first launched (EBS-150).
+var Schedules = []string{"hourly", "daily", "weekly", "monthly"}
+
+// ValidSchedule reports whether the scheduler can actually honour s.
+func ValidSchedule(s string) bool {
+	for _, v := range Schedules {
+		if s == v {
+			return true
+		}
+	}
+	return false
+}
+
+// scheduled is implemented by job types that carry a cadence, so JobStore can
+// validate it on write the same way it validates the name.
+type scheduled interface {
+	getSchedule() string
+}
+
+// validateSchedule rejects a cadence the scheduler cannot honour. Jobs already
+// on disk with an unrecognised schedule keep working (the scheduler still falls
+// back to daily, now with a warning) — this only stops new bad values entering.
+func validateSchedule(item any) error {
+	sc, ok := item.(scheduled)
+	if !ok {
+		return nil
+	}
+	if !ValidSchedule(sc.getSchedule()) {
+		return fmt.Errorf("invalid schedule %q: must be one of %s (cron expressions are not supported)",
+			sc.getSchedule(), strings.Join(Schedules, ", "))
+	}
+	return nil
+}
 
 type PruneGCJob struct {
 	Name        string `json:"name"`
@@ -25,7 +64,8 @@ type PruneGCJob struct {
 	NextRun     string `json:"next_run"`
 }
 
-func (j PruneGCJob) getName() string { return j.Name }
+func (j PruneGCJob) getName() string     { return j.Name }
+func (j PruneGCJob) getSchedule() string { return j.Schedule }
 
 type SyncJob struct {
 	Name            string `json:"name"`
@@ -40,7 +80,8 @@ type SyncJob struct {
 	NextRun         string `json:"next_run"`
 }
 
-func (j SyncJob) getName() string { return j.Name }
+func (j SyncJob) getName() string     { return j.Name }
+func (j SyncJob) getSchedule() string { return j.Schedule }
 
 type VerifyJob struct {
 	Name           string `json:"name"`
@@ -51,7 +92,8 @@ type VerifyJob struct {
 	NextRun        string `json:"next_run"`
 }
 
-func (j VerifyJob) getName() string { return j.Name }
+func (j VerifyJob) getName() string     { return j.Name }
+func (j VerifyJob) getSchedule() string { return j.Schedule }
 
 type named interface {
 	getName() string
@@ -109,6 +151,9 @@ func (s *JobStore[T]) Create(item T) (*T, error) {
 	if !jobNameRe.MatchString(name) {
 		return nil, fmt.Errorf("invalid job name: must be alphanumeric with dashes/underscores")
 	}
+	if err := validateSchedule(item); err != nil {
+		return nil, err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -132,6 +177,9 @@ func (s *JobStore[T]) Create(item T) (*T, error) {
 func (s *JobStore[T]) Update(name string, item T) (*T, error) {
 	if item.getName() != name {
 		return nil, fmt.Errorf("job name cannot be changed")
+	}
+	if err := validateSchedule(item); err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

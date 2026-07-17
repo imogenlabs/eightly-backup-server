@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -143,6 +144,14 @@ func advance(schedule string, now time.Time) string {
 	return now.Add(scheduleInterval(schedule)).UTC().Format(time.RFC3339)
 }
 
+// scheduleInterval maps a cadence name to a fixed interval. This is NOT a cron
+// parser and never has been.
+//
+// The API now rejects anything outside ds.Schedules (EBS-150), but jobs written
+// before that check — including ones configured with a cron expression — are
+// still on disk. They keep running daily rather than not at all, but the
+// fallback is no longer silent: an operator who set "0 2 * * *" and wondered why
+// it ran at some unrelated hour previously had nothing to go on.
 func scheduleInterval(schedule string) time.Duration {
 	switch schedule {
 	case "hourly":
@@ -151,9 +160,30 @@ func scheduleInterval(schedule string) time.Duration {
 		return 7 * 24 * time.Hour
 	case "monthly":
 		return 30 * 24 * time.Hour
-	default: // daily and anything unrecognized
+	case "daily", "":
+		return 24 * time.Hour
+	default:
+		warnUnknownSchedule(schedule)
 		return 24 * time.Hour
 	}
+}
+
+// warnUnknownSchedule logs each unrecognised cadence once, so a job that fires
+// every tick cannot flood the journal.
+var (
+	warnedSchedulesMu sync.Mutex
+	warnedSchedules   = map[string]bool{}
+)
+
+func warnUnknownSchedule(schedule string) {
+	warnedSchedulesMu.Lock()
+	defer warnedSchedulesMu.Unlock()
+	if warnedSchedules[schedule] {
+		return
+	}
+	warnedSchedules[schedule] = true
+	log.Printf("[scheduler] unrecognised schedule %q — running it daily. EBS does not parse cron; use one of %s",
+		schedule, strings.Join(ds.Schedules, ", "))
 }
 
 // --- runners (mirror the manual "Run now" paths) ---

@@ -436,8 +436,11 @@ func TestDatastores_PruneGC_CRUD(t *testing.T) {
 
 	// POST create job
 	jobBody, _ := json.Marshal(map[string]interface{}{
-		"name":       "daily-prune",
-		"schedule":   "0 2 * * *",
+		"name": "daily-prune",
+		// "daily", not a cron string: EBS does not parse cron, and the API now
+		// rejects anything outside ds.Schedules rather than silently running it
+		// daily anyway (EBS-150). This test previously asserted that bug.
+		"schedule":   "daily",
 		"keep_last":  3,
 		"keep_daily": 7,
 	})
