@@ -35,7 +35,7 @@ func newClient(host string, port int, token, pinned string, allowPrivate bool) *
 	// Genuine TOFU pinning: enforce a configured pin (mismatch fatal), validate
 	// against the trust store when unpinned, or capture-and-pin a self-signed
 	// cert on first contact and enforce it thereafter.
-	tlsCfg, _ := tlspin.New(pinned, func(fp string) error {
+	tlsCfg, _ := tlspin.New(pinned, host, func(fp string) error {
 		c.Fingerprint = fp
 		return nil
 	})

@@ -60,7 +60,7 @@ func NewClient(host string, port int, token, pinned string, rateBytesPerSec int6
 	// on a self-signed first contact the leaf fingerprint is captured and pinned
 	// for the rest of this client's lifetime. Callers persist c.Fingerprint
 	// durably after the run.
-	tlsCfg, _ := tlspin.New(pinned, func(fp string) error {
+	tlsCfg, _ := tlspin.New(pinned, host, func(fp string) error {
 		c.Fingerprint = fp
 		return nil
 	})

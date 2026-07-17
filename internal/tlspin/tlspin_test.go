@@ -73,7 +73,7 @@ func TestFirstContactCapturesAndPersists(t *testing.T) {
 
 	var mu sync.Mutex
 	var persisted string
-	cfg, observed := New("", func(fp string) error {
+	cfg, observed := New("", "127.0.0.1", func(fp string) error {
 		mu.Lock()
 		defer mu.Unlock()
 		persisted = fp
@@ -103,7 +103,7 @@ func TestChangedCertAfterPinIsRejected(t *testing.T) {
 	// Pin to a DIFFERENT fingerprint to simulate a server whose cert changed
 	// (MITM / re-key) after the pin was recorded.
 	bogus := "0000000000000000000000000000000000000000000000000000000000000000"
-	cfg, _ := New(bogus, func(string) error {
+	cfg, _ := New(bogus, "127.0.0.1", func(string) error {
 		t.Fatal("persist must not be called when a pin is already set")
 		return nil
 	})
@@ -118,7 +118,7 @@ func TestChangedCertAfterPinIsRejected(t *testing.T) {
 func TestMatchingPinIsAccepted(t *testing.T) {
 	srv, fp := newTLSServer(t)
 
-	cfg, _ := New(fp, func(string) error {
+	cfg, _ := New(fp, "127.0.0.1", func(string) error {
 		t.Fatal("persist must not be called when a pin is already set")
 		return nil
 	})
@@ -134,7 +134,7 @@ func TestEnforcedAfterFirstContactWithinSameConfig(t *testing.T) {
 	srv1, _ := newTLSServer(t)
 	srv2, fp2 := newTLSServer(t)
 
-	cfg, _ := New("", func(string) error { return nil })
+	cfg, _ := New("", "127.0.0.1", func(string) error { return nil })
 
 	// First contact against srv1 captures srv1's cert.
 	r1, err := clientFor(cfg).Get(srv1.URL)
@@ -151,6 +151,72 @@ func TestEnforcedAfterFirstContactWithinSameConfig(t *testing.T) {
 	}
 }
 
+// EBS-142. The regression this guards is the whole point of TLS: a certificate
+// that is validly signed by a trusted CA but issued for SOME OTHER NAME must be
+// refused. That is exactly what an attacker intercepting the connection
+// presents — any publicly-trusted certificate for a domain they legitimately
+// own (a Let's Encrypt cert for attacker.com) satisfies chain validation.
+//
+// Two things must hold, and the second is the subtle one:
+//  1. the connection is refused, and
+//  2. the certificate is NOT TOFU-captured. Falling through to capture would
+//     accept the interception AND pin the attacker's certificate for every
+//     later connection, which is worse than the bug it replaced.
+//
+// SABOTAGE: delete the leaf.VerifyHostname block in New (or restore
+// verifyChain's old `DNSName: cfg.ServerName`, which reads "" because net/http
+// clones the config) and this test goes RED.
+func TestTrustStoreCertForWrongHostRejected(t *testing.T) {
+	srv, _ := newTLSServer(t)
+
+	// Trust the server's own cert as a root: the chain therefore validates.
+	// The cert is issued for localhost/127.0.0.1 only (see genCert).
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+
+	// ...but we ask for a completely different host.
+	cfg, _ := New("", "not-the-server.example.com", func(string) error {
+		t.Fatal("a trusted-CA cert issued for the wrong host must be refused, never TOFU-captured")
+		return nil
+	})
+	cfg.RootCAs = pool
+
+	resp, err := clientFor(cfg).Get(srv.URL)
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("a valid certificate issued for a different hostname must be rejected")
+	}
+}
+
+// A self-signed cert whose name does not match must still be TOFU-captured:
+// the wrong-host refusal above must apply ONLY to certs that chain to a trusted
+// CA, or it would break the self-signed-appliance case the package exists for.
+func TestSelfSignedWrongHostStillCaptured(t *testing.T) {
+	srv, want := newTLSServer(t) // self-signed; no RootCAs configured below
+
+	var mu sync.Mutex
+	var persisted string
+	cfg, _ := New("", "not-the-server.example.com", func(fp string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		persisted = fp
+		return nil
+	})
+
+	resp, err := clientFor(cfg).Get(srv.URL)
+	if err != nil {
+		t.Fatalf("self-signed first contact must still TOFU-capture regardless of name: %v", err)
+	}
+	resp.Body.Close()
+
+	mu.Lock()
+	got := persisted
+	mu.Unlock()
+	if got != want {
+		t.Fatalf("persisted fingerprint = %q, want %q", got, want)
+	}
+}
+
 func TestSystemTrustStoreCertAccepted(t *testing.T) {
 	// A cert chaining to a provided RootCAs (acting as the trust store) is
 	// accepted without capture, exercising the genuine-validation path.
@@ -159,7 +225,7 @@ func TestSystemTrustStoreCertAccepted(t *testing.T) {
 	pool.AddCert(srv.Certificate())
 
 	var persistCalled bool
-	cfg, _ := New("", func(string) error { persistCalled = true; return nil })
+	cfg, _ := New("", "127.0.0.1", func(string) error { persistCalled = true; return nil })
 	cfg.RootCAs = pool
 
 	resp, err := clientFor(cfg).Get(srv.URL)
