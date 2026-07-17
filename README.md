@@ -18,13 +18,13 @@
 
 ## What EBS does
 
-Clean-room Go implementation, content-addressed and deduplicating, with its own chunk and index formats.
+Clean-room Go implementation, content-addressed and deduplicating (content-addressed chunk store, fixed/dynamic indexes, retention).
 
 **Core engine**
 
 - **Buzhash content-defined chunking** — deduplicates across snapshots; only changed data is stored
 - **AES-256-GCM encryption at rest** — chunks are encrypted on the server by default with a per-datastore key (random 32-byte master, HKDF-derived sub-keys for chunk encryption and manifest HMAC); fresh nonce per chunk
-- **Zstd compression** — configurable level
+- **Zstd compression** — applied before encryption, so stored chunks are both smaller and opaque
 - **Incremental backups** — already-stored chunks are skipped
 - **Retention policies** — keep_last, hourly, daily, weekly, monthly, yearly, with a visual prune preview
 - **Integrity verification** — every chunk's SHA256 validated against its digest
@@ -51,7 +51,8 @@ Clean-room Go implementation, content-addressed and deduplicating, with its own 
 - System configuration
 
 
-EBS is a clean-room Go implementation, with its own chunk and index formats (content-addressed chunk store, `.fidx`/`.didx` indexes), and licensed AGPLv3.
+EBS is a Go implementation with its own formats (content-addressed chunk store, `.fidx`/`.didx` indexes), and licensed AGPLv3.
+
 
 
 
@@ -239,7 +240,7 @@ EBS integrates natively with Eight.ly OS:
 
 ## Frontend
 
-- 16 pages
+- 13 of the 16 planned pages (Subscription, Tape Backup and the datastore list are not built yet)
 - 14 themes with per-theme Google Fonts typography
 - Skeleton loading on all pages
 - WelcomePage, LoginModal, SetupScreen
