@@ -263,5 +263,16 @@ func (m *Manager) Delete(name string) error {
 		return fmt.Errorf("datastore '%s' not found", name)
 	}
 	m.stores = append(m.stores[:idx], m.stores[idx+1:]...)
-	return m.save()
+	if err := m.save(); err != nil {
+		return err
+	}
+	// Remove the datastore's job files too. A datastore later recreated with the
+	// same name would otherwise inherit these dead jobs — including sync jobs
+	// pointing at another tenant's remote (EBS-149). The config entry is already
+	// gone and persisted, so a cleanup failure here must not fail the delete;
+	// log it and move on.
+	if err := DeleteJobStores(name); err != nil {
+		log.Printf("[datastore] deleted %q but could not remove all its job files: %v", name, err)
+	}
+	return nil
 }

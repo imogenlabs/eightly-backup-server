@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -216,7 +217,19 @@ func (s *JobStore[T]) Delete(name string) error {
 	return s.save()
 }
 
-const jobBasePath = "/var/lib/eightly-backup/"
+const defaultJobBasePath = "/var/lib/eightly-backup/"
+
+// jobBasePath is a var, not a const, so tests can redirect job storage away
+// from /var/lib via SetJobBasePath. Production never changes it.
+var jobBasePath = defaultJobBasePath
+
+// SetJobBasePath overrides where per-datastore job files live and returns a
+// restore function. Test-only; the production path is the default const.
+func SetJobBasePath(dir string) (restore func()) {
+	prev := jobBasePath
+	jobBasePath = dir
+	return func() { jobBasePath = prev }
+}
 
 func PruneGCStorePath(datastoreName string) string {
 	return jobBasePath + datastoreName + "-prune-gc.json"
@@ -228,6 +241,28 @@ func SyncJobStorePath(datastoreName string) string {
 
 func VerifyJobStorePath(datastoreName string) string {
 	return jobBasePath + datastoreName + "-verify-jobs.json"
+}
+
+// DeleteJobStores removes every job file belonging to a datastore. Called when
+// the datastore is deleted, so a later datastore that reuses the name does not
+// silently inherit the dead one's jobs — including sync jobs pointing at
+// someone else's remote (EBS-149).
+//
+// A missing file is not an error (the datastore may have had no jobs of that
+// kind). Any other removal failure is collected and returned so the caller can
+// surface that cleanup was incomplete.
+func DeleteJobStores(datastoreName string) error {
+	var errs []error
+	for _, path := range []string{
+		PruneGCStorePath(datastoreName),
+		SyncJobStorePath(datastoreName),
+		VerifyJobStorePath(datastoreName),
+	} {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // JobManager holds job stores for a specific datastore.
