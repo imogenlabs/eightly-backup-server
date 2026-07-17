@@ -420,3 +420,78 @@ func TestStoreRecoversFromBackupAfterCrash(t *testing.T) {
 		t.Fatalf("expected live path restored after recovery, stat err=%v", err)
 	}
 }
+
+// tempRemoteStore builds a Remote store backed by a throwaway file. Matches the
+// inline &Store[Remote]{filePath: ...} construction used elsewhere in this file
+// (basePath is a const, so NewManager cannot be redirected).
+func tempRemoteStore(t *testing.T) *Store[Remote] {
+	t.Helper()
+	return &Store[Remote]{filePath: filepath.Join(t.TempDir(), "remotes.json")}
+}
+
+// EBS-146. Create validated the name; Update did not. Since the item carries
+// its own name, Update can rename — so it could write a name Create would have
+// refused outright.
+//
+// SABOTAGE: delete the validName check in Update -> RED.
+func TestUpdateRejectsInvalidName(t *testing.T) {
+	s := tempRemoteStore(t)
+	if _, err := s.Create(Remote{Name: "good", Host: "example.com", Port: 8007}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	for _, bad := range []string{"", "-bad", "_bad", "has space", "has/slash", "../evil"} {
+		if _, err := s.Update("good", Remote{Name: bad, Host: "example.com", Port: 8007}); err == nil {
+			t.Fatalf("Update accepted invalid name %q", bad)
+		}
+	}
+
+	// The original must survive every rejected rename.
+	if got := s.Get("good"); got == nil {
+		t.Fatal("original entry was lost by a rejected rename")
+	}
+}
+
+// EBS-146. A rename onto an existing name produced two entries sharing a name,
+// which Get resolves first-match — silently shadowing one of them.
+func TestUpdateRejectsRenameOntoExistingName(t *testing.T) {
+	s := tempRemoteStore(t)
+	// Same host, different ports: Remote.validate() resolves Host via netguard,
+	// so the host must actually resolve. Ports tell the two entries apart.
+	if _, err := s.Create(Remote{Name: "alpha", Host: "example.com", Port: 8001}); err != nil {
+		t.Fatalf("seed alpha: %v", err)
+	}
+	if _, err := s.Create(Remote{Name: "beta", Host: "example.com", Port: 8002}); err != nil {
+		t.Fatalf("seed beta: %v", err)
+	}
+
+	if _, err := s.Update("beta", Remote{Name: "alpha", Host: "example.com", Port: 8002}); err == nil {
+		t.Fatal("Update renamed beta onto the existing name alpha")
+	}
+
+	// Both must still be present and distinct.
+	if len(s.List()) != 2 {
+		t.Fatalf("expected 2 entries after rejected rename, got %d", len(s.List()))
+	}
+	if a := s.Get("alpha"); a == nil || a.Port != 8001 {
+		t.Fatalf("alpha was clobbered: %+v", a)
+	}
+}
+
+// EBS-146. A legitimate rename must still work — the guards above must not
+// over-reject.
+func TestUpdateAllowsLegitimateRename(t *testing.T) {
+	s := tempRemoteStore(t)
+	if _, err := s.Create(Remote{Name: "oldname", Host: "example.com", Port: 8007}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if _, err := s.Update("oldname", Remote{Name: "newname", Host: "example.com", Port: 8007}); err != nil {
+		t.Fatalf("legitimate rename rejected: %v", err)
+	}
+	if s.Get("newname") == nil {
+		t.Fatal("renamed entry not found under its new name")
+	}
+	if s.Get("oldname") != nil {
+		t.Fatal("entry still present under its old name")
+	}
+}

@@ -211,6 +211,14 @@ func (s *Store[T]) Create(item T) (*T, error) {
 }
 
 func (s *Store[T]) Update(name string, item T) (*T, error) {
+	// The incoming item carries its own name, and it need not match the name
+	// being updated — so Update can rename. It must therefore apply the same
+	// name rules Create does, or an item can be renamed to something Create
+	// would have rejected outright (EBS-146).
+	newName := item.getName()
+	if !validName.MatchString(newName) {
+		return nil, fmt.Errorf("invalid name: must start with alphanumeric and contain only alphanumerics, dashes, underscores")
+	}
 	if err := runValidate(item); err != nil {
 		return nil, err
 	}
@@ -227,6 +235,16 @@ func (s *Store[T]) Update(name string, item T) (*T, error) {
 	}
 	if idx < 0 {
 		return nil, fmt.Errorf("'%s' not found", name)
+	}
+
+	// A rename must not collide with another entry. Without this, two items can
+	// share a name and Get silently resolves whichever comes first.
+	if newName != name {
+		for i, existing := range s.items {
+			if i != idx && existing.getName() == newName {
+				return nil, fmt.Errorf("'%s' already exists", newName)
+			}
+		}
 	}
 
 	old := s.items[idx]
@@ -253,8 +271,18 @@ func (s *Store[T]) Delete(name string) error {
 	if idx < 0 {
 		return fmt.Errorf("'%s' not found", name)
 	}
+	// Roll back on save failure, as Create and Update do. Without this, a failed
+	// write leaves the item gone from memory but still on disk, so the store
+	// silently disagrees with its own file until the process restarts (EBS-146).
+	removed := s.items[idx]
 	s.items = append(s.items[:idx], s.items[idx+1:]...)
-	return s.save()
+	if err := s.save(); err != nil {
+		s.items = append(s.items, removed)
+		copy(s.items[idx+1:], s.items[idx:])
+		s.items[idx] = removed
+		return err
+	}
+	return nil
 }
 
 // Manager holds all config stores.
@@ -287,11 +315,11 @@ func NewManager() (*Manager, error) {
 	}
 	tokens, err := newStore[APIToken]("api-tokens.json")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load api-tokens: %w", err)
 	}
 	enrolltokens, err := newStore[EnrollToken]("enroll-tokens.json")
 	if err != nil {
-		return nil, fmt.Errorf("load api-tokens: %w", err)
+		return nil, fmt.Errorf("load enroll-tokens: %w", err)
 	}
 	perms, err := newStore[Permission]("permissions.json")
 	if err != nil {
