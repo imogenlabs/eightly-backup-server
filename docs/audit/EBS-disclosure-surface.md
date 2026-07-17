@@ -71,8 +71,8 @@ auto-indexing takes over.
 | H-1 | Unauthenticated directory listing at `/assets/` and `/.well-known/` | High (info-disclosure) | **Yes** |
 | L-1 | Verbose filesystem error on datastore create (admin-only) | Low | Yes (admin-gated) |
 | L-2 | Per-caller `err.Error()` passthrough on admin config/acl/agents routes | Low / Info | Borderline (admin-gated, fragile) |
-| L-3 | `index.html` has no `robots` / `referrer` meta (appliance is unbranded to bots) | Low / hardening | No |
-| L-4 | `sourcemap: false` is implicit, not pinned | Info / hardening | No |
+| L-3 | `index.html` has no `robots` / `referrer` meta (appliance is unbranded to bots) | Low / hardening | **FIXED** (EBS-129) |
+| L-4 | `sourcemap: false` is implicit, not pinned | Info / hardening | **FIXED** (EBS-129) |
 | — | Source maps in shipped JS | — | **No** (none emitted) |
 | — | Secrets / internal hosts in shipped JS | — | **No** (clean) |
 | — | `Server:` / `X-Powered-By:` banner | — | **No** (none set) |
@@ -197,7 +197,11 @@ server log. Removes the per-call footgun and makes L-1 impossible to reintroduce
 
 ---
 
-### L-3 — `index.html` carries no bot/referrer meta (appliance hygiene)
+### L-3 — `index.html` carries no bot/referrer meta (appliance hygiene) — FIXED
+
+> **Status: fixed under EBS-129.** `web/ebs-dashboard/index.html` now carries
+> `<meta name="robots" content="noindex, nofollow">` and a `referrer: no-referrer`
+> meta. The finding below is retained as the original analysis.
 
 **File:** `web/ebs-dashboard/index.html` → `web/static/index.html`.
 
@@ -218,7 +222,11 @@ CSP and `Referrer-Policy: strict-origin-when-cross-origin`, are already set serv
 
 ---
 
-### L-4 — `sourcemap: false` is implicit, not pinned
+### L-4 — `sourcemap: false` is implicit, not pinned — FIXED
+
+> **Status: fixed under EBS-129.** `sourcemap: false` is now pinned explicitly in
+> `web/ebs-dashboard/vite.config.ts:19`, so it cannot be flipped on unnoticed by a
+> config edit. The finding below is retained as the original analysis.
 
 **File:** `web/ebs-dashboard/vite.config.ts`.
 

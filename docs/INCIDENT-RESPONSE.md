@@ -16,17 +16,38 @@ Phases: **detect → triage → contain → eradicate → recover → post-morte
 |-------|-------|
 | Service unit | `eightly-backup.service` (User/Group `eightly-backup`, non-root) |
 | Binary | `/usr/bin/eightly-backup` |
-| Rollback binary | `/usr/bin/eightly-backup.bak-prewave4` (prior Wave-1..3 build) |
-| Older rollback | `/usr/bin/eightly-backup.bak-pre-ebs68` |
+| Rollback binary | `/usr/bin/eightly-backup.bak-preresid` (the build immediately before the current one) |
+| Older rollbacks | `.bak-pre-ent1fix`, `.bak-prewave4`, `.bak-pre-ebs68` — progressively older; each one *removes* the fixes that came after it |
 | Config dir | `/etc/eightly-backup/` (`users.json`, `auth-secret`) |
 | Data root | `/var/lib/eightly-backup/` (datastores, chunk store) |
 | Logs | systemd journal — `journalctl -u eightly-backup` |
-| Hosts | dev / prod EBS VMs (see CLAUDE.md); deploy is manual scp (GH Actions billing off) |
+| Hosts | dev / prod EBS VMs (see CLAUDE.md) |
+| Deploy | dev = push to `dev`; prod = a `v*` tag or Actions -> "Deploy EBS" -> target=prod. A merge to `main` deploys nothing (EBS-137). |
 
-EBS has **no `/api/audit` endpoint and no `/metrics`** — the journal is the only
-forensic source. See `docs/audit/EBS-detection-gap.md` for what is and isn't
-logged (most blocked attacks are silent — absence of a deny line does **not**
-mean no attempt occurred).
+Two forensic sources, plus one hard limit on both.
+
+1. **The systemd journal** — every `[SECURITY]` event. Volatile: it rotates, and
+   it is on the host an attacker may control.
+2. **The durable audit log** — a hash-chained SQLite table at
+   `/var/lib/eightly-backup/audit.db`, readable by an admin over
+   `GET /api/audit/log` and checkable with `GET /api/audit/verify` (EBS-125).
+
+There is still **no `/metrics`** surface.
+
+**Know what `verify` proves.** The chain is unkeyed SHA-256, so it is
+tamper-*evident*, not non-repudiable. It catches an edited or deleted row in the
+middle of the chain. It does **not** catch truncation from the tip — deleting
+the newest N rows, i.e. exactly the ones an attacker just generated, leaves a
+chain that verifies clean — and anyone who can write the DB can re-chain
+doctored rows, because no secret is involved. A clean `verify` is therefore not
+evidence that nothing happened. Corroborate against the journal and any offbox
+log shipping.
+
+Detection coverage is now 11 emitted / 5 partial / 0 silent
+(`docs/audit/EBS-detection-gap.md`). The blind spots that document once listed
+for RBAC denial, cross-tenant IDOR, forged session, SSRF, path traversal and DoS
+caps were closed by ENT-1 and EBS-121..124. Absence of a deny line is now
+meaningful — but see the truncation caveat above before treating it as proof.
 
 ---
 
@@ -126,11 +147,16 @@ and is also your evidence.
 2. If the binary is suspect, roll back to the last trusted build:
    ```sh
    sudo systemctl stop eightly-backup
-   sudo cp /usr/bin/eightly-backup.bak-prewave4 /usr/bin/eightly-backup
+   sudo cp /usr/bin/eightly-backup.bak-preresid /usr/bin/eightly-backup
    sudo chmod +x /usr/bin/eightly-backup
+   sudo systemctl start eightly-backup
    ```
-   (or `.bak-pre-ebs68` for the pre-EBS-68 build; note this *removes* Wave-4
-   fixes — only do this if the current binary itself is the threat.)
+   `.bak-preresid` is the build immediately before the current one. Older
+   rollbacks exist (`.bak-pre-ent1fix`, `.bak-prewave4`, `.bak-pre-ebs68`) but
+   each one *removes* every fix that landed after it — `.bak-prewave4` drops the
+   whole EBS-120 residual set including the durable audit log. Only roll back at
+   all if the current binary itself is the threat, and go back the minimum
+   distance.
 3. **Purge unauthorized identities:** remove rogue users from
    `/etc/eightly-backup/users.json`, revoke every API token you can't account
    for, and confirm no user's `role` was elevated to `admin`.

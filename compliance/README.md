@@ -55,8 +55,14 @@ using these artifacts.
 
 ## Honest scope note
 
-This binder is the Phase 7 (compliance + supply chain) half. The **Detect** and
-**Respond** functions are thin: EBS prevents and contains well but does not yet ship
-a structured audit-event chain, alerting, or an incident-response runbook — see
-`nist-csf-2.0.md` and `posture.md`. Those are the Phase 5 deliverables and are
-called out as the next investment, not papered over.
+This binder is the Phase 7 (compliance + supply chain) half. The Phase 5
+**Detect** and **Respond** deliverables this note once listed as missing have
+since shipped: a structured hash-chained audit store (`internal/audit`, EBS-125),
+notification-based alerting (`internal/notify` + the stale-backup watchdog), and
+an incident-response runbook (`docs/INCIDENT-RESPONSE.md`).
+
+What is genuinely still thin, and is not papered over: the audit chain is
+unkeyed, so it is tamper-evident rather than non-repudiable (tip truncation
+verifies clean); and there is no correlation/SIEM layer — `DE.AE-02` in
+`nist-csf-2.0.md` remains an explicit Gap delegated to the operator. See
+`posture.md`, which is the current status page.
