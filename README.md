@@ -240,7 +240,7 @@ EBS integrates natively with Eight.ly OS:
 
 ## Frontend
 
-- 13 of the 16 planned pages (Subscription, Tape Backup and the datastore list are not built yet)
+- 14 of the 16 planned pages (only Subscription and Tape Backup are not built yet)
 - 14 themes with per-theme Google Fonts typography
 - Skeleton loading on all pages
 - WelcomePage, LoginModal, SetupScreen
@@ -268,7 +268,7 @@ EBS integrates natively with Eight.ly OS:
 | Repo | Purpose |
 |------|---------|
 | [imogenlabs/eightly](https://github.com/imogenlabs/eightly) | Eight.ly OS — the NAS operating system EBS backs up |
-| [imogenlabs/eightly](https://github.com/imogenlabs/eightly) | Eight.ly Container Edition |
+| [imogenlabs/eightly](https://github.com/imogenlabs/eightly) | Eight.ly Standard |
 | [imogenlabs/eightly-os-mobile](https://github.com/imogenlabs/eightly-os-mobile) | Eight.ly tablet companion app |
 
 ## License

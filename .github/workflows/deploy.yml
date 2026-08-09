@@ -121,6 +121,7 @@ jobs:
           scp -F ~/.ssh/config eightly-backup ebs-dev:/tmp/eightly-backup-new
           scp -F ~/.ssh/config -r web/static/* ebs-dev:/tmp/ebs-static/
           ssh -F ~/.ssh/config ebs-dev "sudo systemctl stop eightly-backup && \
+            { sudo cp -f /usr/bin/eightly-backup /usr/bin/eightly-backup.bak-rollback 2>/dev/null || true; } && \
             sudo cp /tmp/eightly-backup-new /usr/bin/eightly-backup && \
             sudo chmod +x /usr/bin/eightly-backup && \
             sudo rm -rf /usr/share/eightly-backup/web/static/* && \
@@ -193,6 +194,7 @@ jobs:
           scp -F ~/.ssh/config -r web/static/* ebs-prod:/tmp/ebs-static/
           scp -F ~/.ssh/config deploy/eightly-backup.service ebs-prod:/tmp/eightly-backup.service
           ssh -F ~/.ssh/config ebs-prod "sudo systemctl stop eightly-backup || true && \
+            { sudo cp -f /usr/bin/eightly-backup /usr/bin/eightly-backup.bak-rollback 2>/dev/null || true; } && \
             sudo cp /tmp/eightly-backup-new /usr/bin/eightly-backup && \
             sudo chmod +x /usr/bin/eightly-backup && \
             sudo rm -rf /usr/share/eightly-backup/web/static/* && \

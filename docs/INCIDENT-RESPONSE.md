@@ -16,7 +16,7 @@ Phases: **detect → triage → contain → eradicate → recover → post-morte
 |-------|-------|
 | Service unit | `eightly-backup.service` (User/Group `eightly-backup`, non-root) |
 | Binary | `/usr/bin/eightly-backup` |
-| Rollback binary | `/usr/bin/eightly-backup.bak-preresid` (the build immediately before the current one) |
+| Rollback binary | `/usr/bin/eightly-backup.bak-rollback` (auto-snapshotted by every deploy = the immediately-previous build; EBS-173). Dated fallbacks: `.bak-preresid` etc. |
 | Older rollbacks | `.bak-pre-ent1fix`, `.bak-prewave4`, `.bak-pre-ebs68` — progressively older; each one *removes* the fixes that came after it |
 | Config dir | `/etc/eightly-backup/` (`users.json`, `auth-secret`) |
 | Data root | `/var/lib/eightly-backup/` (datastores, chunk store) |
@@ -147,14 +147,21 @@ and is also your evidence.
 2. If the binary is suspect, roll back to the last trusted build:
    ```sh
    sudo systemctl stop eightly-backup
-   sudo cp /usr/bin/eightly-backup.bak-preresid /usr/bin/eightly-backup
+   sudo cp /usr/bin/eightly-backup.bak-rollback /usr/bin/eightly-backup
    sudo chmod +x /usr/bin/eightly-backup
    sudo systemctl start eightly-backup
    ```
-   `.bak-preresid` is the build immediately before the current one. Older
-   rollbacks exist (`.bak-pre-ent1fix`, `.bak-prewave4`, `.bak-pre-ebs68`) but
-   each one *removes* every fix that landed after it — `.bak-prewave4` drops the
-   whole EBS-120 residual set including the durable audit log. Only roll back at
+   `.bak-rollback` is the build **immediately before the current one**,
+   snapshotted automatically by every deploy (EBS-173) — this is your one-step
+   rollback. It exists from the first deploy after EBS-173 onward; if it is
+   absent (older deploys didn't create it), fall back to the dated descriptive
+   snapshots below.
+
+   Older descriptive rollbacks (`.bak-preresid`, `.bak-pre-ent1fix`,
+   `.bak-prewave4`, `.bak-pre-ebs68`, newest→oldest) each *remove* every fix that
+   landed after them — `.bak-preresid` reverts the entire EBS-141 sweep (the TLS
+   fix, enroll-token race, dep-security bumps, etc.); `.bak-prewave4` also drops
+   the EBS-120 residual set including the durable audit log. Only roll back at
    all if the current binary itself is the threat, and go back the minimum
    distance.
 3. **Purge unauthorized identities:** remove rogue users from
