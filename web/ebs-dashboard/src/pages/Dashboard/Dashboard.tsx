@@ -3,28 +3,10 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
 import { SkeletonStats, SkeletonCard, SkeletonTaskSummary } from '@/components/ui/skeletons';
+import UsageBar from '@/components/UsageBar';
+import DatastoreUsageCard from './DatastoreUsageCard';
 import { systemApi, type NodeStatus, type ChunkStats } from '../../services/api';
 import { formatBytes } from '@/lib/utils';
-
-function UsageBar({ percent, label, detail }: { percent: number; label: string; detail: string }) {
-  return (
-    <div className="space-y-1">
-      <div className="flex justify-between text-xs">
-        <span className="text-muted-foreground">{label}</span>
-        <span className="text-foreground">{detail}</span>
-      </div>
-      <div className="h-2 rounded-full bg-secondary overflow-hidden">
-        <div
-          className="h-full rounded-full transition-all"
-          style={{
-            width: `${Math.min(percent, 100)}%`,
-            backgroundColor: percent > 90 ? 'var(--destructive)' : percent > 70 ? 'var(--warning)' : 'var(--primary)',
-          }}
-        />
-      </div>
-    </div>
-  );
-}
 
 function InfoRow({ label, value }: { label: string; value: string }) {
   return (
@@ -107,16 +89,7 @@ export default function Dashboard() {
         )}
 
         {/* Datastore Usage */}
-        {!node ? <SkeletonCard lines={3} /> : (
-        <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="text-sm">Datastore Usage</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <p className="text-sm text-muted-foreground">No datastores configured yet.</p>
-          </CardContent>
-        </Card>
-        )}
+        <DatastoreUsageCard />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
