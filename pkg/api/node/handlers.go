@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"time"
 
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	nodeinfo "github.com/imogenlabs/eightly-backup-server/internal/node"
@@ -126,10 +127,22 @@ func (h *Handler) handleChunkStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var totalChunks, totalChunkBytes, totalManifestBytes int64
+	// The oldest contributing measurement dates the total: a figure is only as
+	// current as its stalest part (EBS-178). Stores still waiting on their first
+	// scan leave measuredAt nil, which the client reads as "counting".
+	var measuredAt *time.Time
+	counted := 0
 	for _, store := range h.dsMgr.List() {
 		st, err := ds.GetStatus(store.Path)
 		if err != nil {
 			continue
+		}
+		if st.ChunkStatsAt == nil {
+			continue
+		}
+		counted++
+		if measuredAt == nil || st.ChunkStatsAt.Before(*measuredAt) {
+			measuredAt = st.ChunkStatsAt
 		}
 		totalChunks += st.ChunkCount
 		totalChunkBytes += st.ChunkBytes
@@ -148,6 +161,8 @@ func (h *Handler) handleChunkStats(w http.ResponseWriter, r *http.Request) {
 		"total_bytes":  totalChunkBytes,
 		"total_human":  formatHumanBytes(uint64(totalChunkBytes)),
 		"dedup_ratio":  dedupRatio,
+		"measured_at":  measuredAt,
+		"measured":     counted > 0,
 	})
 }
 

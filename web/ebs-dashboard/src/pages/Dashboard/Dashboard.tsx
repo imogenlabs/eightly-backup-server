@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
 import { SkeletonStats, SkeletonCard, SkeletonTaskSummary } from '@/components/ui/skeletons';
 import UsageBar from '@/components/UsageBar';
@@ -20,21 +21,34 @@ function InfoRow({ label, value }: { label: string; value: string }) {
 export default function Dashboard() {
   const [node, setNode] = useState<NodeStatus | null>(null);
   const [chunks, setChunks] = useState<ChunkStats | null>(null);
+  const [chunksLoading, setChunksLoading] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
-    const fetchAll = () => {
+    const fetchNode = () => {
       systemApi.nodeStatus()
         .then((res) => { setNode(res.data); setError(''); })
         .catch((err) => setError(err.message));
-      systemApi.chunkStats()
-        .then((res) => setChunks(res.data))
-        .catch(() => {});
     };
-    fetchAll();
-    const interval = setInterval(fetchAll, 5000);
+    fetchNode();
+    const interval = setInterval(fetchNode, 5000);
     return () => clearInterval(interval);
   }, []);
+
+  // Chunk figures come off a periodic count on the server, not a live reading, so
+  // polling them at the live-stats rate only ever asked the same question again
+  // (EBS-178). Once on mount, and whenever someone asks for a newer number.
+  const fetchChunks = useCallback(
+    () => systemApi.chunkStats().then((res) => setChunks(res.data)).catch(() => {}),
+    [],
+  );
+
+  useEffect(() => { void fetchChunks(); }, [fetchChunks]);
+
+  const refreshChunks = useCallback(() => {
+    setChunksLoading(true);
+    void fetchChunks().finally(() => setChunksLoading(false));
+  }, [fetchChunks]);
 
   return (
     <div className="space-y-4">
@@ -94,7 +108,21 @@ export default function Dashboard() {
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* Deduplication */}
-        {!chunks ? <SkeletonCard lines={3} /> : (
+        {!chunks ? <SkeletonCard lines={3} /> : !chunks.measured ? (
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-sm">Deduplication</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <p className="text-xs text-muted-foreground">
+              Counting chunks for the first time. This runs in the background and appears here when it finishes.
+            </p>
+            <Button variant="ghost" size="sm" className="mt-2 h-7 px-2 text-xs" onClick={refreshChunks} disabled={chunksLoading}>
+              {chunksLoading ? 'Checking…' : 'Check again'}
+            </Button>
+          </CardContent>
+        </Card>
+        ) : (
         <Card>
           <CardHeader className="pb-3">
             <CardTitle className="text-sm">Deduplication</CardTitle>
@@ -111,6 +139,14 @@ export default function Dashboard() {
             <div className="flex justify-between py-1.5">
               <span className="text-xs text-muted-foreground">Dedup Ratio</span>
               <span className="text-xs text-foreground font-mono">{chunks.dedup_ratio.toFixed(2)}x</span>
+            </div>
+            <div className="flex items-center justify-between pt-1">
+              <span className="text-[11px] text-muted-foreground">
+                {chunks.measured_at ? `Counted ${new Date(chunks.measured_at).toLocaleString()}` : 'Counted recently'}
+              </span>
+              <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={refreshChunks} disabled={chunksLoading}>
+                {chunksLoading ? 'Refreshing…' : 'Refresh'}
+              </Button>
             </div>
           </CardContent>
         </Card>
