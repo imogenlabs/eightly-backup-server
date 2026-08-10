@@ -103,6 +103,11 @@ export interface ChunkStats {
   total_bytes: number;
   total_human: string;
   dedup_ratio: number;
+  // When the server last counted chunks, and whether it has finished a count at
+  // all (EBS-178). Counting is expensive, so these figures are a measurement
+  // with a date on it, not a live reading.
+  measured_at: string | null;
+  measured: boolean;
 }
 
 export const systemApi = {

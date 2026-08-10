@@ -25,7 +25,11 @@ type Status struct {
 	ChunkBytes   int64    `json:"chunk_bytes"`
 	ChunkHuman   string   `json:"chunk_human"`
 	DedupRatio   float64  `json:"dedup_ratio"`
-	GC           GCStatus `json:"gc_status"`
+	// ChunkStatsAt is when the chunk figures above were measured; nil means no
+	// scan has finished yet, and the chunk figures are not yet meaningful
+	// (EBS-178). Disk usage and backup counts are always current.
+	ChunkStatsAt *time.Time `json:"chunk_stats_at"`
+	GC           GCStatus   `json:"gc_status"`
 }
 
 func GetStatus(datastorePath string) (*Status, error) {
@@ -45,12 +49,18 @@ func GetStatus(datastorePath string) (*Status, error) {
 
 	backupCount := countBackupFiles(datastorePath)
 
-	chunkCount, chunkBytes := scanChunkStats(datastorePath)
+	chunks := chunkCache.get(datastorePath)
 
 	totalBackupSize := sumManifestSizes(datastorePath)
 	dedupRatio := 1.0
-	if chunkBytes > 0 {
-		dedupRatio = float64(totalBackupSize) / float64(chunkBytes)
+	if chunks.bytes > 0 {
+		dedupRatio = float64(totalBackupSize) / float64(chunks.bytes)
+	}
+
+	var chunkStatsAt *time.Time
+	if chunks.computed {
+		at := chunks.at
+		chunkStatsAt = &at
 	}
 
 	return &Status{
@@ -59,10 +69,11 @@ func GetStatus(datastorePath string) (*Status, error) {
 		Available:    available,
 		UsagePercent: usagePct,
 		BackupCount:  backupCount,
-		ChunkCount:   chunkCount,
-		ChunkBytes:   chunkBytes,
-		ChunkHuman:   formatBytes(uint64(chunkBytes)),
+		ChunkCount:   chunks.count,
+		ChunkBytes:   chunks.bytes,
+		ChunkHuman:   formatBytes(uint64(chunks.bytes)),
 		DedupRatio:   dedupRatio,
+		ChunkStatsAt: chunkStatsAt,
 		GC: GCStatus{
 			LastGCTime:  nil,
 			DedupFactor: dedupRatio,
