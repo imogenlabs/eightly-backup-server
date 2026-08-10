@@ -9,7 +9,10 @@ import (
 type BackupGroup struct {
 	BackupType string    `json:"backup_type"`
 	BackupID   string    `json:"backup_id"`
-	LastBackup time.Time `json:"last_backup"`
+	// LastBackup is omitted from JSON when the group has no completed backup
+	// (zero time) so clients render an honest "Never" instead of a formatted
+	// epoch-zero date.
+	LastBackup time.Time `json:"last_backup,omitzero"`
 	Size       int64     `json:"size"`
 	Count      int       `json:"count"`
 	Owner      string    `json:"owner"`
