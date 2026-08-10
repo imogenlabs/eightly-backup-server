@@ -3,8 +3,15 @@
 
 # Base images are pinned by digest (multi-arch index) for reproducible, supply-chain-safe builds.
 # Tags are kept in the comments so dependabot/renovate and humans can read what each digest is.
+#
+# Multi-arch (EOS-1185): the image publishes linux/amd64 AND linux/arm64 so the
+# first arm64 appliances (EOS-1180/EOS-1184) can run EBS from the App Store.
+# Both build stages run natively on the BUILD platform — the dashboard output
+# is arch-independent and the Go compiler cross-compiles via TARGETARCH — so an
+# amd64 runner never compiles under qemu emulation; only the final stage's tiny
+# apk/adduser RUN executes emulated.
 # node:22-alpine
-FROM node:22-alpine@sha256:e58326d0d441090181ac150dc2078d3e2cf6a0d42e809aebba3ef5880935ffdd AS web
+FROM --platform=$BUILDPLATFORM node:22-alpine@sha256:e58326d0d441090181ac150dc2078d3e2cf6a0d42e809aebba3ef5880935ffdd AS web
 WORKDIR /src/web/ebs-dashboard
 COPY web/ebs-dashboard/package*.json ./
 RUN npm ci
@@ -16,13 +23,15 @@ RUN npm run build
 # go.mod requires, `go mod download` fails with "requires go >= X (running Y;
 # GOTOOLCHAIN=local)" instead of self-upgrading. Bump this digest whenever the
 # go.mod toolchain moves (EBS-172; the 1.26.4 pin broke the v0.1.2 image build).
-FROM golang:1.26-alpine@sha256:0178a641fbb4858c5f1b48e34bdaabe0350a330a1b1149aabd498d0699ff5fb2 AS build
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:0178a641fbb4858c5f1b48e34bdaabe0350a330a1b1149aabd498d0699ff5fb2 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ARG VERSION=dev
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags "-s -w -X main.buildVersion=${VERSION}" \
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
+    go build -ldflags "-s -w -X main.buildVersion=${VERSION}" \
     -o /out/eightly-backup ./cmd/eightly-backup/
 
 # alpine:3.20
