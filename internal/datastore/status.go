@@ -3,6 +3,7 @@ package datastore
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,15 +17,15 @@ type GCStatus struct {
 }
 
 type Status struct {
-	Total        uint64   `json:"total"`
-	Used         uint64   `json:"used"`
-	Available    uint64   `json:"available"`
-	UsagePercent float64  `json:"usage_percent"`
-	BackupCount  int      `json:"backup_count"`
-	ChunkCount   int64    `json:"chunk_count"`
-	ChunkBytes   int64    `json:"chunk_bytes"`
-	ChunkHuman   string   `json:"chunk_human"`
-	DedupRatio   float64  `json:"dedup_ratio"`
+	Total        uint64  `json:"total"`
+	Used         uint64  `json:"used"`
+	Available    uint64  `json:"available"`
+	UsagePercent float64 `json:"usage_percent"`
+	BackupCount  int     `json:"backup_count"`
+	ChunkCount   int64   `json:"chunk_count"`
+	ChunkBytes   int64   `json:"chunk_bytes"`
+	ChunkHuman   string  `json:"chunk_human"`
+	DedupRatio   float64 `json:"dedup_ratio"`
 	// ChunkStatsAt is when the chunk figures above were measured; nil means no
 	// scan has finished yet, and the chunk figures are not yet meaningful
 	// (EBS-178). Disk usage and backup counts are always current.
@@ -157,11 +158,21 @@ func formatBytes(b uint64) string {
 
 func countBackupFiles(root string) int {
 	count := 0
+	chunksDir := filepath.Join(root, ".chunks")
 	filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
+			// .chunks holds the deduplicated blobs — 65536 shard directories and
+			// every chunk in the store. Backup indexes never live there, so
+			// descending into it was pure cost: it made a plain status call walk
+			// the entire datastore, which is what kept small boxes pegged even
+			// after the chunk count itself was moved off the request path
+			// (EBS-178).
+			if path == chunksDir {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		name := strings.ToLower(d.Name())
