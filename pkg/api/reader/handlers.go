@@ -73,6 +73,16 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(parts) == 2 {
+		if !validSegment(parts[1]) {
+			logTraversalReject(r, "invalid path segment")
+			writeErr(w, http.StatusBadRequest, "invalid path segment")
+			return
+		}
+		h.handleListGroups(w, cfg.Path, parts[1])
+		return
+	}
+
 	if len(parts) == 3 {
 		if !validSegment(parts[1]) || !validSegment(parts[2]) {
 			logTraversalReject(r, "invalid path segment")
@@ -154,6 +164,23 @@ func withinRoot(root, target string) bool {
 		return false
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// handleListGroups answers GET /api/reader/{store}/{type} with the backup IDs
+// filed under that type: a plain JSON array of strings, which is what the
+// Eight.ly client's ListGroups parses (EOS-2408). It reads one directory and
+// never descends into a group or the chunk store (EBS-178).
+func (h *Handler) handleListGroups(w http.ResponseWriter, storePath, backupType string) {
+	groups := []string{}
+	entries, err := os.ReadDir(filepath.Join(storePath, backupType))
+	if err == nil {
+		for _, e := range entries {
+			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") && validSegment(e.Name()) {
+				groups = append(groups, e.Name())
+			}
+		}
+	}
+	writeOK(w, groups)
 }
 
 func (h *Handler) handleListSnapshots(w http.ResponseWriter, storePath, backupType, backupID string) {
