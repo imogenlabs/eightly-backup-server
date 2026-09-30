@@ -55,6 +55,14 @@ jobs:
       - name: Go vet
         run: go vet ./...
 
+      # EOS-2459: not every self-hosted runner has wget (eightly-ci-5 failed
+      # installs with exit 127), so a workflow that calls it passes or fails by
+      # which machine drew the job.
+      - name: Workflows never download with wget
+        run: python3 scripts/check-no-wget.py
+      - name: That wget gate can actually fire
+        run: python3 scripts/check-no-wget.py --self-test
+
       # Fast unit tests on every PR. The fsync/crypto-heavy integration packages
       # (chunk store, sessions, sync, reader) run in the nightly job below.
       - name: Run unit tests
