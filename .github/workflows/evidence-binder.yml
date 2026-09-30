@@ -83,6 +83,9 @@ jobs:
 
       - name: Upload binder artifact
         if: steps.binder.outputs.present == 'true'
+        # EOS-2457: a convenience copy; the binder itself is committed through
+        # the PR below. A full org artifact quota must not fail a release tag.
+        continue-on-error: true
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: compliance-binder-${{ github.sha }}
