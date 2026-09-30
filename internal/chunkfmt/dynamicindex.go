@@ -1,6 +1,7 @@
 package chunkfmt
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -99,4 +100,28 @@ func ReadDynamicIndex(r io.Reader) (DynamicIndexHeader, []DynamicEntry, error) {
 	}
 
 	return header, entries, nil
+}
+
+// ParseDynamicIndex reads a whole .didx in either layout that exists on disk:
+// the headered form this package writes (EBSDIDX1 magic, then entries), or the
+// bare 40-byte entries an Eight.ly OS box uploads (eightly-os internal/ebsclient
+// buildDynamicIndex, EOS-2453). A headerless file must be an exact multiple of
+// the entry size; anything else is an error, so GC still fails closed on a
+// truncated index.
+func ParseDynamicIndex(data []byte) ([]DynamicEntry, error) {
+	if len(data) >= len(DynamicIndexMagic) && [8]byte(data[:8]) == DynamicIndexMagic {
+		_, entries, err := ReadDynamicIndex(bytes.NewReader(data))
+		return entries, err
+	}
+	if len(data)%dynamicEntrySize != 0 {
+		return nil, fmt.Errorf("didx is neither headered nor whole entries: %d bytes is not a multiple of %d", len(data), dynamicEntrySize)
+	}
+	entries := make([]DynamicEntry, 0, len(data)/dynamicEntrySize)
+	for off := 0; off < len(data); off += dynamicEntrySize {
+		var e DynamicEntry
+		e.EndOffset = binary.LittleEndian.Uint64(data[off : off+8])
+		copy(e.Digest[:], data[off+8:off+dynamicEntrySize])
+		entries = append(entries, e)
+	}
+	return entries, nil
 }
