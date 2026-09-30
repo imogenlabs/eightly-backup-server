@@ -401,8 +401,13 @@ func (h *Handler) handleKnownChunks(w http.ResponseWriter, r *http.Request) {
 				digestSet[fmt.Sprintf("%x", d)] = struct{}{}
 			}
 		} else {
-			_, entries, err := chunkfmt.ReadDynamicIndex(f)
+			// EOS-2453: an OS box's index has no header; ParseDynamicIndex reads both.
+			data, rerr := io.ReadAll(f)
 			f.Close()
+			if rerr != nil {
+				continue
+			}
+			entries, err := chunkfmt.ParseDynamicIndex(data)
 			if err != nil {
 				continue
 			}
