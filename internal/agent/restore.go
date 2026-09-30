@@ -175,7 +175,7 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (*RestoreResu
 		if err != nil {
 			return nil, fmt.Errorf("download index %s: %w", mf.Filename, err)
 		}
-		_, entries, err := chunkfmt.ReadDynamicIndex(bytes.NewReader(didx))
+		entries, err := chunkfmt.ParseDynamicIndex(didx) // EOS-2453: both layouts
 		if err != nil {
 			return nil, fmt.Errorf("parse index %s: %w", mf.Filename, err)
 		}

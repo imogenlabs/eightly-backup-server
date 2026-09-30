@@ -213,7 +213,7 @@ func digestsFromDir(dir string) ([]string, error) {
 				add(d)
 			}
 		case strings.HasSuffix(name, ".didx"):
-			_, entries, err := chunkfmt.ReadDynamicIndex(bytes.NewReader(data))
+			entries, err := chunkfmt.ParseDynamicIndex(data) // EOS-2453: both layouts
 			if err != nil {
 				return nil, fmt.Errorf("parse %s: %w", e.Name(), err)
 			}
