@@ -79,6 +79,14 @@ EBS has two parts: the **server** (stores and dedups your backups) and the
 **agent** (runs on each machine you want to back up). Install the server once,
 then put the agent on every host.
 
+> **Repo status:** the `eightly-backup-server` source repo is currently
+> private (a public release is planned but not yet flipped). The GHCR image
+> below is unaffected — the container registry package is public on its own
+> and pulls today. Everything else on this page that fetches from GitHub
+> (the `.deb` install script, manual binary downloads, and the Homebrew tap
+> formula) resolves to a 404 for anonymous users until the repo goes public.
+> Use Docker in the meantime.
+
 ### Server
 
 #### Docker (recommended)
@@ -267,8 +275,7 @@ EBS integrates natively with Eight.ly OS:
 
 | Repo | Purpose |
 |------|---------|
-| [imogenlabs/eightly](https://github.com/imogenlabs/eightly) | Eight.ly OS — the NAS operating system EBS backs up |
-| [imogenlabs/eightly](https://github.com/imogenlabs/eightly) | Eight.ly Standard |
+| [imogenlabs/eightly](https://github.com/imogenlabs/eightly) | Eight.ly OS — the NAS operating system EBS backs up (same repo also ships the Standard and Professional editions; edition is chosen at build/deploy time) |
 | [imogenlabs/eightly-os-mobile](https://github.com/imogenlabs/eightly-os-mobile) | Eight.ly tablet companion app |
 
 ## License

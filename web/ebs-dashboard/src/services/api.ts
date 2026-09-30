@@ -103,6 +103,11 @@ export interface ChunkStats {
   total_bytes: number;
   total_human: string;
   dedup_ratio: number;
+  // When the server last counted chunks, and whether it has finished a count at
+  // all (EBS-178). Counting is expensive, so these figures are a measurement
+  // with a date on it, not a live reading.
+  measured_at: string | null;
+  measured: boolean;
 }
 
 export const systemApi = {
@@ -112,8 +117,32 @@ export const systemApi = {
   chunkStats: () => request<{ success: boolean; data: ChunkStats }>('/api/node/chunk-stats'),
 };
 
+export interface Datastore {
+  name: string;
+  path: string;
+  owner?: string;
+  comment: string;
+  created_at: string;
+  removable: boolean;
+}
+
+// Mirrors internal/datastore.Status (GET /api/datastores/{name}/status).
+export interface DatastoreStatus {
+  total: number;
+  used: number;
+  available: number;
+  usage_percent: number;
+  backup_count: number;
+  chunk_count: number;
+  chunk_bytes: number;
+  chunk_human: string;
+  dedup_ratio: number;
+}
+
 export const datastoreApi = {
-  list: () => request<{ success: boolean; data: any[] }>('/api/datastores'),
+  list: () => request<{ success: boolean; data: Datastore[] }>('/api/datastores'),
+  status: (name: string) =>
+    request<{ success: boolean; data: DatastoreStatus }>(`/api/datastores/${encodeURIComponent(name)}/status`),
 };
 
 export const taskApi = {

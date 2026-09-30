@@ -6,7 +6,7 @@ import { formatBytes, formatDate } from '@/lib/utils';
 interface BackupGroup {
   backup_type: string;
   backup_id: string;
-  last_backup: string;
+  last_backup?: string;
   size: number;
   count: number;
   owner: string;
@@ -49,7 +49,7 @@ export default function ContentTab({ name }: { name: string }) {
               {content.map((item) => (
                 <tr key={`${item.backup_type}/${item.backup_id}`} className="border-b border-border/50 hover:bg-accent/30">
                   <td className="py-2 px-3 text-foreground font-mono">{item.backup_type}/{item.backup_id}</td>
-                  <td className="py-2 px-3 text-xs text-muted-foreground">{formatDate(item.last_backup)}</td>
+                  <td className="py-2 px-3 text-xs text-muted-foreground">{item.last_backup ? formatDate(item.last_backup) : 'Never'}</td>
                   <td className="py-2 px-3 text-xs text-muted-foreground">{formatBytes(item.size)}</td>
                   <td className="py-2 px-3 text-xs text-muted-foreground">{item.count}</td>
                   <td className="py-2 px-3 text-xs text-muted-foreground">{item.owner}</td>

@@ -75,6 +75,12 @@ jobs:
         working-directory: web/ebs-dashboard
         run: npx tsc --noEmit
 
+      # EBS-176: frontend unit tests (vitest) — pins the dashboard Datastore
+      # Usage card to the API instead of a hardcoded empty state.
+      - name: Frontend unit tests
+        working-directory: web/ebs-dashboard
+        run: npm test
+
       - name: Build frontend
         working-directory: web/ebs-dashboard
         run: npm run build

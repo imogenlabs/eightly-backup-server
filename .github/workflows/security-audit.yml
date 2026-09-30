@@ -42,7 +42,7 @@ jobs:
 
       - name: Install Trivy (pinned binary)
         run: |
-          wget -q "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSLO "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
           tar zxf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
           mkdir -p "$HOME/.local/bin"
           mv trivy "$HOME/.local/bin/"
@@ -147,7 +147,7 @@ jobs:
 
       - name: Install gitleaks (pinned binary)
         run: |
-          wget -q "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           tar zxf "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" gitleaks
           mkdir -p "$HOME/.local/bin"
           mv gitleaks "$HOME/.local/bin/"

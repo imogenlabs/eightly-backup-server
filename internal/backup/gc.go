@@ -3,6 +3,7 @@ package backup
 import (
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -299,7 +300,12 @@ func digestsFromIndexFile(path string) ([]string, error) {
 			out = append(out, hex.EncodeToString(d[:]))
 		}
 	case strings.HasSuffix(lower, ".didx"):
-		_, entries, err := chunkfmt.ReadDynamicIndex(f)
+		// EOS-2453: an OS box's index has no header; ParseDynamicIndex reads both.
+		data, err := io.ReadAll(f)
+		if err != nil {
+			return nil, err
+		}
+		entries, err := chunkfmt.ParseDynamicIndex(data)
 		if err != nil {
 			return nil, err
 		}

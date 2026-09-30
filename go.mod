@@ -2,6 +2,8 @@ module github.com/imogenlabs/eightly-backup-server
 
 go 1.26.5
 
+toolchain go1.26.6
+
 require (
 	github.com/creack/pty v1.1.24
 	github.com/google/uuid v1.6.0
