@@ -119,11 +119,13 @@ jobs:
       # panic on a crafted header. The seed corpus runs above with the suite;
       # this bounded fuzz pass extends coverage on every PR. GOMEMLIMIT makes a
       # regressed (unbounded-make) reader fail fast instead of OOM-killing the
-      # runner.
+      # runner. EOS-2467: minimization defaults to 60 s and holds every worker
+      # while it runs, so a 30 s pass spent its whole budget shrinking the first
+      # interesting input (13,929 execs). Capped at 5 s it runs ~545,000.
       - name: Fuzz ReadFixedIndex (EBS-108)
         env:
           GOMEMLIMIT: 1GiB
-        run: go test -run='^$' -fuzz='^FuzzReadFixedIndex$' -fuzztime=30s ./internal/backup/
+        run: go test -run='^$' -fuzz='^FuzzReadFixedIndex$' -fuzztime=30s -fuzzminimizetime=5s ./internal/backup/
 
   govulncheck:
     name: Vulnerability scan
