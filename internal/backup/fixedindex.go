@@ -37,6 +37,10 @@ const fixedIndexDigestSize = 32
 // read (EBS-108: unauthenticated OOM/crash).
 const maxFixedIndexChunks = 8 * 1024 * 1024
 
+// initialFixedIndexCap is how many digests ReadFixedIndex reserves before any
+// arrive (128 KiB); the slice grows as the payload proves itself (EOS-2467).
+const initialFixedIndexCap = 4096
+
 // WriteFixedIndex writes an EBS .fidx binary index.
 func WriteFixedIndex(w io.Writer, size uint64, chunkSize uint64, digests [][32]byte) error {
 	h := sha256.New()
@@ -112,9 +116,10 @@ func ReadFixedIndex(r io.Reader) (FixedIndexHeader, [][32]byte, error) {
 	// Allocate against what the stream can actually deliver, never against the
 	// header's claim alone: grow the slice as digests are read so a header that
 	// promises N chunks but supplies fewer bytes fails on a short read instead
-	// of reserving N*32 bytes up front. cap is bounded by the validated
-	// numChunks, so this stays O(real payload).
-	digests := make([][32]byte, 0, numChunks)
+	// of reserving N*32 bytes up front. EOS-2467: the capacity used to be
+	// numChunks itself, which reserved 256 MiB at the cap before reading one
+	// digest; start small and let append grow with what actually arrives.
+	digests := make([][32]byte, 0, min(numChunks, initialFixedIndexCap))
 	for i := uint64(0); i < numChunks; i++ {
 		var d [32]byte
 		if _, err := io.ReadFull(r, d[:]); err != nil {

@@ -99,11 +99,36 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
       - name: Install Semgrep (user space)
+        env:
+          SEMGREP_VERSION: '1.174.0'
         run: |
           # --break-system-packages overrides PEP 668 ("externally-managed-
           # environment") on the runner's system Python. A venv isn't an option
           # here: the minimal runner image has no ensurepip/python3-venv module.
-          python3 -m pip install --user --break-system-packages semgrep
+          # EOS-2466: some runners' python3 has no pip at all (gitrunner9), so
+          # the scan passed or failed by which machine drew it. Bootstrap pip
+          # from get-pip.py when it is missing, and name each step that fails.
+          set -uo pipefail
+          if ! python3 -m pip --version >/dev/null 2>&1; then
+            if ! curl -fsSL --retry 3 https://bootstrap.pypa.io/get-pip.py -o "${RUNNER_TEMP}/get-pip.py"; then
+              echo "::error::semgrep install failed: python3 has no pip and downloading get-pip.py failed"
+              exit 1
+            fi
+            if ! python3 "${RUNNER_TEMP}/get-pip.py" --user --break-system-packages --quiet; then
+              echo "::error::semgrep install failed: bootstrapping pip with get-pip.py failed"
+              exit 1
+            fi
+          fi
+          if ! python3 -m pip install --user --break-system-packages --quiet "semgrep==${SEMGREP_VERSION}"; then
+            echo "::error::semgrep install failed: pip install semgrep==${SEMGREP_VERSION} errored (see log above)"
+            exit 1
+          fi
+          # semgrep execs pysemgrep from PATH, so the version check needs it there.
+          export PATH="$HOME/.local/bin:$PATH"
+          if ! semgrep --version; then
+            echo "::error::semgrep install failed: the installed semgrep does not run"
+            exit 1
+          fi
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Run Semgrep
