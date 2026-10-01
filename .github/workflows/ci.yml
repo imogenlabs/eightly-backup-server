@@ -62,6 +62,12 @@ jobs:
         run: python3 scripts/check-no-wget.py
       - name: That wget gate can actually fire
         run: python3 scripts/check-no-wget.py --self-test
+      # EOS-2470: the compliance scripts defaulted TMPDIR to a path that exists
+      # only on one Mac, so the Evidence binder failed every release.
+      - name: Scripts never point at one machine's disk
+        run: python3 scripts/check-no-local-paths.py
+      - name: That path gate can actually fire
+        run: python3 scripts/check-no-local-paths.py --self-test
 
       # Fast unit tests on every PR. The fsync/crypto-heavy integration packages
       # (chunk store, sessions, sync, reader) run in the nightly job below.
