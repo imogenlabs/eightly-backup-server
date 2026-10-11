@@ -11,8 +11,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-export GOCACHE="${GOCACHE:-/Volumes/Data/.gocache}"
-export TMPDIR="${TMPDIR:-/Volumes/Data/tmp}"
+# EOS-2470: no machine-specific defaults; GOCACHE falls back to Go's own.
+export TMPDIR="${TMPDIR:-${RUNNER_TEMP:-/tmp}}"
 mkdir -p "$GOCACHE" "$TMPDIR"
 
 OUT="compliance/sbom.cdx.json"

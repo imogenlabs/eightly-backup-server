@@ -22,8 +22,8 @@ TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 HEAD=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
 HOST="${EVIDENCE_HOST:-}"   # e.g. https://backup-dev.eight.ly — empty = skip live probes
 
-export GOCACHE="${GOCACHE:-/Volumes/Data/.gocache}"
-export TMPDIR="${TMPDIR:-/Volumes/Data/tmp}"
+# EOS-2470: no machine-specific defaults; GOCACHE falls back to Go's own.
+export TMPDIR="${TMPDIR:-${RUNNER_TEMP:-/tmp}}"
 mkdir -p "$GOCACHE" "$TMPDIR" 2>/dev/null || true
 
 hdr() { echo "# $1"; echo "# timestamp=$TS git=$HEAD"; echo; }

@@ -9,11 +9,17 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 )
 
 type GCStatus struct {
 	LastGCTime  *time.Time `json:"last_gc_time"`
 	DedupFactor float64    `json:"dedup_factor"`
+	// LastGC is what the last collection freed; LastCleanup is the last
+	// scheduled prune-and-collect pass (EOS-2704).
+	LastGC      *bkp.GCResult      `json:"last_gc,omitempty"`
+	LastCleanup *bkp.CleanupReport `json:"last_cleanup,omitempty"`
 }
 
 type Status struct {
@@ -64,6 +70,8 @@ func GetStatus(datastorePath string) (*Status, error) {
 		chunkStatsAt = &at
 	}
 
+	cleanup, _ := bkp.LoadState(datastorePath)
+
 	return &Status{
 		Total:        total,
 		Used:         used,
@@ -76,8 +84,10 @@ func GetStatus(datastorePath string) (*Status, error) {
 		DedupRatio:   dedupRatio,
 		ChunkStatsAt: chunkStatsAt,
 		GC: GCStatus{
-			LastGCTime:  nil,
+			LastGCTime:  cleanup.LastGCTime,
 			DedupFactor: dedupRatio,
+			LastGC:      cleanup.LastGC,
+			LastCleanup: cleanup.LastCleanup,
 		},
 	}, nil
 }
@@ -120,7 +130,23 @@ func sumManifestSizes(datastorePath string) int64 {
 	return total
 }
 
+// scanChunkStats answers from the chunk index when it can: counting 65536 shard
+// directories on a store holding millions of chunks took longer than anyone
+// waited, so the figure stayed at zero (EOS-2704). The index is exact for every
+// chunk written through the server and costs one query. A store whose index is
+// empty, or holds rows with no recorded size, falls back to the directory walk.
 func scanChunkStats(datastorePath string) (int64, int64) {
+	if _, err := os.Stat(bkp.ChunkIndexPath(datastorePath)); err == nil {
+		if idx, err := bkp.OpenChunkIndex(datastorePath); err == nil {
+			if count, bytes, unsized, err := idx.Stats(); err == nil && count > 0 && unsized == 0 {
+				return count, bytes
+			}
+		}
+	}
+	return walkChunkStats(datastorePath)
+}
+
+func walkChunkStats(datastorePath string) (int64, int64) {
 	chunksPath := filepath.Join(datastorePath, ".chunks")
 	var count, bytes int64
 	for i := 0; i < 65536; i++ {

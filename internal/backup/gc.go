@@ -202,7 +202,25 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 		log.Printf("[gc] index row cleanup failed: %v", err)
 	}
 
+	// After the sweep, so chunks just freed are not stat'ed.
+	if err := idx.BackfillSizes(func(d string) (int64, bool) {
+		p, perr := cs.chunkPath(d)
+		if perr != nil {
+			return 0, false
+		}
+		info, serr := os.Stat(p)
+		if serr != nil {
+			return 0, false
+		}
+		return info.Size(), true
+	}); err != nil {
+		log.Printf("[gc] chunk size backfill failed: %v", err)
+	}
+
 	result.BytesFreedHuman = FormatSize(uint64(result.BytesFreed))
+	if rerr := recordGC(datastorePath, result, time.Now().UTC()); rerr != nil {
+		log.Printf("[gc] could not record the finish time: %v", rerr)
+	}
 	if skippedInflight > 0 {
 		log.Printf("[gc] complete: %d total, %d referenced, %d removed, %s freed (%d kept: in-flight backup)",
 			result.ChunksTotal, result.ChunksReferenced, result.ChunksRemoved, result.BytesFreedHuman, skippedInflight)

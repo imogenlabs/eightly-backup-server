@@ -1,0 +1,134 @@
+package backup
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// What the server remembers between restarts, kept beside the datastore so a
+// status read never has to walk it: when garbage collection last finished, what
+// the last cleanup did, and each group's retention as its box last sent it.
+//
+// Both files hold plain JSON and are replaced atomically. A datastore walker
+// that looks for .fidx/.didx/index.json never sees them.
+
+const (
+	stateFile     = ".ebs-state.json"
+	retentionFile = ".ebs-retention.json"
+)
+
+var stateMu sync.Mutex
+
+// CleanupReport is what one scheduled prune-and-collect pass did.
+type CleanupReport struct {
+	StartedAt        time.Time `json:"started_at"`
+	FinishedAt       time.Time `json:"finished_at"`
+	GroupsPruned     int       `json:"groups_pruned"`
+	SnapshotsRemoved int       `json:"snapshots_removed"`
+	Errors           []string  `json:"errors,omitempty"`
+	GC               *GCResult `json:"gc,omitempty"`
+}
+
+// State is the persisted record of cleanup work.
+type State struct {
+	LastGCTime  *time.Time     `json:"last_gc_time,omitempty"`
+	LastGC      *GCResult      `json:"last_gc,omitempty"`
+	LastCleanup *CleanupReport `json:"last_cleanup,omitempty"`
+}
+
+// LoadState reads the state; a datastore that has never been cleaned returns an
+// empty State, not an error.
+func LoadState(datastorePath string) (*State, error) {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	return loadStateLocked(datastorePath)
+}
+
+func loadStateLocked(datastorePath string) (*State, error) {
+	var st State
+	if err := readJSON(filepath.Join(datastorePath, stateFile), &st); err != nil {
+		return &State{}, err
+	}
+	return &st, nil
+}
+
+func updateState(datastorePath string, fn func(*State)) error {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	st, err := loadStateLocked(datastorePath)
+	if err != nil {
+		// An unreadable record is replaced rather than blocking the new fact.
+		st = &State{}
+	}
+	fn(st)
+	return writeJSON(filepath.Join(datastorePath, stateFile), st)
+}
+
+func recordGC(datastorePath string, res *GCResult, at time.Time) error {
+	return updateState(datastorePath, func(st *State) {
+		st.LastGCTime = &at
+		st.LastGC = res
+	})
+}
+
+// LoadRetentions returns each group's remembered policy, keyed "type/id".
+func LoadRetentions(datastorePath string) (map[string]RetentionPolicy, error) {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	return loadRetentionsLocked(datastorePath)
+}
+
+func loadRetentionsLocked(datastorePath string) (map[string]RetentionPolicy, error) {
+	m := map[string]RetentionPolicy{}
+	if err := readJSON(filepath.Join(datastorePath, retentionFile), &m); err != nil {
+		return map[string]RetentionPolicy{}, err
+	}
+	return m, nil
+}
+
+// RememberRetention records the policy a box sent for one group, so the server
+// can apply it on its own schedule. An all-zero policy forgets the group: it
+// means "keep everything", and nothing may be deleted on its behalf.
+func RememberRetention(datastorePath, backupType, backupID string, p RetentionPolicy) error {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	m, err := loadRetentionsLocked(datastorePath)
+	if err != nil {
+		return fmt.Errorf("read remembered retentions: %w", err)
+	}
+	key := backupType + "/" + backupID
+	if allZero(p) {
+		delete(m, key)
+	} else {
+		m[key] = p
+	}
+	return writeJSON(filepath.Join(datastorePath, retentionFile), m)
+}
+
+func readJSON(path string, v any) error {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, v)
+}
+
+func writeJSON(path string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
