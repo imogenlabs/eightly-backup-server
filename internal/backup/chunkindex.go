@@ -103,6 +103,59 @@ func (ci *ChunkIndex) Count() (int64, error) {
 	return n, err
 }
 
+// Stats returns the inventory's chunk count and total bytes, and how many rows
+// have no recorded size (those make the byte total a floor, not a figure).
+func (ci *ChunkIndex) Stats() (count, bytes, unsized int64, err error) {
+	err = ci.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size), 0), COALESCE(SUM(size = 0), 0) FROM chunks`).
+		Scan(&count, &bytes, &unsized)
+	return
+}
+
+// BackfillSizes records the on-disk size of every row that has none. Rows seeded
+// by Populate, or added by Rebuild for a referenced digest the index had not
+// seen, carry size 0 until this runs; with any such row Stats cannot give a byte
+// total and the status page has to walk the whole store. A chunk whose file is
+// gone keeps size 0.
+func (ci *ChunkIndex) BackfillSizes(sizeOf func(digest string) (int64, bool)) error {
+	rows, err := ci.db.Query(`SELECT digest FROM chunks WHERE size=0`)
+	if err != nil {
+		return err
+	}
+	var digests []string
+	for rows.Next() {
+		var d string
+		if err := rows.Scan(&d); err != nil {
+			rows.Close()
+			return err
+		}
+		digests = append(digests, d)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	const batch = 5000
+	for start := 0; start < len(digests); start += batch {
+		end := min(start+batch, len(digests))
+		tx, err := ci.db.Begin()
+		if err != nil {
+			return err
+		}
+		for _, d := range digests[start:end] {
+			if n, ok := sizeOf(d); ok && n > 0 {
+				if _, err := tx.Exec(`UPDATE chunks SET size=? WHERE digest=? AND size=0`, n, d); err != nil {
+					tx.Rollback()
+					return err
+				}
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Populate bulk-inserts digests into the inventory (one-time migration of an
 // existing datastore). Sizes default to 0; GC stats files only when freeing them.
 func (ci *ChunkIndex) Populate(digests []string) error {

@@ -23,6 +23,11 @@ import (
 
 const DefaultInterval = 60 * time.Second
 
+// CleanupInterval is how often every datastore is pruned by its groups' own
+// retention and garbage collected, with or without a configured prune-GC job
+// and whatever the boxes are doing (EOS-2704).
+const CleanupInterval = 6 * time.Hour
+
 type Scheduler struct {
 	dsMgr    *ds.Manager
 	cfgMgr   *cfg.Manager
@@ -31,6 +36,10 @@ type Scheduler struct {
 
 	mu      sync.Mutex
 	running map[string]bool // overlap guard, keyed by store:kind:job
+
+	// cleanupAttempt is when each store's cleanup last started. It backs the
+	// six-hour interval up if the pass's report cannot be written to disk.
+	cleanupAttempt map[string]time.Time
 }
 
 // New builds a scheduler. active supplies the in-flight upload sessions so the
@@ -43,6 +52,8 @@ func New(dsMgr *ds.Manager, cfgMgr *cfg.Manager, active bkp.ActiveSessions) *Sch
 		active:   active,
 		interval: DefaultInterval,
 		running:  map[string]bool{},
+
+		cleanupAttempt: map[string]time.Time{},
 	}
 }
 
@@ -64,6 +75,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 // already running.
 func (s *Scheduler) tick(now time.Time) {
 	for _, store := range s.dsMgr.List() {
+		s.maybeCleanup(store, now)
 		jm, err := ds.NewJobManager(store.Name)
 		if err != nil {
 			log.Printf("[scheduler] %s: load jobs failed: %v", store.Name, err)
@@ -98,6 +110,58 @@ func (s *Scheduler) tick(now time.Time) {
 				func() { s.runSync(store, job) },
 				func(next string) error { job.NextRun = next; _, e := jm.SyncJobs.Update(job.Name, job); return e })
 		}
+	}
+}
+
+// maybeCleanup starts a retention-and-collection pass when the datastore's last
+// one is older than CleanupInterval. The last pass is read from the datastore's
+// own record, so a restart neither skips a due pass nor repeats a recent one.
+func (s *Scheduler) maybeCleanup(store ds.Config, now time.Time) {
+	if !s.cleanupDueFor(store, now) {
+		return
+	}
+	s.launch(store.Name+":cleanup", "", func() { s.runCleanup(store) }, func(string) error { return nil })
+}
+
+// cleanupDueFor takes the later of the datastore's recorded last pass and this
+// process's last attempt, so a lost report cannot cause a pass every tick.
+func (s *Scheduler) cleanupDueFor(store ds.Config, now time.Time) bool {
+	var last *time.Time
+	if st, _ := bkp.LoadState(store.Path); st != nil && st.LastCleanup != nil {
+		last = &st.LastCleanup.FinishedAt
+	}
+	s.mu.Lock()
+	if at, ok := s.cleanupAttempt[store.Name]; ok && (last == nil || at.After(*last)) {
+		last = &at
+	}
+	s.mu.Unlock()
+	return cleanupDue(last, now)
+}
+
+func cleanupDue(last *time.Time, now time.Time) bool {
+	return last == nil || now.Sub(*last) >= CleanupInterval
+}
+
+func (s *Scheduler) runCleanup(store ds.Config) {
+	defer bkp.LockStore(store.Path)()
+	s.mu.Lock()
+	s.cleanupAttempt[store.Name] = time.Now()
+	s.mu.Unlock()
+	t := tasks.Default.Start(store.Name, "cleanup", time.Now())
+	rep, err := bkp.RunCleanup(store.Path, s.active)
+	tasks.Default.Finish(t, err, time.Now())
+	if rep == nil {
+		log.Printf("[scheduler] %s: cleanup failed: %v", store.Name, err)
+		return
+	}
+	freed := "no garbage collection result"
+	if rep.GC != nil {
+		freed = fmt.Sprintf("%d chunks removed, %s freed", rep.GC.ChunksRemoved, rep.GC.BytesFreedHuman)
+	}
+	log.Printf("[scheduler] %s: cleanup removed %d snapshot(s) in %d group(s); %s; %d error(s)",
+		store.Name, rep.SnapshotsRemoved, rep.GroupsPruned, freed, len(rep.Errors))
+	if len(rep.Errors) > 0 {
+		s.alert("Backup server cleanup had errors: "+store.Name, strings.Join(rep.Errors, "\n"))
 	}
 }
 
@@ -227,6 +291,9 @@ func (s *Scheduler) repairSourceFor(name string) bkp.RepairSource {
 
 // alert sends a notification to every enabled target (best-effort).
 func (s *Scheduler) alert(subject, body string) {
+	if s.cfgMgr == nil {
+		return
+	}
 	for _, n := range s.cfgMgr.Notifications.List() {
 		if !n.Enabled {
 			continue
@@ -238,6 +305,7 @@ func (s *Scheduler) alert(subject, body string) {
 }
 
 func (s *Scheduler) runPruneGC(store ds.Config, job ds.PruneGCJob) {
+	defer bkp.LockStore(store.Path)()
 	policy := bkp.RetentionPolicy{
 		KeepLast: job.KeepLast, KeepHourly: job.KeepHourly, KeepDaily: job.KeepDaily,
 		KeepWeekly: job.KeepWeekly, KeepMonthly: job.KeepMonthly, KeepYearly: job.KeepYearly,
@@ -260,6 +328,7 @@ func (s *Scheduler) runPruneGC(store ds.Config, job ds.PruneGCJob) {
 }
 
 func (s *Scheduler) runSync(store ds.Config, job ds.SyncJob) {
+	defer bkp.LockStore(store.Path)()
 	if job.Direction == "cloud" {
 		tgt := s.cfgMgr.S3Targets.Get(job.Target)
 		if tgt == nil || tgt.SecretKey == "" {

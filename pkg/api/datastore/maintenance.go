@@ -2,6 +2,8 @@ package datastore
 
 import (
 	"encoding/json"
+	"errors"
+	"log"
 	"net/http"
 	"time"
 
@@ -21,6 +23,7 @@ func (h *Handler) handleGC(w http.ResponseWriter, r *http.Request, name string) 
 	if c == nil {
 		return
 	}
+	defer bkp.LockStore(c.Path)()
 	t := tasks.Default.Start(name, "gc", time.Now())
 	result, err := bkp.RunGCSafe(c.Path, h.active, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
@@ -158,7 +161,22 @@ func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name strin
 		KeepMonthly: req.KeepMonthly,
 		KeepYearly:  req.KeepYearly,
 	}
+	if !req.DryRun {
+		// The box's own retention is what the server applies on its schedule.
+		if err := bkp.RememberRetention(c.Path, req.BackupType, req.BackupID, policy); err != nil {
+			// Not acknowledged: the box would think it changed a policy the
+			// scheduled pass is still applying in its old form.
+			serverErr(w, http.StatusInternalServerError, "RememberRetention", err)
+			return
+		}
+	}
 	result, err := bkp.RunPruneSafe(c.Path, req.BackupType, req.BackupID, policy, req.DryRun, h.active)
+	var failed *bkp.PruneFailedError
+	if errors.As(err, &failed) {
+		log.Printf("[datastore] RunPrune: %v", err)
+		writeErr(w, http.StatusInternalServerError, failed.Error())
+		return
+	}
 	if err != nil {
 		serverErr(w, http.StatusInternalServerError, "RunPrune", err)
 		return

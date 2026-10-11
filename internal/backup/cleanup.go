@@ -1,0 +1,71 @@
+package backup
+
+import (
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+	"time"
+)
+
+// RunCleanup prunes every group by the retention its box last sent, then runs
+// garbage collection, whether or not anything was pruned.
+//
+// Until EOS-2704 the only thing that asked for garbage collection was a box,
+// and only after its own prune removed something. A refused delete, a failed
+// upload on a full disk or a box that was switched off each meant no collection,
+// which meant no space came back, which meant the next upload failed too.
+//
+// A group that never sent a retention is never touched: with no policy the
+// server has no way to know what is expired. GC keeps every chunk that any
+// remaining index references and every chunk an active session may still need
+// (see RunGCSafe).
+func RunCleanup(datastorePath string, active ActiveSessions) (*CleanupReport, error) {
+	rep := &CleanupReport{StartedAt: time.Now().UTC()}
+
+	policies, err := LoadRetentions(datastorePath)
+	if err != nil {
+		// Without the policies nothing is known to be expired, so nothing is
+		// pruned; collection of already-orphaned chunks is still safe.
+		rep.Errors = append(rep.Errors, "could not read the remembered retentions, so nothing was pruned: "+err.Error())
+		policies = nil
+	}
+	groups := make([]string, 0, len(policies))
+	for g := range policies {
+		groups = append(groups, g)
+	}
+	sort.Strings(groups)
+
+	for _, g := range groups {
+		backupType, backupID, ok := strings.Cut(g, "/")
+		if !ok {
+			continue
+		}
+		res, perr := RunPruneSafe(datastorePath, backupType, backupID, policies[g], false, active)
+		if res != nil {
+			rep.SnapshotsRemoved += res.Removed
+			if res.Removed > 0 {
+				rep.GroupsPruned++
+			}
+		}
+		if perr != nil {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("%s: %v", g, perr))
+		}
+	}
+
+	gc, gerr := RunGCSafe(datastorePath, active, nil)
+	if gerr != nil {
+		rep.Errors = append(rep.Errors, "garbage collection failed: "+gerr.Error())
+	} else {
+		rep.GC = gc
+	}
+	rep.FinishedAt = time.Now().UTC()
+
+	if serr := updateState(datastorePath, func(st *State) { st.LastCleanup = rep }); serr != nil {
+		log.Printf("[cleanup] could not record the report: %v", serr)
+	}
+	if gerr != nil {
+		return rep, gerr
+	}
+	return rep, nil
+}

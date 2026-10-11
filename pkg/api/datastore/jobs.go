@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/internal/syncengine"
 	"github.com/imogenlabs/eightly-backup-server/internal/tasks"
@@ -153,6 +154,9 @@ func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string)
 		return
 	}
 
+	// Garbage collection must not run between this sync writing a chunk and
+	// publishing the snapshot that references it.
+	defer bkp.LockStore(c.Path)()
 	client := syncengine.NewClient(remote.Host, remote.Port, remote.Token, remote.Fingerprint, syncengine.ParseRate(job.BandwidthLimit), remote.AllowPrivate)
 	t := tasks.Default.Start(c.Name, "sync", time.Now())
 	progress := func(cur, total int, stage string) {
