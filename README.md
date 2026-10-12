@@ -254,6 +254,10 @@ EBS integrates natively with Eight.ly OS:
 - WelcomePage, LoginModal, SetupScreen
 - iconsax-react icons (EOS sidebar pattern)
 
+## Releases in Jira
+
+Whoever cuts a release records it in Jira with `keen release sync --repo-path . --project EBS --tag <tag> --head origin/main` (EOS-2718).
+
 ## Security
 
 - **RBAC** — per-endpoint role enforcement with datastore-owner isolation (one tenant cannot reach another's backups)
