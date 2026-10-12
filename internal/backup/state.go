@@ -32,6 +32,8 @@ type CleanupReport struct {
 	SnapshotsRemoved int       `json:"snapshots_removed"`
 	Errors           []string  `json:"errors,omitempty"`
 	GC               *GCResult `json:"gc,omitempty"`
+	// IndexRowsAdded is how many on-disk chunks the chunk index had no row for.
+	IndexRowsAdded int `json:"index_rows_added,omitempty"`
 }
 
 // State is the persisted record of cleanup work.

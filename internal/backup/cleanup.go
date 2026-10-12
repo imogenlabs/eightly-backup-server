@@ -59,6 +59,13 @@ func RunCleanup(datastorePath string, active ActiveSessions) (*CleanupReport, er
 	} else {
 		rep.GC = gc
 	}
+
+	// After collection, so a chunk just swept is not recorded again.
+	added, rerr := ReconcileChunkIndex(datastorePath)
+	rep.IndexRowsAdded = added
+	if rerr != nil {
+		rep.Errors = append(rep.Errors, "chunk index reconcile failed: "+rerr.Error())
+	}
 	rep.FinishedAt = time.Now().UTC()
 
 	if serr := updateState(datastorePath, func(st *State) { st.LastCleanup = rep }); serr != nil {
