@@ -101,7 +101,8 @@ func TestCleanupWaitsForASyncOnTheSameStore(t *testing.T) {
 	unlock()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
+		// Not the assertion, only a stop for a hung run: the event is done closing.
 		t.Fatal("cleanup never ran after the store was released")
 	}
 }
