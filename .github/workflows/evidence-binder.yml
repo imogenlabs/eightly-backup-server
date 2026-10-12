@@ -111,6 +111,11 @@ jobs:
             Loop-guarded: the commit message marker `regenerate evidence binder`
             stops this workflow from re-triggering on its own merge.
           branch: chore/regenerate-evidence-binder
+          # A release tag checks out a detached commit, and this action will not
+          # open a PR without a base branch (EOS-2729). Releases are cut from the
+          # default branch. A manual run is on a branch already, so it is left empty
+          # and the action targets the branch that was checked out.
+          base: ${{ startsWith(github.ref, 'refs/tags/') && github.event.repository.default_branch || '' }}
           delete-branch: true
           add-paths: |
             compliance/
