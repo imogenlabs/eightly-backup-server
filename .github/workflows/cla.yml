@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   cla:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     # Only gate genuine outside contributors. Internal PRs (owner/member/
     # collaborator) and the recheck comment are handled without burning minutes
     # on every internal PR.
