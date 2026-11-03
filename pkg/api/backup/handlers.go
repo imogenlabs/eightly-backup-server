@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
@@ -226,7 +227,7 @@ func (h *Handler) handleUploadChunk(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 	if err != nil {
-		apierr.WriteError(w, r, http.StatusBadRequest, "could not store chunk", err)
+		writeChunkStoreError(w, r, err)
 		return
 	}
 
@@ -548,4 +549,21 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 func serverErr(w http.ResponseWriter, where string, err error) {
 	log.Printf("[backup] %s: %v", where, err)
 	writeErr(w, http.StatusInternalServerError, "internal server error")
+}
+
+// writeChunkStoreError answers a chunk the datastore could not take. A full or
+// failing disk is the server's fault, so it says so (and in words a person can
+// act on) instead of the 400 "could not store chunk" a bad upload gets. The
+// public text carries no path; the full error still goes to the server log.
+func writeChunkStoreError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		apierr.WriteError(w, r, http.StatusInsufficientStorage, "the backup server is out of space for this datastore", err)
+	case errors.Is(err, syscall.EIO):
+		apierr.WriteError(w, r, http.StatusInternalServerError, "the backup server's datastore disk returned an input/output error", err)
+	case errors.Is(err, syscall.EROFS):
+		apierr.WriteError(w, r, http.StatusInternalServerError, "the backup server's datastore is read-only", err)
+	default:
+		apierr.WriteError(w, r, http.StatusBadRequest, "could not store chunk", err)
+	}
 }
