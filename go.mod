@@ -8,7 +8,7 @@ require (
 	github.com/creack/pty v1.1.24
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
-	github.com/klauspost/compress v1.18.7
+	github.com/klauspost/compress v1.20.2
 	github.com/minio/minio-go/v7 v7.2.0
 	golang.org/x/crypto v0.58.0
 	modernc.org/sqlite v1.51.0
