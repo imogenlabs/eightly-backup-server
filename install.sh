@@ -8,7 +8,7 @@ DEB_URL=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
   | grep -oE "https://[^\"]+_amd64\.deb" | head -1)
 if [ -z "$DEB_URL" ]; then
   echo "No .deb asset found in the latest release. For a private repo you may need a token,"
-  echo "or use Docker:  docker run -d -p 8007:8007 ghcr.io/${REPO}:latest"
+  echo "or use Docker:  docker run -d --restart unless-stopped -p 8007:8007 ghcr.io/${REPO}:latest"
   exit 1
 fi
 TMP=$(mktemp -d)

@@ -92,7 +92,7 @@ then put the agent on every host.
 #### Docker (recommended)
 
 ```bash
-docker run -d --name eightly-backup -p 8007:8007 \
+docker run -d --restart unless-stopped --name eightly-backup -p 8007:8007 \
   -v ebs-data:/var/lib/eightly-backup \
   -v ebs-config:/etc/eightly-backup \
   ghcr.io/imogenlabs/eightly-backup-server:latest

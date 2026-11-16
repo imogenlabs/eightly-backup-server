@@ -50,10 +50,6 @@ func (s *Service) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeJSONErr(w, http.StatusMethodNotAllowed, "POST only")
 		return
 	}
-	if s.Store.Count() > 0 {
-		writeJSONErr(w, http.StatusConflict, "setup already complete; use /api/auth/login")
-		return
-	}
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -61,6 +57,13 @@ func (s *Service) handleSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeJSONErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	// Decode before locking so a slow request cannot hold up another owner.
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+	if s.Store.Count() > 0 {
+		writeJSONErr(w, http.StatusConflict, "setup already complete; use /api/auth/login")
 		return
 	}
 	u, err := s.Store.Create(req.Username, req.Email, "admin", req.Password, false)
