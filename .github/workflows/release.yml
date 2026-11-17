@@ -63,7 +63,7 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           # No sudo on the runners (EBS-138); go install lands in GOPATH/bin.
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
           export VERSION="${VERSION#v}"   # deb versions are numeric, drop leading v
           "$(go env GOPATH)/bin/nfpm" pkg --packager deb --config nfpm.yaml \
             --target "eightly-backup_${VERSION}_amd64.deb"
