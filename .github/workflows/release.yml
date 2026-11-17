@@ -49,7 +49,7 @@ jobs:
         # (a crafted `tag` input could run arbitrary commands).
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}
-        run: echo "version=${GITHUB_REF_NAME:-$INPUT_TAG}" >> "$GITHUB_OUTPUT"
+        run: echo "version=${INPUT_TAG:-$GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
       - name: Build frontend
         working-directory: web/ebs-dashboard
         run: npm ci && npm run build
@@ -99,7 +99,7 @@ jobs:
         id: ver
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}
-        run: echo "version=${GITHUB_REF_NAME:-$INPUT_TAG}" >> "$GITHUB_OUTPUT"
+        run: echo "version=${INPUT_TAG:-$GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
       - name: Check the Docker daemon
         # Fail here, loudly and early, rather than minutes into a build.
         # `docker --version` and `docker buildx version` both answer without a
