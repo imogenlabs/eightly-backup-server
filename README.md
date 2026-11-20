@@ -18,7 +18,7 @@
 
 ## What EBS does
 
-Clean-room Go implementation, content-addressed and deduplicating (content-addressed chunk store, fixed/dynamic indexes, retention).
+Content-addressed and deduplicating, content-addressed chunk store, fixed/dynamic indexes 
 
 **Core engine**
 
