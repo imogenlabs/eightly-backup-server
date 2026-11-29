@@ -23,6 +23,9 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/internal/netguard"
 )
 
+// manifestName is the file whose presence in the bucket marks a snapshot complete.
+const manifestName = "index.json"
+
 // Target is the connection + policy for one S3-compatible destination.
 type Target struct {
 	Endpoint       string
@@ -158,7 +161,7 @@ func PushDatastore(ctx context.Context, localPath string, t Target, onProgress f
 	for i, s := range work {
 		stage := fmt.Sprintf("%s/%s @ %s", s.typ, s.id, s.ts)
 		snapDir := filepath.Join(localPath, s.typ, s.id, s.ts)
-		manifestKey := t.key(s.typ, s.id, s.ts, "index.json")
+		manifestKey := t.key(s.typ, s.id, s.ts, manifestName)
 		if _, serr := c.StatObject(ctx, t.Bucket, manifestKey, minio.StatObjectOptions{}); serr == nil {
 			result.SnapshotsSkipped++
 			report(i+1, total, stage)
@@ -174,7 +177,13 @@ func PushDatastore(ctx context.Context, localPath string, t Target, onProgress f
 	return result, nil
 }
 
-func pushSnapshot(ctx context.Context, c *minio.Client, cs *bkp.ChunkStore, t Target, snapDir, typ, id, ts string, result *PushResult) error {
+// bucket is the slice of *minio.Client that pushSnapshot needs; tests use a fake.
+type bucket interface {
+	StatObject(ctx context.Context, bucketName, objectName string, opts minio.StatObjectOptions) (minio.ObjectInfo, error)
+	PutObject(ctx context.Context, bucketName, objectName string, reader io.Reader, objectSize int64, opts minio.PutObjectOptions) (minio.UploadInfo, error)
+}
+
+func pushSnapshot(ctx context.Context, c bucket, cs *bkp.ChunkStore, t Target, snapDir, typ, id, ts string, result *PushResult) error {
 	// Chunks first, so the manifest (its presence marks the snapshot complete)
 	// is only written after all its data is durably uploaded.
 	digests, err := bkp.SnapshotDigests(snapDir)
@@ -198,23 +207,35 @@ func pushSnapshot(ctx context.Context, c *minio.Client, cs *bkp.ChunkStore, t Ta
 		result.BytesPushed += int64(len(data))
 	}
 
-	// Upload the snapshot's files (index.json last is fine — we key the
-	// skip-check on index.json, and all chunks are already up).
+	// index.json in the bucket is what marks a snapshot complete, so it goes up
+	// last, after every other file has been confirmed. Directory order would put
+	// it ahead of root.files.didx and friends.
 	entries, err := os.ReadDir(snapDir)
 	if err != nil {
 		return err
 	}
+	var names []string
+	hasManifest := false
 	for _, e := range entries {
-		if e.IsDir() {
-			continue
+		switch {
+		case e.IsDir():
+		case e.Name() == manifestName:
+			hasManifest = true
+		default:
+			names = append(names, e.Name())
 		}
-		data, rerr := os.ReadFile(filepath.Join(snapDir, e.Name()))
+	}
+	if hasManifest {
+		names = append(names, manifestName)
+	}
+	for _, name := range names {
+		data, rerr := os.ReadFile(filepath.Join(snapDir, name))
 		if rerr != nil {
 			return rerr
 		}
-		key := t.key(typ, id, ts, e.Name())
+		key := t.key(typ, id, ts, name)
 		if _, perr := c.PutObject(ctx, t.Bucket, key, bytes.NewReader(data), int64(len(data)), t.putOpts("application/octet-stream")); perr != nil {
-			return fmt.Errorf("upload %s: %w", e.Name(), perr)
+			return fmt.Errorf("upload %s: %w", name, perr)
 		}
 	}
 	return nil
