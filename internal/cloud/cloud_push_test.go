@@ -33,9 +33,12 @@ type fakeBucket struct {
 	objects map[string][]byte
 	puts    []string
 	failSuf string
+	retain  map[string]time.Time
 }
 
-func newFakeBucket() *fakeBucket { return &fakeBucket{objects: map[string][]byte{}} }
+func newFakeBucket() *fakeBucket {
+	return &fakeBucket{objects: map[string][]byte{}, retain: map[string]time.Time{}}
+}
 
 func (f *fakeBucket) StatObject(_ context.Context, _, key string, _ minio.StatObjectOptions) (minio.ObjectInfo, error) {
 	f.mu.Lock()
@@ -46,7 +49,7 @@ func (f *fakeBucket) StatObject(_ context.Context, _, key string, _ minio.StatOb
 	return minio.ObjectInfo{Key: key}, nil
 }
 
-func (f *fakeBucket) PutObject(_ context.Context, _, key string, r io.Reader, _ int64, _ minio.PutObjectOptions) (minio.UploadInfo, error) {
+func (f *fakeBucket) PutObject(_ context.Context, _, key string, r io.Reader, _ int64, o minio.PutObjectOptions) (minio.UploadInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failSuf != "" && strings.HasSuffix(key, f.failSuf) {
@@ -54,6 +57,9 @@ func (f *fakeBucket) PutObject(_ context.Context, _, key string, r io.Reader, _ 
 	}
 	b, _ := io.ReadAll(r)
 	f.objects[key] = b
+	if !o.RetainUntilDate.IsZero() {
+		f.retain[key] = o.RetainUntilDate
+	}
 	f.puts = append(f.puts, key)
 	return minio.UploadInfo{}, nil
 }
@@ -125,5 +131,62 @@ func TestPushSnapshotUploadsIndexLastAndResumes(t *testing.T) {
 		if _, ok := b.objects[tgt.key("host", "node1", "ts", n)]; !ok {
 			t.Errorf("%s missing from bucket after re-run", n)
 		}
+	}
+}
+
+func (f *fakeBucket) GetObjectRetention(_ context.Context, _, key, _ string) (*minio.RetentionMode, *time.Time, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.retain[key]
+	if !ok {
+		return nil, nil, errors.New("no retention")
+	}
+	m := minio.Compliance
+	return &m, &u, nil
+}
+
+func (f *fakeBucket) PutObjectRetention(_ context.Context, _, key string, o minio.PutObjectRetentionOptions) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.retain[key] = *o.RetainUntilDate
+	return nil
+}
+
+func TestSharedChunkRetentionExtendedNeverShortened(t *testing.T) {
+	_, snapDir, cs := testSnapshot(t)
+	ctx := context.Background()
+	digests, err := bkp.SnapshotDigests(snapDir)
+	if err != nil || len(digests) != 1 {
+		t.Fatalf("digests: %v %v", digests, err)
+	}
+	chunkKey := Target{}.key("chunks", digests[0])
+
+	// An older snapshot locked the chunk for 2 days; the new snapshot asks for 30.
+	older := Target{Bucket: "b", ObjectLockDays: 2}
+	b := newFakeBucket()
+	if err := pushSnapshot(ctx, b, cs, older, snapDir, "host", "node1", "old", &PushResult{}); err != nil {
+		t.Fatal(err)
+	}
+	before := b.retain[chunkKey]
+
+	newer := Target{Bucket: "b", ObjectLockDays: 30}
+	res := &PushResult{}
+	if err := pushSnapshot(ctx, b, cs, newer, snapDir, "host", "node1", "new", res); err != nil {
+		t.Fatal(err)
+	}
+	if res.ChunksSkipped != 1 {
+		t.Fatalf("chunk should have been reused, got %+v", res)
+	}
+	if want := time.Now().UTC().AddDate(0, 0, 29); b.retain[chunkKey].Before(want) {
+		t.Errorf("shared chunk retention %v was not extended to the newer snapshot's lock (before: %v)", b.retain[chunkKey], before)
+	}
+
+	// A shorter lock afterwards must not pull the date back in.
+	long := b.retain[chunkKey]
+	if err := pushSnapshot(ctx, b, cs, older, snapDir, "host", "node1", "third", &PushResult{}); err != nil {
+		t.Fatal(err)
+	}
+	if !b.retain[chunkKey].Equal(long) {
+		t.Errorf("retention shortened from %v to %v", long, b.retain[chunkKey])
 	}
 }

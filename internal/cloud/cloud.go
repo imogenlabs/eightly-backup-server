@@ -85,9 +85,28 @@ func (t Target) putOpts(contentType string) minio.PutObjectOptions {
 	o := minio.PutObjectOptions{ContentType: contentType}
 	if t.ObjectLockDays > 0 {
 		o.Mode = minio.Compliance
-		o.RetainUntilDate = time.Now().UTC().AddDate(0, 0, t.ObjectLockDays)
+		o.RetainUntilDate = t.lockUntil()
 	}
 	return o
+}
+
+func (t Target) lockUntil() time.Time {
+	return time.Now().UTC().AddDate(0, 0, t.ObjectLockDays)
+}
+
+// extendRetention makes sure an existing object stays locked at least until
+// `until`. Retention only ever moves later: a chunk shared with an older
+// snapshot must not lose the lock that snapshot gave it, and a chunk shared
+// with a newer one must not expire before that snapshot's lock does.
+func extendRetention(ctx context.Context, c bucket, bucketName, key string, until time.Time) error {
+	if _, until0, err := c.GetObjectRetention(ctx, bucketName, key, ""); err == nil && until0 != nil && !until0.Before(until) {
+		return nil
+	}
+	mode := minio.Compliance
+	if err := c.PutObjectRetention(ctx, bucketName, key, minio.PutObjectRetentionOptions{Mode: &mode, RetainUntilDate: &until}); err != nil {
+		return fmt.Errorf("extend retention: %w", err)
+	}
+	return nil
 }
 
 // Check verifies the bucket is reachable with the given credentials.
@@ -181,6 +200,8 @@ func PushDatastore(ctx context.Context, localPath string, t Target, onProgress f
 type bucket interface {
 	StatObject(ctx context.Context, bucketName, objectName string, opts minio.StatObjectOptions) (minio.ObjectInfo, error)
 	PutObject(ctx context.Context, bucketName, objectName string, reader io.Reader, objectSize int64, opts minio.PutObjectOptions) (minio.UploadInfo, error)
+	GetObjectRetention(ctx context.Context, bucketName, objectName, versionID string) (*minio.RetentionMode, *time.Time, error)
+	PutObjectRetention(ctx context.Context, bucketName, objectName string, opts minio.PutObjectRetentionOptions) error
 }
 
 func pushSnapshot(ctx context.Context, c bucket, cs *bkp.ChunkStore, t Target, snapDir, typ, id, ts string, result *PushResult) error {
@@ -190,9 +211,15 @@ func pushSnapshot(ctx context.Context, c bucket, cs *bkp.ChunkStore, t Target, s
 	if err != nil {
 		return err
 	}
+	lockUntil := t.lockUntil()
 	for _, dig := range digests {
 		chunkKey := t.key("chunks", dig)
 		if _, serr := c.StatObject(ctx, t.Bucket, chunkKey, minio.StatObjectOptions{}); serr == nil {
+			if t.ObjectLockDays > 0 {
+				if err := extendRetention(ctx, c, t.Bucket, chunkKey, lockUntil); err != nil {
+					return fmt.Errorf("chunk %s: %w", dig[:12], err)
+				}
+			}
 			result.ChunksSkipped++
 			continue
 		}
