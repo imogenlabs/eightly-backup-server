@@ -33,3 +33,11 @@ func NewTestManager(dir string) *Manager {
 		Permissions:    perms,
 	}
 }
+
+// SetBasePath redirects config storage for tests and returns a restore function.
+// Callers must not change this process-wide path in parallel tests.
+func SetBasePath(dir string) (restore func()) {
+	previous := basePath
+	basePath = filepath.Clean(dir) + string(filepath.Separator)
+	return func() { basePath = previous }
+}

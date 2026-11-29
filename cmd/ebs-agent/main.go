@@ -7,22 +7,41 @@ package main
 import (
 	"flag"
 	"fmt"
-	"log"
+	"io"
 	"os"
 	"strings"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/agent"
 )
 
-func main() {
-	if len(os.Args) < 2 {
-		usage()
-	}
-	mode := os.Args[1]
+// buildVersion is stamped by release.yml with -X main.buildVersion.
+var buildVersion = "dev"
 
-	fs := flag.NewFlagSet(mode, flag.ExitOnError)
+func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		usage(stderr)
+		return 2
+	}
+	mode := args[0]
+	if mode == "version" || mode == "--version" {
+		if len(args) != 1 {
+			usage(stderr)
+			return 2
+		}
+		fmt.Fprintf(stdout, "ebs-agent %s\n", buildVersion)
+		return 0
+	}
+	if mode != "enroll" && mode != "backup" && mode != "restore" {
+		usage(stderr)
+		return 2
+	}
+
+	fs := flag.NewFlagSet(mode, flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	server := fs.String("server", "", "EBS server host (required)")
-	port := fs.Int("port", 443, "EBS server port")
+	port := fs.Int("port", 443, "EBS server port (default 443; use -port 8007 when connecting directly)")
 	token := fs.String("token", os.Getenv("EBS_AGENT_TOKEN"), "API token (or EBS_AGENT_TOKEN)")
 	fingerprint := fs.String("fingerprint", "", "pinned TLS fingerprint (TOFU when empty)")
 	datastore := fs.String("datastore", "", "target datastore (required)")
@@ -36,70 +55,104 @@ func main() {
 	snapshot := fs.Bool("snapshot", false, "take a point-in-time snapshot (VSS on Windows)")
 	var volumes stringList
 	fs.Var(&volumes, "volume", "docker volume to back up (repeatable)")
-	_ = fs.Parse(os.Args[2:])
-
-	if *server == "" || *datastore == "" {
-		fmt.Fprintln(os.Stderr, "error: -server and -datastore are required")
-		usage()
+	reordered, err := interspersedArgs(fs, args[1:])
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 2
+	}
+	if err := fs.Parse(reordered); err != nil {
+		if err == flag.ErrHelp {
+			usage(stderr)
+			return 0
+		}
+		return 2
+	}
+	if *server == "" {
+		fmt.Fprintln(stderr, "error: -server is required (use -port 8007 when connecting directly)")
+		return 2
+	}
+	if *port < 1 || *port > 65535 {
+		fmt.Fprintln(stderr, "error: -port must be between 1 and 65535; use -port 8007 when connecting directly")
+		return 2
+	}
+	if mode != "enroll" && *datastore == "" {
+		fmt.Fprintln(stderr, "error: -datastore is required for backup and restore")
+		return 2
+	}
+	if mode == "enroll" && (*token == "" || *out == "") {
+		fmt.Fprintln(stderr, "error: enroll needs -token and -out")
+		return 2
 	}
 
 	cfg := agent.Config{
-		Host: *server, Port: *port, Token: *token, Fingerprint: *fingerprint,
+		Host: *server, Port: *port, Token: *token, Fingerprint: *fingerprint, AllowPrivate: true,
 		Datastore: *datastore, BackupID: *id, Volumes: volumes, Snapshot: *snapshot,
 		PreHooks: splitHooks(*pre), PostHooks: splitHooks(*post),
 	}
-	logln := func(s string) { log.Println(s) }
+	logln := func(s string) { fmt.Fprintln(stderr, s) }
 
 	switch mode {
 	case "backup":
 		cfg.Paths = fs.Args()
 		if len(cfg.Paths) == 0 && len(cfg.Volumes) == 0 {
-			fmt.Fprintln(os.Stderr, "error: backup needs at least one PATH or -volume")
-			os.Exit(2)
+			fmt.Fprintln(stderr, "error: backup needs at least one PATH or -volume")
+			return 2
 		}
 		res, err := agent.Backup(cfg, logln)
 		if err != nil {
-			log.Fatalf("backup failed: %v", err)
+			fmt.Fprintf(stderr, "backup failed: %v\n", err)
+			return 1
 		}
-		fmt.Printf("OK: %d files, %d/%d chunks uploaded, %d bytes (%s @ %s)\n",
+		fmt.Fprintf(stdout, "OK: %d files, %d/%d chunks uploaded, %d bytes (%s @ %s)\n",
 			res.Files, res.ChunksPushed, res.ChunksTotal, res.BytesRead, res.BackupID, res.Timestamp)
 	case "restore":
 		if *dest == "" {
-			fmt.Fprintln(os.Stderr, "error: restore needs -dest")
-			os.Exit(2)
+			fmt.Fprintln(stderr, "error: restore needs -dest")
+			return 2
 		}
 		if *keyfile != "" {
 			key, err := os.ReadFile(*keyfile)
 			if err != nil {
-				log.Fatalf("read keyfile: %v", err)
+				fmt.Fprintf(stderr, "read keyfile: %v\n", err)
+				return 1
 			}
 			cfg.MasterKey = key
 		}
 		res, err := agent.Restore(cfg, *ts, *dest, logln)
 		if err != nil {
-			log.Fatalf("restore failed: %v", err)
+			fmt.Fprintf(stderr, "restore failed: %v\n", err)
+			return 1
 		}
-		fmt.Printf("OK: restored %d files, %d bytes to %s\n", res.Files, res.BytesWritten, *dest)
+		fmt.Fprintf(stdout, "OK: restored %d files, %d bytes to %s\n", res.Files, res.BytesWritten, *dest)
 	case "enroll":
-		if *token == "" {
-			fmt.Fprintln(os.Stderr, "error: enroll needs -token (the enrollment token)")
-			os.Exit(2)
-		}
 		apiTok, err := agent.Enroll(cfg)
 		if err != nil {
-			log.Fatalf("enroll failed: %v", err)
+			fmt.Fprintf(stderr, "enroll failed: %v\n", err)
+			return 1
 		}
-		if *out != "" {
-			if err := os.WriteFile(*out, []byte(apiTok+"\n"), 0o600); err != nil {
-				log.Fatalf("write token: %v", err)
-			}
-			fmt.Printf("OK: enrolled; API token written to %s (mode 0600)\n", *out)
-		} else {
-			fmt.Printf("OK: enrolled. Save this API token and pass it as -token for backup/restore:\n%s\n", apiTok)
+		f, err := os.OpenFile(*out, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+		if err != nil {
+			fmt.Fprintf(stderr, "write token: %v\n", err)
+			return 1
 		}
-	default:
-		usage()
+		if err := f.Chmod(0600); err != nil {
+			f.Close()
+			fmt.Fprintf(stderr, "protect token: %v\n", err)
+			return 1
+		}
+		_, err = fmt.Fprintln(f, apiTok)
+		closeErr := f.Close()
+		if err != nil {
+			fmt.Fprintf(stderr, "write token: %v\n", err)
+			return 1
+		}
+		if closeErr != nil {
+			fmt.Fprintf(stderr, "write token: %v\n", closeErr)
+			return 1
+		}
+		fmt.Fprintf(stdout, "OK: enrolled; API token written to %s (mode 0600)\n", *out)
 	}
+	return 0
 }
 
 type stringList []string
@@ -124,7 +177,50 @@ func splitHooks(s string) []string {
 	return out
 }
 
-func usage() {
-	fmt.Fprintln(os.Stderr, "usage:\n  ebs-agent backup  -server HOST -token TOK -datastore DS [-id NAME] [-pre CMD] [-post CMD] PATH...\n  ebs-agent restore -server HOST -token TOK -datastore DS [-id NAME] -dest DIR [-ts TS]")
-	os.Exit(2)
+// interspersedArgs brings flags before paths for flag.FlagSet. A literal --
+// ends option processing even when subsequent paths start with a dash.
+func interspersedArgs(fs *flag.FlagSet, args []string) ([]string, error) {
+	var flags, paths []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			paths = append(paths, args[i+1:]...)
+			break
+		}
+		if arg == "-" || !strings.HasPrefix(arg, "-") {
+			paths = append(paths, arg)
+			continue
+		}
+		name, _, hasValue := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		option := fs.Lookup(name)
+		if option == nil {
+			if name == "help" || name == "h" {
+				flags = append(flags, arg)
+				continue
+			}
+			return nil, fmt.Errorf("flag provided but not defined: -%s", name)
+		}
+		flags = append(flags, arg)
+		boolean, ok := option.Value.(interface{ IsBoolFlag() bool })
+		if hasValue || (ok && boolean.IsBoolFlag()) {
+			continue
+		}
+		if i+1 == len(args) || args[i+1] == "--" {
+			return nil, fmt.Errorf("flag needs an argument: -%s", name)
+		}
+		i++
+		flags = append(flags, args[i])
+	}
+	return append(append(flags, "--"), paths...), nil
+}
+
+func usage(w io.Writer) {
+	fmt.Fprintln(w, `usage:
+  ebs-agent enroll  -server HOST -port 8007 [-fingerprint SHA256] -token TOKEN -out /etc/ebs-agent.token
+  ebs-agent backup  -server HOST -port 8007 -token TOKEN -datastore main /etc /home --volume myapp_db
+  ebs-agent restore -server HOST -port 8007 -token TOKEN -datastore main -dest /restore
+  ebs-agent version
+
+The default port is 443. Use -port 8007 when connecting directly to a backup server.
+--version also prints the version. Use -- before paths that start with a dash.`)
 }

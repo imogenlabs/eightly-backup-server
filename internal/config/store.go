@@ -11,7 +11,10 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/internal/platform"
 )
 
-const basePath = "/var/lib/eightly-backup/"
+const defaultBasePath = "/var/lib/eightly-backup/"
+
+// Tests redirect storage with SetBasePath; production keeps the default.
+var basePath = defaultBasePath
 
 var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 

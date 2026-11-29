@@ -155,33 +155,49 @@ chmod +x ebs-agent-linux-amd64 && sudo mv ebs-agent-linux-amd64 /usr/local/bin/e
 On macOS, a manually-downloaded binary is quarantined by Gatekeeper — clear it
 with `xattr -d com.apple.quarantine ebs-agent-darwin-arm64` (or just use Homebrew).
 
-**Enroll the host** — mint a one-time enrollment token in the EBS UI (Security →
-Agents), then exchange it for a per-agent API token (the agent also pins the
-server's TLS fingerprint on first connect):
+**Enroll the host** — open Security → Agents in the EBS UI, choose Add agent,
+and run the command shown there. It includes the server address, port, certificate
+fingerprint, and a single-use enrollment token. For a server reached directly:
 
 ```bash
-ebs-agent enroll -server backup.eight.ly -token <enrollment-token> -out /etc/ebs-agent.token
+ebs-agent enroll -server backup.eight.ly -port 8007 -fingerprint SHA256 \
+  -token ENROLLMENT_TOKEN -out /etc/ebs-agent.token
 ```
+
+Replace the host, fingerprint and enrollment token with the values from the UI.
+The server serves HTTPS on port `8007`, using an uploaded certificate or creating
+and keeping its own self-signed certificate on first start. Plain HTTP continues
+to work on the same port for existing clients. `EBS_TLS=off` keeps the port
+plain-only when a proxy terminates TLS.
+
+The agent pins the certificate on first connect if `-fingerprint` is omitted and
+saves the pin in its user config directory (`ebs-agent/pins`). Later connections
+refuse a different certificate; verify an expected change in Security → Agents
+before updating the saved pin named in the error.
 
 **Back up** files and/or Docker volumes:
 
 ```bash
-ebs-agent backup -server backup.eight.ly -token "$(cat /etc/ebs-agent.token)" \
+ebs-agent backup -server backup.eight.ly -port 8007 -token "$(cat /etc/ebs-agent.token)" \
   -datastore main -id "$(hostname)" /etc /home/me/data --volume myapp_db
 ```
 
-Windows hosts snapshot via VSS automatically; `-pre`/`-post` run app-consistent
-hooks (e.g. `pg_dump`, `mysqldump`) around the backup.
+Use `-snapshot` to enable point-in-time snapshots (VSS on Windows).
+`-pre`/`-post` run app-consistent hooks (e.g. `pg_dump`, `mysqldump`) around the
+backup. Flags may follow paths; use `--` before paths that start with a dash.
 
 **Restore** (latest snapshot, or a specific one with `-ts`):
 
 ```bash
-ebs-agent restore -server backup.eight.ly -token "$(cat /etc/ebs-agent.token)" \
-  -datastore main -id myhost -dest /restore
+ebs-agent restore -server backup.eight.ly -port 8007 -token "$(cat /etc/ebs-agent.token)" \
+  -datastore main -id "$(hostname)" -dest /restore
 ```
 
+When restoring on another machine, use the original backup host's `-id`.
 The token can also be supplied via the `EBS_AGENT_TOKEN` environment variable.
-The default server port is `443`; override with `-port`.
+The agent's default port remains `443` for HTTPS proxies; use `-port 8007` when
+connecting directly to the server. `ebs-agent version` (or `--version`) prints
+the installed agent version.
 
 ## Build
 

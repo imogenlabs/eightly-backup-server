@@ -67,3 +67,25 @@ describe('first-run authentication', () => {
     expect(screen.queryByRole('button', { name: 'Create Admin Account' })).toBeNull();
   });
 });
+
+describe('agent enrollment navigation', () => {
+  it('opens Security > Agents for an admin', async () => {
+    window.history.replaceState({}, '', '/security/agents');
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      if (path === '/api/auth/status') return Response.json({ success: true, configured: true });
+      if (path === '/api/auth/me') return Response.json({ success: true, data: { id: 'owner-id', username: 'owner', role: 'admin' } });
+      if (path === '/api/agents/enroll-tokens') return Response.json({ success: true, data: [] });
+      if (path === '/api/config/fingerprint') return Response.json({ success: true, data: { fingerprint: 'a'.repeat(64), enabled: true } });
+      if (path === '/api/system/version') return Response.json({ version: 'test' });
+      if (path === '/api/node/status') return Response.json({ success: true, data: { uptime: '1h' } });
+      throw new Error(`Unexpected request: ${path}`);
+    }));
+
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: 'Agents' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Security' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Agents' }).getAttribute('href')).toBe('/security/agents');
+    window.history.replaceState({}, '', '/');
+  });
+});

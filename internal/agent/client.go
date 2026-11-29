@@ -2,11 +2,15 @@ package agent
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,21 +28,44 @@ type client struct {
 	token       string
 	http        *http.Client
 	Fingerprint string
+	initErr     error
 }
 
 func newClient(host string, port int, token, pinned string, allowPrivate bool) *client {
-	base := "https://" + host
-	if port != 0 && port != 443 {
-		base = fmt.Sprintf("https://%s:%d", host, port)
+	host = strings.Trim(host, "[]")
+	if port == 0 {
+		port = 443
 	}
-	c := &client{baseURL: strings.TrimRight(base, "/"), token: token}
-	// Genuine TOFU pinning: enforce a configured pin (mismatch fatal), validate
-	// against the trust store when unpinned, or capture-and-pin a self-signed
-	// cert on first contact and enforce it thereafter.
-	tlsCfg, _ := tlspin.New(pinned, host, func(fp string) error {
+	base := "https://" + net.JoinHostPort(host, strconv.Itoa(port))
+	c := &client{baseURL: base, token: token}
+	path, err := pinPath(host, port)
+	if err != nil {
+		c.initErr = err
+	} else {
+		saved, err := readPin(path)
+		if err != nil {
+			c.initErr = pinError(path, err)
+		}
+		if saved != "" {
+			if pinned != "" && tlspin.Normalize(pinned) != saved {
+				c.initErr = pinError(path, fmt.Errorf("TLS fingerprint mismatch between -fingerprint and saved pin"))
+			}
+			pinned = saved
+		}
+	}
+	tlsCfg, _ := tlspin.New(pinned, host, nil)
+	verify := tlsCfg.VerifyConnection
+	tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if err := verify(cs); err != nil {
+			return pinError(path, err)
+		}
+		fp := tlspin.Fingerprint(cs.PeerCertificates[0].Raw)
+		if err := storePin(path, fp); err != nil {
+			return pinError(path, err)
+		}
 		c.Fingerprint = fp
 		return nil
-	})
+	}
 	c.http = &http.Client{Timeout: 2 * time.Hour, Transport: &http.Transport{
 		TLSClientConfig:       tlsCfg,
 		ResponseHeaderTimeout: 60 * time.Second,
@@ -48,11 +75,20 @@ func newClient(host string, port int, token, pinned string, allowPrivate bool) *
 }
 
 func (c *client) do(req *http.Request) (*http.Response, error) {
+	if c.initErr != nil {
+		return nil, c.initErr
+	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if errors.Is(err, http.ErrSchemeMismatch) {
+			return nil, fmt.Errorf("connect to %s: this port answers plain HTTP; enable HTTPS on the backup server and try -port 8007 when connecting directly: %w", c.baseURL, err)
+		}
+		if _, ok := errors.AsType[*net.OpError](err); ok {
+			return nil, fmt.Errorf("connect to %s: check the server address and HTTPS listener; try -port 8007 when connecting directly: %w", c.baseURL, err)
+		}
 		return nil, fmt.Errorf("connect to %s: %w", c.baseURL, err)
 	}
 	if resp.StatusCode == http.StatusUnauthorized {

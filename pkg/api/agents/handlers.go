@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -127,12 +128,16 @@ func (h *Handler) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "failed to issue token")
 		return
 	}
+	// The agent sends its hostname, and hostnames carry dots ("Mac.local",
+	// "db1.example.com") that token names do not allow. The enrollment token
+	// is already spent, so the name must not be a reason to fail.
+	agentName := tokenNameUnsafe.ReplaceAllString(req.Agent, "-")
 	at := cfg.APIToken{
-		Name: "agent-" + req.Agent, UserID: uid, Role: "user", Enabled: true, SecretHash: hash,
+		Name: "agent-" + agentName, UserID: uid, Role: "user", Enabled: true, SecretHash: hash,
 		Comment: "enrolled agent " + req.Agent, CreatedAt: time.Now().UTC(),
 	}
 	if _, err := h.mgr.APITokens.Create(at); err != nil {
-		at.Name = "agent-" + req.Agent + "-" + time.Now().UTC().Format("20060102150405")
+		at.Name = "agent-" + agentName + "-" + time.Now().UTC().Format("20060102150405")
 		if _, err2 := h.mgr.APITokens.Create(at); err2 != nil {
 			// Log internals; return a generic message (SA-027 / EBS-98).
 			log.Printf("[agents] issue API token for %q failed: %v", req.Agent, err2)
@@ -142,6 +147,8 @@ func (h *Handler) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	}
 	writeOK(w, map[string]string{"token": plaintext, "name": at.Name})
 }
+
+var tokenNameUnsafe = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
 
 func writeOK(w http.ResponseWriter, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
