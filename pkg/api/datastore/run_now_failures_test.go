@@ -57,11 +57,16 @@ func checkFailedRun(t *testing.T, rec *httptest.ResponseRecorder, tk tasks.Task)
 
 func runSyncNow(t *testing.T, name, direction string, h *Handler, mux http.Handler) *httptest.ResponseRecorder {
 	t.Helper()
+	return runJobNow(t, name, ds.SyncJob{Name: "j", Remote: "offsite", RemoteDatastore: "x", Direction: direction, Schedule: "daily"}, mux)
+}
+
+func runJobNow(t *testing.T, name string, job ds.SyncJob, mux http.Handler) *httptest.ResponseRecorder {
+	t.Helper()
 	jm, err := ds.NewJobManager(name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := jm.SyncJobs.Create(ds.SyncJob{Name: "j", Remote: "offsite", RemoteDatastore: "x", Direction: direction, Schedule: "daily"}); err != nil {
+	if _, err := jm.SyncJobs.Create(job); err != nil {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
@@ -105,5 +110,58 @@ func TestRunNowCleanPushStaysDone(t *testing.T) {
 	rec := runSyncNow(t, "runnow-clean", "push", h, mux)
 	if rec.Code != http.StatusOK || lastTask(t, "runnow-clean", "sync").Status != tasks.StatusDone {
 		t.Errorf("clean run: %d, task %q", rec.Code, lastTask(t, "runnow-clean", "sync").Status)
+	}
+}
+
+// A job made with "Cloud" has no remote; Run now must push to its target
+// instead of looking the missing remote up.
+func TestRunNowCloudJobPushesToItsTarget(t *testing.T) {
+	h, mux := runNowFixture(t, "runnow-cloudjob")
+	var gotBucket string
+	h.pushToCloud = func(_ context.Context, _ string, ct cloud.Target, _ func(int, int, string)) (*cloud.PushResult, error) {
+		gotBucket = ct.Bucket
+		return &cloud.PushResult{SnapshotsPushed: 1}, nil
+	}
+	h.pushToRemote = func(string, *syncengine.Client, string, func(int, int, string)) (*syncengine.SyncResult, error) {
+		t.Error("a cloud job must not run a remote push")
+		return nil, nil
+	}
+	h.pullFromRemote = func(string, *syncengine.Client, string, func(int, int, string)) (*syncengine.SyncResult, error) {
+		t.Error("a cloud job must not pull")
+		return nil, nil
+	}
+	rec := runJobNow(t, "runnow-cloudjob", ds.SyncJob{Name: "j", Direction: "cloud", Target: "bucket", Schedule: "daily"}, mux)
+	if rec.Code != http.StatusOK || gotBucket != "b" {
+		t.Fatalf("run now: %d %s, bucket %q", rec.Code, rec.Body.String(), gotBucket)
+	}
+	if tk := lastTask(t, "runnow-cloudjob", "cloud-push"); tk.Status != tasks.StatusDone {
+		t.Errorf("task = %q, want done", tk.Status)
+	}
+}
+
+func TestRunNowCloudJobWithAFailedSnapshotEndsFailed(t *testing.T) {
+	h, mux := runNowFixture(t, "runnow-cloudjob-fail")
+	h.pushToCloud = func(context.Context, string, cloud.Target, func(int, int, string)) (*cloud.PushResult, error) {
+		return &cloud.PushResult{Errors: []string{lostSnapshot}}, nil
+	}
+	rec := runJobNow(t, "runnow-cloudjob-fail", ds.SyncJob{Name: "j", Direction: "cloud", Target: "bucket", Schedule: "daily"}, mux)
+	checkFailedRun(t, rec, lastTask(t, "runnow-cloudjob-fail", "cloud-push"))
+}
+
+func TestRunNowCloudJobNeedsAConfiguredTarget(t *testing.T) {
+	_, mux := runNowFixture(t, "runnow-cloudjob-none")
+	for _, target := range []string{"", "nope"} {
+		rec := runJobNow(t, "runnow-cloudjob-none", ds.SyncJob{Name: "j" + target, Direction: "cloud", Target: target, Schedule: "daily"}, mux)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("target %q: got %d, want 400", target, rec.Code)
+		}
+	}
+}
+
+func TestRunNowUnknownDirectionIsRefused(t *testing.T) {
+	_, mux := runNowFixture(t, "runnow-weird")
+	rec := runSyncNow(t, "runnow-weird", "sideways", nil, mux)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "sideways") {
+		t.Errorf("got %d %s, want 400 naming the direction", rec.Code, rec.Body.String())
 	}
 }

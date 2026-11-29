@@ -1,6 +1,7 @@
 package datastore
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -142,6 +143,15 @@ func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string)
 	}
 	if job == nil {
 		writeErr(w, http.StatusNotFound, "sync job not found")
+		return
+	}
+	switch job.Direction {
+	case "cloud":
+		h.runCloudPush(w, context.Background(), c, job.Target)
+		return
+	case "", "pull", "push":
+	default:
+		writeErr(w, http.StatusBadRequest, "sync job has unknown direction '"+job.Direction+"'")
 		return
 	}
 	remote := h.cfgMgr.Remotes.Get(job.Remote)

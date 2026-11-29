@@ -1,6 +1,7 @@
 package datastore
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -47,7 +48,15 @@ func (h *Handler) handleCloudPush(w http.ResponseWriter, r *http.Request, name s
 	if c == nil {
 		return
 	}
-	tgt := h.cfgMgr.S3Targets.Get(r.URL.Query().Get("target"))
+	h.runCloudPush(w, r.Context(), *c, r.URL.Query().Get("target"))
+}
+
+// runCloudPush pushes the datastore to the named cloud target as a "cloud-push"
+// task, under the store lock so GC cannot run between a chunk upload and the
+// snapshot that needs it. The cloud-push endpoint and a cloud sync job's
+// "Run now" both come through here.
+func (h *Handler) runCloudPush(w http.ResponseWriter, ctx context.Context, c ds.Config, target string) {
+	tgt := h.cfgMgr.S3Targets.Get(target)
 	if tgt == nil {
 		writeErr(w, http.StatusBadRequest, "unknown cloud target — configure one in Configuration > Cloud Targets")
 		return
@@ -61,8 +70,9 @@ func (h *Handler) handleCloudPush(w http.ResponseWriter, r *http.Request, name s
 		AccessKeyID: tgt.AccessKeyID, SecretKey: tgt.SecretKey, Prefix: tgt.Prefix,
 		UseSSL: tgt.UseSSL, ObjectLockDays: tgt.ObjectLockDays, AllowPrivate: tgt.AllowPrivate,
 	}
-	t := tasks.Default.Start(name, "cloud-push", time.Now())
-	result, err := h.pushToCloud(r.Context(), c.Path, ct, func(cur, total int, stage string) {
+	defer bkp.LockStore(c.Path)()
+	t := tasks.Default.Start(c.Name, "cloud-push", time.Now())
+	result, err := h.pushToCloud(ctx, c.Path, ct, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
 	var failed error
@@ -75,7 +85,7 @@ func (h *Handler) handleCloudPush(w http.ResponseWriter, r *http.Request, name s
 		return
 	}
 	if failed != nil {
-		log.Printf("[cloud-push] %s: %v", name, failed)
+		log.Printf("[cloud-push] %s: %v", c.Name, failed)
 		writeErr(w, http.StatusBadGateway, failed.Error())
 		return
 	}
