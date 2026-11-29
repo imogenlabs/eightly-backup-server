@@ -86,6 +86,9 @@ func (t Target) putOpts(contentType string) minio.PutObjectOptions {
 	if t.ObjectLockDays > 0 {
 		o.Mode = minio.Compliance
 		o.RetainUntilDate = t.lockUntil()
+		// S3 refuses a write with Object Lock parameters unless it carries a
+		// Content-MD5 or checksum header.
+		o.SendContentMd5 = true
 	}
 	return o
 }
