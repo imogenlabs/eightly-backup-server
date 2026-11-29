@@ -219,6 +219,11 @@ func sourceName(dir string) string {
 	return name + "/"
 }
 
+// uploadBatchBytes is how much chunk data backupFile holds before it asks the
+// server what it is missing. Peak memory is about this plus one chunk, whatever
+// the file's size.
+const uploadBatchBytes = 8 << 20
+
 func backupFile(c *client, sessionID, abs, rel string, result *BackupResult, logf func(string, ...interface{})) error {
 	f, err := os.Open(abs)
 	if err != nil {
@@ -226,46 +231,67 @@ func backupFile(c *client, sessionID, abs, rel string, result *BackupResult, log
 	}
 	defer f.Close()
 
-	infos, blobs, err := chunkfmt.NewChunker(avgChunkSize).ScanReader(f)
-	if err != nil {
-		return err
+	var entries []chunkfmt.DynamicEntry
+	var end uint64
+
+	// The file is streamed: chunks collect into a batch, the server is asked which
+	// of them it lacks, and only those are compressed and uploaded (digest is over
+	// the plaintext, matching the chunk store).
+	var (
+		batch   = make([]byte, 0, uploadBatchBytes+4*avgChunkSize)
+		lens    []int
+		digests []string
+	)
+	flush := func() error {
+		if len(digests) == 0 {
+			return nil
+		}
+		missing, err := c.CheckChunks(sessionID, digests)
+		if err != nil {
+			return err
+		}
+		missingSet := make(map[string]bool, len(missing))
+		for _, m := range missing {
+			missingSet[m] = true
+		}
+		off := 0
+		for i, dig := range digests {
+			blob := batch[off : off+lens[i]]
+			off += lens[i]
+			if !missingSet[dig] {
+				continue
+			}
+			compressed, cerr := chunkfmt.CompressChunk(blob)
+			if cerr != nil {
+				return cerr
+			}
+			if uerr := c.UploadChunk(sessionID, dig, compressed); uerr != nil {
+				return uerr
+			}
+			result.ChunksPushed++
+		}
+		batch, lens, digests = batch[:0], lens[:0], digests[:0]
+		return nil
 	}
 
-	// Determine which chunks the server is missing, then upload only those
-	// (compressed; digest is over the plaintext, matching the chunk store).
-	var digests []string
-	entries := make([]chunkfmt.DynamicEntry, 0, len(infos))
-	var end uint64
-	for _, info := range infos {
-		dig := hex.EncodeToString(info.Digest[:])
-		digests = append(digests, dig)
+	err = chunkfmt.NewChunker(avgChunkSize).ScanStream(f, func(info chunkfmt.ChunkInfo, data []byte) error {
 		end += uint64(info.Length)
 		entries = append(entries, chunkfmt.DynamicEntry{EndOffset: end, Digest: info.Digest})
 		result.BytesRead += info.Length
-	}
-	result.ChunksTotal += len(infos)
-
-	missing, err := c.CheckChunks(sessionID, digests)
+		result.ChunksTotal++
+		digests = append(digests, hex.EncodeToString(info.Digest[:]))
+		lens = append(lens, len(data))
+		batch = append(batch, data...)
+		if len(batch) >= uploadBatchBytes {
+			return flush()
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	missingSet := map[string]bool{}
-	for _, m := range missing {
-		missingSet[m] = true
-	}
-	for i := range infos {
-		dig := digests[i]
-		if !missingSet[dig] {
-			continue
-		}
-		compressed, cerr := chunkfmt.CompressChunk(blobs[i])
-		if cerr != nil {
-			return cerr
-		}
-		if uerr := c.UploadChunk(sessionID, dig, compressed); uerr != nil {
-			return uerr
-		}
-		result.ChunksPushed++
+	if err := flush(); err != nil {
+		return err
 	}
 
 	didx, err := encodeDynamicIndex(entries)
