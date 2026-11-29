@@ -58,7 +58,10 @@ func (f *fakePusher) CancelSession(string) error { f.cancelled++; return nil }
 
 func buildLocalSnapshot(t *testing.T, local string) []string {
 	t.Helper()
-	cs := bkp.NewChunkStore(local)
+	cs, err := bkp.NewEncryptedChunkStore(local)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := cs.Init(); err != nil {
 		t.Fatal(err)
 	}

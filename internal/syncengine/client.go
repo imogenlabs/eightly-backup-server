@@ -287,11 +287,12 @@ func (c *Client) CheckChunks(sessionID string, digests []string) ([]string, erro
 	return out.Missing, nil
 }
 
-// UploadChunk uploads a chunk's raw on-disk bytes under its digest.
+// UploadChunk uploads zstd-compressed chunk plaintext under its digest. The
+// remote decompresses it and checks the digest before storing.
 func (c *Client) UploadChunk(sessionID, digest string, data []byte) error {
 	resp, err := c.post("/api/backup/"+url.PathEscape(sessionID)+"/chunk",
 		c.throttle(bytes.NewReader(data)), "application/octet-stream",
-		map[string]string{"X-Chunk-Digest": digest, "X-Chunk-Mode": "raw"})
+		map[string]string{"X-Chunk-Digest": digest, "X-Chunk-Mode": "compressed"})
 	if err != nil {
 		return err
 	}
