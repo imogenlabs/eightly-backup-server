@@ -193,6 +193,13 @@ ebs-agent restore -server backup.eight.ly -port 8007 -token "$(cat /etc/ebs-agen
   -datastore main -id "$(hostname)" -dest /restore
 ```
 
+Files come back under the name of the folder they were backed up from: backing
+up `/etc` and `/home/me/data` restores to `/restore/etc/...` and
+`/restore/data/...`, with every file name exactly as it was. If two sources share
+a folder name and both hold a file at the same path, the backup is refused before
+anything is sent; back them up in separate runs or with different `-id`s. Upgrade the server before the agents: a newer agent refuses to
+back up to an older server rather than store names it would restore wrongly.
+
 When restoring on another machine, use the original backup host's `-id`.
 The token can also be supplied via the `EBS_AGENT_TOKEN` environment variable.
 The agent's default port remains `443` for HTTPS proxies; use `-port 8007` when
