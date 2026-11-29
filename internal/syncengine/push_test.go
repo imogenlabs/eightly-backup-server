@@ -22,6 +22,7 @@ type fakePusher struct {
 	finished        int
 	cancelled       int
 	failUploadChunk bool
+	pathFormats     []int
 }
 
 func newFakePusher() *fakePusher {
@@ -35,7 +36,8 @@ func newFakePusher() *fakePusher {
 func (f *fakePusher) ListSnapshots(_, typ, id string) ([]string, error) {
 	return f.remoteSnaps[typ+"/"+id], nil
 }
-func (f *fakePusher) CreateSession(_, _, _, _ string) (string, error) {
+func (f *fakePusher) CreateSession(_, _, _, _ string, pathFormat int) (string, error) {
+	f.pathFormats = append(f.pathFormats, pathFormat)
 	f.sessions++
 	return fmt.Sprintf("sess%d", f.sessions), nil
 }

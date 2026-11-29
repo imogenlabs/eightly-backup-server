@@ -15,7 +15,7 @@ import (
 // *Client satisfies it; tests use a fake.
 type RemotePusher interface {
 	ListSnapshots(datastore, typ, id string) ([]string, error) // to skip snapshots the remote already has
-	CreateSession(datastore, typ, id, backupTime string) (string, error)
+	CreateSession(datastore, typ, id, backupTime string, pathFormat int) (string, error)
 	CheckChunks(sessionID string, digests []string) ([]string, error)
 	UploadChunk(sessionID, digest string, data []byte) error
 	UploadFile(sessionID, action, filename string, data []byte) error
@@ -93,11 +93,15 @@ func pushSnapshot(localPath string, cs *bkp.ChunkStore, pusher RemotePusher, rem
 	snapDir := filepath.Join(localPath, typ, id, ts)
 	manifest, mErr := chunkfmt.ReadManifest(snapDir)
 	backupTime := ts
-	if mErr == nil && !manifest.BackupTime.IsZero() {
-		backupTime = manifest.BackupTime.UTC().Format("2006-01-02T15:04:05Z07:00")
+	pathFormat := 0
+	if mErr == nil {
+		if !manifest.BackupTime.IsZero() {
+			backupTime = manifest.BackupTime.UTC().Format("2006-01-02T15:04:05Z07:00")
+		}
+		pathFormat = manifest.PathFormat
 	}
 
-	sessionID, err := pusher.CreateSession(remoteDatastore, typ, id, backupTime)
+	sessionID, err := pusher.CreateSession(remoteDatastore, typ, id, backupTime, pathFormat)
 	if err != nil {
 		return fmt.Errorf("create remote session: %w", err)
 	}

@@ -262,16 +262,28 @@ func (c *Client) postJSON(path string, reqBody, out interface{}) error {
 }
 
 // CreateSession opens a backup session on the remote and returns its ID.
-func (c *Client) CreateSession(datastore, typ, id, backupTime string) (string, error) {
+// pathFormat is how the snapshot's index names encode file paths (0 = the
+// original scheme, sent as nothing). A remote that does not echo a non-zero
+// format back would write a manifest that restores to the wrong names, so the
+// session is cancelled and the snapshot fails instead.
+func (c *Client) CreateSession(datastore, typ, id, backupTime string, pathFormat int) (string, error) {
 	var out struct {
-		ID string `json:"id"`
+		ID         string `json:"id"`
+		PathFormat int    `json:"path_format"`
 	}
-	body := map[string]string{"store": datastore, "backup_type": typ, "backup_id": id, "backup_time": backupTime}
+	body := map[string]interface{}{"store": datastore, "backup_type": typ, "backup_id": id, "backup_time": backupTime}
+	if pathFormat != 0 {
+		body["path_format"] = pathFormat
+	}
 	if err := c.postJSON("/api/backup", body, &out); err != nil {
 		return "", err
 	}
 	if out.ID == "" {
 		return "", fmt.Errorf("remote returned an empty session id")
+	}
+	if pathFormat != 0 && out.PathFormat != pathFormat {
+		_ = c.CancelSession(out.ID)
+		return "", fmt.Errorf("the receiving server is too old to keep this backup's file names; upgrade it first")
 	}
 	return out.ID, nil
 }

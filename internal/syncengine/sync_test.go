@@ -191,3 +191,22 @@ func TestRunSyncFailureLeavesNoPartialSnapshot(t *testing.T) {
 		t.Errorf("unexpected leftover in group dir: %s", e.Name())
 	}
 }
+
+// A pulled snapshot keeps the manifest's path_format, or an agent restore from
+// the copy would decode its file names the old way.
+func TestRunSyncKeepsPathFormat(t *testing.T) {
+	local := t.TempDir()
+	f, _ := buildFake()
+	f.manifests["vm/100/2026-06-05T12:00:00Z"].PathFormat = chunkfmt.PathFormatEscaped
+
+	if _, err := RunSync(local, f, "remote", nil); err != nil {
+		t.Fatal(err)
+	}
+	m, err := chunkfmt.ReadManifest(filepath.Join(local, "vm", "100", "2026-06-05T12:00:00Z"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.PathFormat != chunkfmt.PathFormatEscaped {
+		t.Errorf("pulled manifest path_format = %d, want %d", m.PathFormat, chunkfmt.PathFormatEscaped)
+	}
+}
