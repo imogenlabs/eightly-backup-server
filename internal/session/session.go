@@ -35,6 +35,11 @@ var validBackupID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 // layer maps it to HTTP 429 Too Many Requests (EBS-115).
 var ErrTooManySessions = errors.New("too many active backup sessions")
 
+// ErrSnapshotExists is returned when a session asks for a snapshot that is
+// already finished, or that another live session is writing. The API layer maps
+// it to HTTP 409 (EBS-202).
+var ErrSnapshotExists = errors.New("a backup with this type, id and time already exists or is being uploaded")
+
 // DefaultMaxSessions caps concurrent in-flight upload sessions server-wide.
 const DefaultMaxSessions = 50
 
@@ -98,6 +103,9 @@ type BackupSession struct {
 	lastAccess time.Time
 	chunks     int64
 	finished   bool
+	// ownsDir is true when this session created its snapshot folder, so Cancel
+	// and expiry know the folder is theirs to remove (EBS-202).
+	ownsDir bool
 }
 
 func (s *BackupSession) Touch() {
@@ -209,6 +217,16 @@ func (sm *SessionManager) CreateForOwner(storeName, backupType, backupID string,
 	// the count cannot be raced past the limit (EBS-115). The cap check and the
 	// insert must be atomic; the heavier filesystem work below is reserved first.
 	sm.mu.Lock()
+	for _, other := range sm.sessions {
+		if other.SnapDir == snapDir {
+			sm.mu.Unlock()
+			return nil, ErrSnapshotExists
+		}
+	}
+	if _, err := os.Stat(filepath.Join(snapDir, "index.json")); err == nil {
+		sm.mu.Unlock()
+		return nil, ErrSnapshotExists
+	}
 	if sm.maxSessions > 0 && len(sm.sessions) >= sm.maxSessions {
 		sm.mu.Unlock()
 		return nil, fmt.Errorf("%w: %d active (limit %d)", ErrTooManySessions, len(sm.sessions), sm.maxSessions)
@@ -242,7 +260,16 @@ func (sm *SessionManager) CreateForOwner(storeName, backupType, backupID string,
 
 	// Filesystem setup happens after the slot is reserved. If it fails, release
 	// the slot so a failed Create does not permanently consume a cap slot.
-	if err := os.MkdirAll(snapDir, 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(snapDir), 0700); err != nil {
+		sm.releaseSlot(session.ID)
+		return nil, fmt.Errorf("create snapshot dir: %w", err)
+	}
+	// Mkdir, not MkdirAll, so we know whether the folder is ours to clean up. A
+	// leftover folder without index.json is reused but never removed by us.
+	switch err := os.Mkdir(snapDir, 0700); {
+	case err == nil:
+		session.ownsDir = true
+	case !errors.Is(err, os.ErrExist):
 		sm.releaseSlot(session.ID)
 		return nil, fmt.Errorf("create snapshot dir: %w", err)
 	}
@@ -315,7 +342,10 @@ func (sm *SessionManager) Finish(sessionID string) (*chunkfmt.Manifest, error) {
 		return nil, fmt.Errorf("sign manifest: %w", err)
 	}
 
-	if err := chunkfmt.WriteManifest(s.SnapDir, m); err != nil {
+	if err := chunkfmt.WriteManifestNew(s.SnapDir, m); err != nil {
+		if errors.Is(err, chunkfmt.ErrManifestExists) {
+			return nil, ErrSnapshotExists
+		}
 		return nil, fmt.Errorf("write manifest: %w", err)
 	}
 
@@ -333,9 +363,22 @@ func (sm *SessionManager) Cancel(sessionID string) error {
 	delete(sm.sessions, sessionID)
 	sm.mu.Unlock()
 
-	os.RemoveAll(s.SnapDir)
+	s.removeOwnDir()
 	log.Printf("[backup] session %s cancelled", sessionID[:8])
 	return nil
+}
+
+// removeOwnDir deletes the snapshot folder only if this session created it and
+// no manifest has been published there, so cancel and expiry can never take a
+// finished backup with them (EBS-202).
+func (s *BackupSession) removeOwnDir() {
+	if !s.ownsDir {
+		return
+	}
+	if _, err := os.Stat(filepath.Join(s.SnapDir, "index.json")); err == nil {
+		return
+	}
+	os.RemoveAll(s.SnapDir)
 }
 
 func (sm *SessionManager) ActiveCount() int {
@@ -386,18 +429,23 @@ func (sm *SessionManager) cleanup() {
 		case <-sm.stop:
 			return
 		case now := <-ticker.C:
-			sm.mu.Lock()
-			for id, s := range sm.sessions {
-				s.mu.Lock()
-				idle := now.Sub(s.lastAccess)
-				s.mu.Unlock()
-				if idle > sm.timeout {
-					delete(sm.sessions, id)
-					os.RemoveAll(s.SnapDir)
-					log.Printf("[backup] session %s expired (idle %s)", id[:8], idle.Round(time.Minute))
-				}
-			}
-			sm.mu.Unlock()
+			sm.expireIdle(now)
+		}
+	}
+}
+
+// expireIdle drops sessions idle for longer than the timeout as of now.
+func (sm *SessionManager) expireIdle(now time.Time) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	for id, s := range sm.sessions {
+		s.mu.Lock()
+		idle := now.Sub(s.lastAccess)
+		s.mu.Unlock()
+		if idle > sm.timeout {
+			delete(sm.sessions, id)
+			s.removeOwnDir()
+			log.Printf("[backup] session %s expired (idle %s)", id[:8], idle.Round(time.Minute))
 		}
 	}
 }

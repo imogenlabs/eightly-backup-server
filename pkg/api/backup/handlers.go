@@ -105,6 +105,10 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 			apierr.WriteError(w, r, http.StatusTooManyRequests, "too many concurrent backup sessions; retry shortly", nil)
 			return
 		}
+		if errors.Is(err, session.ErrSnapshotExists) {
+			apierr.WriteError(w, r, http.StatusConflict, "a backup with this type, id and time already exists or is being uploaded", nil)
+			return
+		}
 		apierr.WriteError(w, r, http.StatusBadRequest, "could not start backup session", err)
 		return
 	}
@@ -305,6 +309,10 @@ func (h *Handler) handleFinish(w http.ResponseWriter, r *http.Request, sessionID
 		return
 	}
 	m, err := h.sessions.Finish(sessionID)
+	if errors.Is(err, session.ErrSnapshotExists) {
+		writeErr(w, http.StatusConflict, "a finished backup already exists for this snapshot")
+		return
+	}
 	if err != nil {
 		serverErr(w, "session.Finish", err)
 		return

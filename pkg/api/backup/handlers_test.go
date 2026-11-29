@@ -408,3 +408,39 @@ func TestUploadChunkUnknownModeRejected(t *testing.T) {
 		t.Fatalf("unknown mode: want 400 got %d", w.Code)
 	}
 }
+
+// EBS-202: a second session for a finished snapshot, or for one that is still
+// uploading, is refused with 409 and the finished backup is untouched.
+func TestCreateSession_ConflictOnExistingSnapshot(t *testing.T) {
+	_, handler := setup(t)
+	body := `{"store":"test-store","backup_type":"vm","backup_id":"100","backup_time":"2026-01-01T10:00:00Z"}`
+	post := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	first := post("/api/backup")
+	if first.Code != http.StatusOK {
+		t.Fatalf("first create: %d %s", first.Code, first.Body)
+	}
+	if rec := post("/api/backup"); rec.Code != http.StatusConflict {
+		t.Fatalf("concurrent create: want 409, got %d", rec.Code)
+	}
+
+	var env struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	json.Unmarshal(first.Body.Bytes(), &env)
+	fin := httptest.NewRecorder()
+	handler.ServeHTTP(fin, httptest.NewRequest(http.MethodPost, "/api/backup/"+env.Data.ID+"/finish", nil))
+	if fin.Code != http.StatusOK {
+		t.Fatalf("finish: %d %s", fin.Code, fin.Body)
+	}
+	if rec := post("/api/backup"); rec.Code != http.StatusConflict {
+		t.Fatalf("create after finish: want 409, got %d", rec.Code)
+	}
+}
