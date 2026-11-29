@@ -73,9 +73,14 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 		BackupType string `json:"backup_type"`
 		BackupID   string `json:"backup_id"`
 		BackupTime string `json:"backup_time"`
+		PathFormat int    `json:"path_format"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if req.PathFormat != 0 && req.PathFormat != chunkfmt.PathFormatEscaped {
+		writeErr(w, http.StatusBadRequest, "unsupported path_format")
 		return
 	}
 
@@ -112,6 +117,7 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, http.StatusBadRequest, "could not start backup session", err)
 		return
 	}
+	sess.PathFormat = req.PathFormat
 	writeOK(w, sess)
 }
 
@@ -265,12 +271,21 @@ func (h *Handler) handleUploadFile(w http.ResponseWriter, r *http.Request, sessi
 		writeErr(w, http.StatusBadRequest, "invalid filename (must end with "+ext+")")
 		return
 	}
-	h.saveFile(w, r, session, filename, 128*1024*1024)
+	// Two files under one name would silently replace each other, and the backup
+	// would still report success (EBS-203).
+	if !session.ReserveIndex(filename) {
+		writeErr(w, http.StatusConflict, "index "+filename+" already uploaded in this session")
+		return
+	}
+	if !h.saveFile(w, r, session, filename, 128*1024*1024) {
+		session.ReleaseIndex(filename)
+	}
 }
 
-func (h *Handler) saveFile(w http.ResponseWriter, r *http.Request, session *session.BackupSession, filename string, maxSize int64) {
+// saveFile reports whether the file was stored.
+func (h *Handler) saveFile(w http.ResponseWriter, r *http.Request, session *session.BackupSession, filename string, maxSize int64) bool {
 	if !acquireIngest(w, r) {
-		return
+		return false
 	}
 	defer releaseIngest()
 
@@ -290,17 +305,18 @@ func (h *Handler) saveFile(w http.ResponseWriter, r *http.Request, session *sess
 		if errors.As(err, &maxErr) {
 			os.Remove(tmp)
 			writeErr(w, http.StatusRequestEntityTooLarge, "file too large")
-			return
+			return false
 		}
 		os.Remove(tmp)
 		serverErr(w, "streamFileAtomic", err)
-		return
+		return false
 	}
 
 	writeOK(w, map[string]interface{}{
 		"filename": filename,
 		"size":     written,
 	})
+	return true
 }
 
 func (h *Handler) handleFinish(w http.ResponseWriter, r *http.Request, sessionID string) {

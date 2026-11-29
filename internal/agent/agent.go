@@ -77,9 +77,9 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 		return nil, err
 	}
 
-	client := newClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
+	client := newBackupClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
 	ts := time.Now().UTC().Format("2006-01-02T15:04:05Z07:00")
-	sessionID, err := client.CreateSession(cfg.Datastore, "host", id, ts)
+	sessionID, err := client.CreateSession(cfg.Datastore, "host", id, ts, chunkfmt.PathFormatEscaped)
 	if err != nil {
 		return nil, fmt.Errorf("open backup session: %w", err)
 	}
@@ -110,6 +110,9 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 		files = append(files, vfiles...)
 		logf("docker volume %s: %d files", vol, len(vfiles))
 	}
+	if err := checkIndexNames(files); err != nil {
+		return nil, err
+	}
 	for _, f := range files {
 		// Read through the snapshot (a no-op passthrough unless VSS is active);
 		// the rel key is always the original so restore is layout-stable.
@@ -134,8 +137,40 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 
 type fileEntry struct{ abs, rel string }
 
-// collectFiles expands the configured paths into a flat list of regular files
-// with forward-slash relative keys (stable across OSes).
+// newBackupClient is a seam so tests can point Backup at a plain-http server.
+var newBackupClient = newClient
+
+// checkIndexNames stops the run before anything uploads if two files would
+// share an index on the server, rather than letting one silently replace the
+// other.
+func checkIndexNames(files []fileEntry) error {
+	seen := make(map[string]fileEntry, len(files))
+	for _, f := range files {
+		name := encodeIndexName(f.rel)
+		if prev, dup := seen[name]; dup {
+			return fmt.Errorf("%s and %s would both be stored as %s; back them up in separate runs or with different -id",
+				displayPath(prev), displayPath(f), f.rel)
+		}
+		seen[name] = f
+	}
+	return nil
+}
+
+// displayPath names a file as it sits on disk; volume files have no single host
+// path, so they are shown by their backup path.
+func displayPath(f fileEntry) string {
+	if strings.HasPrefix(f.rel, "volume/") {
+		return f.rel
+	}
+	if abs, err := filepath.Abs(f.abs); err == nil {
+		return abs
+	}
+	return f.abs
+}
+
+// collectFiles expands the configured paths into a flat list of regular files.
+// Each key is relative to the parent of its source, with forward slashes, so a
+// source folder keeps its own name: /etc/app/config.json is app/config.json.
 func collectFiles(paths []string) ([]fileEntry, error) {
 	var out []fileEntry
 	for _, p := range paths {
@@ -148,6 +183,7 @@ func collectFiles(paths []string) ([]fileEntry, error) {
 			continue
 		}
 		root := p
+		prefix := sourceName(p)
 		err = filepath.Walk(p, func(path string, fi os.FileInfo, werr error) error {
 			if werr != nil {
 				return werr
@@ -159,7 +195,7 @@ func collectFiles(paths []string) ([]fileEntry, error) {
 			if rerr != nil {
 				return rerr
 			}
-			out = append(out, fileEntry{abs: path, rel: filepath.ToSlash(rel)})
+			out = append(out, fileEntry{abs: path, rel: prefix + filepath.ToSlash(rel)})
 			return nil
 		})
 		if err != nil {
@@ -167,6 +203,20 @@ func collectFiles(paths []string) ([]fileEntry, error) {
 		}
 	}
 	return out, nil
+}
+
+// sourceName is the folder's own name plus a slash, or "" for a filesystem root
+// (which has no name to keep).
+func sourceName(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		abs = filepath.Clean(dir)
+	}
+	name := filepath.Base(abs)
+	if name == "." || strings.ContainsRune(name, filepath.Separator) {
+		return ""
+	}
+	return name + "/"
 }
 
 func backupFile(c *client, sessionID, abs, rel string, result *BackupResult, logf func(string, ...interface{})) error {
@@ -218,14 +268,11 @@ func backupFile(c *client, sessionID, abs, rel string, result *BackupResult, log
 		result.ChunksPushed++
 	}
 
-	// Upload the file's dynamic index. Slashes in rel are kept as a flat name.
-	var didx []byte
-	didx, err = encodeDynamicIndex(entries)
+	didx, err := encodeDynamicIndex(entries)
 	if err != nil {
 		return err
 	}
-	name := strings.ReplaceAll(rel, "/", "__") + ".didx"
-	return c.UploadFile(sessionID, "dynamic-index", name, didx)
+	return c.UploadFile(sessionID, "dynamic-index", encodeIndexName(rel), didx)
 }
 
 // runHooks executes operator-supplied pre/post backup commands.

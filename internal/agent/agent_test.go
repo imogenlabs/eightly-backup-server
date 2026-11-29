@@ -10,7 +10,7 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
-func TestCollectFilesFlattensDir(t *testing.T) {
+func TestCollectFilesKeepsSourceFolderName(t *testing.T) {
 	dir := t.TempDir()
 	os.MkdirAll(filepath.Join(dir, "sub"), 0o755)
 	os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a"), 0o644)
@@ -28,7 +28,8 @@ func TestCollectFilesFlattensDir(t *testing.T) {
 	for _, f := range files {
 		rels[f.rel] = true
 	}
-	if !rels["a.txt"] || !rels["sub/b.txt"] {
+	top := filepath.Base(dir) + "/"
+	if !rels[top+"a.txt"] || !rels[top+"sub/b.txt"] {
 		t.Errorf("unexpected rel keys: %v", rels)
 	}
 }

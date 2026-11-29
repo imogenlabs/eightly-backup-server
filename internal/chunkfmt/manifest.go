@@ -43,7 +43,15 @@ type Manifest struct {
 	Signature      string         `json:"signature,omitempty"`
 	KeyFingerprint string         `json:"key_fingerprint,omitempty"`
 	Encrypted      bool           `json:"encrypted"`
+	// PathFormat says how an agent backup's index names encode file paths.
+	// Zero (absent) is the original "/" -> "__" scheme; PathFormatEscaped is the
+	// reversible one (EBS-203).
+	PathFormat int `json:"path_format,omitempty"`
 }
+
+// PathFormatEscaped is the agent index-name encoding that escapes % and _ before
+// turning / into __, so any path round-trips exactly.
+const PathFormatEscaped = 2
 
 func WriteManifest(dir string, m *Manifest) error {
 	data, err := json.MarshalIndent(m, "", "  ")

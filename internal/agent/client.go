@@ -153,16 +153,25 @@ func (c *client) postJSON(path string, body, out interface{}) error {
 	return json.Unmarshal(env.Data, out)
 }
 
-func (c *client) CreateSession(datastore, typ, id, backupTime string) (string, error) {
+// CreateSession opens a backup session. pathFormat is declared so the server
+// stamps it on the manifest; a server too old to know it does not echo it back,
+// and the run stops rather than write a backup that would restore to the wrong
+// paths.
+func (c *client) CreateSession(datastore, typ, id, backupTime string, pathFormat int) (string, error) {
 	var out struct {
-		ID string `json:"id"`
+		ID         string `json:"id"`
+		PathFormat int    `json:"path_format"`
 	}
-	body := map[string]string{"store": datastore, "backup_type": typ, "backup_id": id, "backup_time": backupTime}
+	body := map[string]interface{}{"store": datastore, "backup_type": typ, "backup_id": id, "backup_time": backupTime, "path_format": pathFormat}
 	if err := c.postJSON("/api/backup", body, &out); err != nil {
 		return "", err
 	}
 	if out.ID == "" {
 		return "", fmt.Errorf("server returned empty session id")
+	}
+	if out.PathFormat != pathFormat {
+		_ = c.CancelSession(out.ID)
+		return "", fmt.Errorf("this server is too old to keep file paths exactly; upgrade it before backing up")
 	}
 	return out.ID, nil
 }

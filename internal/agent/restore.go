@@ -155,6 +155,10 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (*RestoreResu
 		}
 	}
 
+	if manifest.PathFormat != 0 && manifest.PathFormat != chunkfmt.PathFormatEscaped {
+		return nil, fmt.Errorf("this backup uses path format %d, which this agent is too old to restore", manifest.PathFormat)
+	}
+
 	result := &RestoreResult{}
 	for _, mf := range manifest.Files {
 		if !strings.HasSuffix(strings.ToLower(mf.Filename), ".didx") {
@@ -166,7 +170,13 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (*RestoreResu
 		if !validManifestFilename(mf.Filename) {
 			return nil, fmt.Errorf("refusing to restore: unsafe manifest filename %q", mf.Filename)
 		}
-		rel := strings.ReplaceAll(strings.TrimSuffix(mf.Filename, ".didx"), "__", "/")
+		rel := legacyIndexName(mf.Filename)
+		if manifest.PathFormat == chunkfmt.PathFormatEscaped {
+			var derr error
+			if rel, derr = decodeIndexName(mf.Filename); derr != nil {
+				return nil, fmt.Errorf("refusing to restore: %w", derr)
+			}
+		}
 		outPath, err := confinedRestorePath(dest, rel)
 		if err != nil {
 			return nil, fmt.Errorf("refusing to restore %q: %w", mf.Filename, err)

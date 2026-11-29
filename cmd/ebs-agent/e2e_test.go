@@ -121,7 +121,8 @@ func TestEnrollBackupRestoreTLS(t *testing.T) {
 	dest := filepath.Join(dir, "restored")
 	runCommand("restore", "-server", host, "-port", port, "-token", apiToken, "-datastore", "main", "-id", "test-host", "-dest", dest)
 	for name, want := range payloads {
-		got, err := os.ReadFile(filepath.Join(dest, name))
+		// The source folder keeps its own name in the backup (EBS-203).
+		got, err := os.ReadFile(filepath.Join(dest, "source", name))
 		if err != nil {
 			t.Fatal(err)
 		}

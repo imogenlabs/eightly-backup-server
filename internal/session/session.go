@@ -98,8 +98,12 @@ type BackupSession struct {
 	// Owner is the user ID that created the session, used for the per-user cap
 	// (EBS-115). Empty for callers that do not attribute an owner.
 	Owner string `json:"owner,omitempty"`
+	// PathFormat is the index-name encoding the client declared at create; it is
+	// copied onto the manifest (EBS-203). Set once, before the ID is returned.
+	PathFormat int `json:"path_format,omitempty"`
 
 	mu         sync.Mutex
+	indexNames map[string]bool
 	lastAccess time.Time
 	chunks     int64
 	finished   bool
@@ -111,6 +115,29 @@ type BackupSession struct {
 func (s *BackupSession) Touch() {
 	s.mu.Lock()
 	s.lastAccess = time.Now()
+	s.mu.Unlock()
+}
+
+// ReserveIndex claims an index file name for this session. It reports false when
+// the name was already taken, so a second upload under the same name is refused
+// instead of silently replacing the first (EBS-203).
+func (s *BackupSession) ReserveIndex(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.indexNames[name] {
+		return false
+	}
+	if s.indexNames == nil {
+		s.indexNames = map[string]bool{}
+	}
+	s.indexNames[name] = true
+	return true
+}
+
+// ReleaseIndex gives back a name whose upload failed.
+func (s *BackupSession) ReleaseIndex(name string) {
+	s.mu.Lock()
+	delete(s.indexNames, name)
 	s.mu.Unlock()
 }
 
@@ -323,6 +350,7 @@ func (sm *SessionManager) Finish(sessionID string) (*chunkfmt.Manifest, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build manifest: %w", err)
 	}
+	m.PathFormat = s.PathFormat
 
 	// Chunks were stored encrypted at rest (SA-004); mark the manifest so verify
 	// and restore know to decrypt, and sign it with the datastore's HMAC subkey
