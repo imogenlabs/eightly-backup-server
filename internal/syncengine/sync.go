@@ -224,3 +224,12 @@ func digestsFromDir(dir string) ([]string, error) {
 	}
 	return out, nil
 }
+
+// FailedSnapshots turns the per-snapshot errors an engine reports alongside a
+// nil error into one error, so a run that lost snapshots is not shown as done.
+func FailedSnapshots(errs []string) error {
+	if len(errs) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%d snapshot(s) failed: %s", len(errs), strings.Join(errs, "; "))
+}

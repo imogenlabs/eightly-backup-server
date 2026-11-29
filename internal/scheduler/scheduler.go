@@ -40,6 +40,11 @@ type Scheduler struct {
 	// cleanupAttempt is when each store's cleanup last started. It backs the
 	// six-hour interval up if the pass's report cannot be written to disk.
 	cleanupAttempt map[string]time.Time
+
+	// The three copy engines, swappable so tests can fail a single snapshot.
+	pushToRemote   func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
+	pullFromRemote func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
+	pushToCloud    func(ctx context.Context, path string, t cloud.Target, progress func(int, int, string)) (*cloud.PushResult, error)
 }
 
 // New builds a scheduler. active supplies the in-flight upload sessions so the
@@ -54,6 +59,14 @@ func New(dsMgr *ds.Manager, cfgMgr *cfg.Manager, active bkp.ActiveSessions) *Sch
 		running:  map[string]bool{},
 
 		cleanupAttempt: map[string]time.Time{},
+
+		pushToRemote: func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error) {
+			return syncengine.RunPush(path, c, remoteDS, progress)
+		},
+		pullFromRemote: func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error) {
+			return syncengine.RunSync(path, c, remoteDS, progress)
+		},
+		pushToCloud: cloud.PushDatastore,
 	}
 }
 
@@ -342,9 +355,12 @@ func (s *Scheduler) runSync(store ds.Config, job ds.SyncJob) {
 			UseSSL: tgt.UseSSL, ObjectLockDays: tgt.ObjectLockDays, AllowPrivate: tgt.AllowPrivate,
 		}
 		t := tasks.Default.Start(store.Name, "cloud-push", time.Now())
-		_, err := cloud.PushDatastore(context.Background(), store.Path, ct, func(cur, total int, stage string) {
+		res, err := s.pushToCloud(context.Background(), store.Path, ct, func(cur, total int, stage string) {
 			tasks.Default.Progress(t, cur, total, stage, time.Now())
 		})
+		if err == nil && res != nil {
+			err = syncengine.FailedSnapshots(res.Errors)
+		}
 		tasks.Default.Finish(t, err, time.Now())
 		if err != nil {
 			log.Printf("[scheduler] %s/%s: cloud push failed: %v", store.Name, job.Name, err)
@@ -366,15 +382,25 @@ func (s *Scheduler) runSync(store ds.Config, job ds.SyncJob) {
 	progress := func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	}
-	var err error
+	var (
+		res *syncengine.SyncResult
+		err error
+	)
 	if job.Direction == "push" {
-		_, err = syncengine.RunPush(store.Path, client, job.RemoteDatastore, progress)
+		res, err = s.pushToRemote(store.Path, client, job.RemoteDatastore, progress)
 	} else {
-		_, err = syncengine.RunSync(store.Path, client, job.RemoteDatastore, progress)
+		res, err = s.pullFromRemote(store.Path, client, job.RemoteDatastore, progress)
+	}
+	engineRan := err == nil
+	if engineRan && res != nil {
+		err = syncengine.FailedSnapshots(res.Errors)
 	}
 	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
 		log.Printf("[scheduler] %s/%s: sync failed: %v", store.Name, job.Name, err)
+		s.alert("Sync failed: "+store.Name, err.Error())
+	}
+	if !engineRan {
 		return
 	}
 	if remote.Fingerprint == "" && client.Fingerprint != "" {

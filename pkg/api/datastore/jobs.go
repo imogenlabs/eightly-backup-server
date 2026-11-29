@@ -162,14 +162,20 @@ func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string)
 	progress := func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	}
-	var result interface{}
+	var result *syncengine.SyncResult
 	if job.Direction == "push" {
-		result, err = syncengine.RunPush(c.Path, client, job.RemoteDatastore, progress)
+		result, err = h.pushToRemote(c.Path, client, job.RemoteDatastore, progress)
 	} else {
-		result, err = syncengine.RunSync(c.Path, client, job.RemoteDatastore, progress)
+		result, err = h.pullFromRemote(c.Path, client, job.RemoteDatastore, progress)
+	}
+	engineRan := err == nil
+	var failed error
+	if engineRan {
+		failed = syncengine.FailedSnapshots(result.Errors)
+		err = failed
 	}
 	tasks.Default.Finish(t, err, time.Now())
-	if err != nil {
+	if !engineRan {
 		serverErr(w, http.StatusBadGateway, "runSyncJob", err)
 		return
 	}
@@ -181,6 +187,11 @@ func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string)
 		if _, uerr := h.cfgMgr.Remotes.Update(remote.Name, updated); uerr != nil {
 			log.Printf("[sync] failed to record fingerprint for remote %s: %v", remote.Name, uerr)
 		}
+	}
+	if failed != nil {
+		log.Printf("[sync] %s/%s: %v", c.Name, jobName, failed)
+		writeErr(w, http.StatusBadGateway, failed.Error())
+		return
 	}
 	writeOK(w, result)
 }

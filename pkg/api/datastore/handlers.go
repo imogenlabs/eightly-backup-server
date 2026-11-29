@@ -1,6 +1,7 @@
 package datastore
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -9,8 +10,10 @@ import (
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/cloud"
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/internal/syncengine"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/apierr"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
@@ -19,13 +22,27 @@ type Handler struct {
 	mgr    *ds.Manager
 	cfgMgr *cfg.Manager
 	active bkp.ActiveSessions // in-flight sessions, so manual GC/prune skip live data (EBS-107)
+
+	// The copy engines, swappable so tests can fail a single snapshot.
+	pushToRemote   func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
+	pullFromRemote func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
+	pushToCloud    func(ctx context.Context, path string, t cloud.Target, progress func(int, int, string)) (*cloud.PushResult, error)
 }
 
 // NewHandler builds the datastore handler. active supplies the in-flight upload
 // sessions so the manual GC/prune endpoints never delete a backup still
 // uploading (EBS-107); it may be nil only in tests.
 func NewHandler(mgr *ds.Manager, cfgMgr *cfg.Manager, active bkp.ActiveSessions) *Handler {
-	return &Handler{mgr: mgr, cfgMgr: cfgMgr, active: active}
+	return &Handler{
+		mgr: mgr, cfgMgr: cfgMgr, active: active,
+		pushToRemote: func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error) {
+			return syncengine.RunPush(path, c, remoteDS, progress)
+		},
+		pullFromRemote: func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error) {
+			return syncengine.RunSync(path, c, remoteDS, progress)
+		},
+		pushToCloud: cloud.PushDatastore,
+	}
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {

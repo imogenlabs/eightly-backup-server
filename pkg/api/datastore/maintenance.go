@@ -62,12 +62,21 @@ func (h *Handler) handleCloudPush(w http.ResponseWriter, r *http.Request, name s
 		UseSSL: tgt.UseSSL, ObjectLockDays: tgt.ObjectLockDays, AllowPrivate: tgt.AllowPrivate,
 	}
 	t := tasks.Default.Start(name, "cloud-push", time.Now())
-	result, err := cloud.PushDatastore(r.Context(), c.Path, ct, func(cur, total int, stage string) {
+	result, err := h.pushToCloud(r.Context(), c.Path, ct, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
-	tasks.Default.Finish(t, err, time.Now())
+	var failed error
+	if err == nil {
+		failed = syncengine.FailedSnapshots(result.Errors)
+	}
+	tasks.Default.Finish(t, firstErr(err, failed), time.Now())
 	if err != nil {
 		serverErr(w, http.StatusBadGateway, "PushDatastore", err)
+		return
+	}
+	if failed != nil {
+		log.Printf("[cloud-push] %s: %v", name, failed)
+		writeErr(w, http.StatusBadGateway, failed.Error())
 		return
 	}
 	writeOK(w, result)
@@ -182,4 +191,13 @@ func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name strin
 		return
 	}
 	writeOK(w, result)
+}
+
+func firstErr(errs ...error) error {
+	for _, e := range errs {
+		if e != nil {
+			return e
+		}
+	}
+	return nil
 }
