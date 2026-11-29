@@ -34,6 +34,9 @@ func snapWithChunk(t *testing.T, dir string, cs *ChunkStore, group, ts, content 
 	t.Helper()
 	d := putTestChunk(t, cs, content)
 	writeIndexFile(t, dir, group+"/"+ts+"/disk.didx", []string{d})
+	if err := os.WriteFile(filepath.Join(dir, group, ts, "index.json"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	return d
 }
 

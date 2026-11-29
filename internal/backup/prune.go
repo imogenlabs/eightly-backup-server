@@ -26,6 +26,10 @@ type PruneResult struct {
 	RemovedSnapshots []string `json:"removed_snapshots"`
 	KeptSnapshots    []string `json:"kept_snapshots"`
 	DryRun           bool     `json:"dry_run"`
+	// RemovedAbandoned lists unfinished upload folders (no index.json, no live
+	// session, untouched for abandonedAfter) that prune deleted, so the UI and
+	// log can say "removed N abandoned uploads" (EBS-201).
+	RemovedAbandoned []string `json:"removed_abandoned,omitempty"`
 	// Errors lists every snapshot retention marked expired and the server could
 	// not delete. Such a snapshot is neither removed nor "kept": it is a failure
 	// the caller has to hear about (EOS-2704).
@@ -60,6 +64,30 @@ func deleteReason(err error) string {
 		return pe.Err.Error()
 	}
 	return err.Error()
+}
+
+// abandonedAfter is how long an unfinished folder with no owning session must
+// sit untouched before prune treats it as a crash leftover. Sessions do not
+// survive a restart, so without this such folders would stay forever and their
+// index files would keep pinning chunks through GC.
+const abandonedAfter = 24 * time.Hour
+
+// pruneNow is the clock for the abandoned-upload check; tests replace it.
+var pruneNow = time.Now
+
+// newestMtime returns the latest modification time of dir and everything in it.
+func newestMtime(dir string) time.Time {
+	var newest time.Time
+	filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil && info.ModTime().After(newest) {
+			newest = info.ModTime()
+		}
+		return nil
+	})
+	return newest
 }
 
 type snapshotEntry struct {
@@ -111,12 +139,21 @@ func RunPruneSafe(datastorePath, backupType, backupID string, policy RetentionPo
 	}
 
 	var snapshots []*snapshotEntry
+	var unfinished []string
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
 		t, err := time.Parse("2006-01-02T15:04:05Z", e.Name())
 		if err != nil {
+			continue
+		}
+		// Only a finished backup (one with a manifest) counts toward retention.
+		// A folder without index.json is an upload in flight or a leftover:
+		// counting it would let it take a keep slot from a real backup, and
+		// deleting it is not retention's job (EBS-201).
+		if _, err := os.Stat(filepath.Join(groupPath, e.Name(), "index.json")); err != nil {
+			unfinished = append(unfinished, e.Name())
 			continue
 		}
 		snapshots = append(snapshots, &snapshotEntry{
@@ -163,11 +200,29 @@ func RunPruneSafe(datastorePath, backupType, backupID string, policy RetentionPo
 		result.RemovedSnapshots = append(result.RemovedSnapshots, ts)
 	}
 
+	for _, name := range unfinished {
+		dir := filepath.Join(groupPath, name)
+		if isActive(dir) {
+			continue
+		}
+		if pruneNow().Sub(newestMtime(dir)) <= abandonedAfter {
+			continue
+		}
+		if !dryRun {
+			if err := os.RemoveAll(dir); err != nil {
+				log.Printf("[prune] failed to remove abandoned upload %s/%s %s: %v", backupType, backupID, name, err)
+				result.Errors = append(result.Errors, PruneError{Snapshot: name, Reason: deleteReason(err)})
+				continue
+			}
+		}
+		result.RemovedAbandoned = append(result.RemovedAbandoned, name)
+	}
+
 	verb := "pruned"
 	if dryRun {
 		verb = "preview"
 	}
-	log.Printf("[prune] %s %s/%s: kept %d, removed %d, failed %d", verb, backupType, backupID, result.Kept, result.Removed, len(result.Errors))
+	log.Printf("[prune] %s %s/%s: kept %d, removed %d, failed %d, abandoned uploads removed %d", verb, backupType, backupID, result.Kept, result.Removed, len(result.Errors), len(result.RemovedAbandoned))
 	if len(result.Errors) > 0 {
 		return result, &PruneFailedError{Group: backupType + "/" + backupID, Errors: result.Errors}
 	}
