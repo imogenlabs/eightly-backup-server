@@ -345,6 +345,14 @@ func (h *Handler) handleFinish(w http.ResponseWriter, r *http.Request, sessionID
 		writeErr(w, http.StatusConflict, "this backup is already being finished")
 		return
 	}
+	if errors.Is(err, session.ErrSessionGone) {
+		writeErr(w, http.StatusNotFound, "session not found or expired")
+		return
+	}
+	if errors.Is(err, session.ErrUploadsBusy) {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		serverErr(w, "session.Finish", err)
 		return
@@ -360,6 +368,14 @@ func (h *Handler) handleCancel(w http.ResponseWriter, r *http.Request, sessionID
 	if err := h.sessions.Cancel(sessionID); err != nil {
 		if errors.Is(err, session.ErrFinishing) {
 			writeErr(w, http.StatusConflict, "this backup is being finished and can no longer be cancelled")
+			return
+		}
+		if errors.Is(err, session.ErrUploadsBusy) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		if errors.Is(err, session.ErrSessionGone) {
+			writeErr(w, http.StatusNotFound, "session not found or expired")
 			return
 		}
 		apierr.WriteError(w, r, http.StatusBadRequest, "could not cancel session", err)

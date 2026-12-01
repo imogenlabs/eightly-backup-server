@@ -44,6 +44,21 @@ var ErrSnapshotExists = errors.New("a backup with this type, id and time already
 // session whose manifest is being written. The API layer maps it to 409.
 var ErrFinishing = errors.New("this backup is being finished")
 
+// ErrSessionGone is returned for a session that is already being removed.
+var ErrSessionGone = errors.New("session not found")
+
+// ErrUploadsBusy is returned when Finish gives up waiting for an upload into
+// the session (which is then open again), or when Cancel finds an upload still
+// writing. The API layer maps it to 409.
+var ErrUploadsBusy = errors.New("an upload into this backup is still running; try again shortly")
+
+// finishWait bounds how long Finish waits for uploads already admitted.
+var finishWait = 5 * time.Minute
+
+// afterLookup runs in Finish right after it finds the session, before it
+// claims it. Tests use it to race a Cancel into that moment.
+var afterLookup func()
+
 // beforeManifest runs in Finish after the session's uploads have drained and
 // before its manifest is built. Tests set it to hold Finish in that window.
 var beforeManifest func()
@@ -118,9 +133,15 @@ type BackupSession struct {
 	// and the session stays in the manager's map, holding the snapshot against a
 	// second session, GC and prune, until its manifest is written (EBS-209).
 	finishing bool
-	// writes counts uploads in progress, so Finish builds the manifest only
-	// after the last one has landed.
-	writes sync.WaitGroup
+	// writers counts uploads in progress, so Finish builds the manifest only
+	// after the last one has landed; drained is closed when it drops to zero.
+	// A plain count rather than a sync.WaitGroup: a Finish that gives up
+	// waiting must not leave a waiter that a later upload could trip over.
+	writers int
+	drained chan struct{}
+	// removed is set when Cancel or idle expiry takes the session away; no
+	// upload is admitted after that.
+	removed bool
 	// ownsDir is true when this session created its snapshot folder, so Cancel
 	// and expiry know the folder is theirs to remove (EBS-202).
 	ownsDir bool
@@ -131,25 +152,87 @@ type BackupSession struct {
 func (s *BackupSession) BeginWrite() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.finishing {
+	if s.finishing || s.removed {
 		return false
 	}
-	s.writes.Add(1)
+	if s.writers == 0 {
+		s.drained = make(chan struct{})
+	}
+	s.writers++
 	return true
 }
 
 // EndWrite marks an upload admitted by BeginWrite as done.
-func (s *BackupSession) EndWrite() { s.writes.Done() }
+func (s *BackupSession) EndWrite() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.writers--
+	if s.writers == 0 {
+		close(s.drained)
+	}
+}
 
-// startFinishing closes the session to uploads; false if it already was.
+// startFinishing closes the session to uploads; false if it already was, or
+// if a Cancel or the idle cleanup is removing it.
 func (s *BackupSession) startFinishing() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.finishing {
+	if s.finishing || s.removed {
 		return false
 	}
 	s.finishing = true
 	return true
+}
+
+// stopFinishing reopens a session whose Finish gave up waiting.
+func (s *BackupSession) stopFinishing() {
+	s.mu.Lock()
+	s.finishing = false
+	s.mu.Unlock()
+}
+
+// waitWrites waits up to d for every admitted upload to end.
+func (s *BackupSession) waitWrites(d time.Duration) bool {
+	s.mu.Lock()
+	if s.writers == 0 {
+		s.mu.Unlock()
+		return true
+	}
+	drained := s.drained
+	s.mu.Unlock()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-drained:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// claimRemoval marks the session removed unless it is finishing or an upload
+// is still writing, all under one lock so no upload can slip in between.
+func (s *BackupSession) claimRemoval() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.removed:
+		// Another Cancel or the idle cleanup already has it; only the first
+		// remover deletes the folder and releases the snapshot.
+		return ErrSessionGone
+	case s.finishing:
+		return ErrFinishing
+	case s.writers > 0:
+		return ErrUploadsBusy
+	}
+	s.removed = true
+	return nil
+}
+
+func (s *BackupSession) isRemoved() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.removed
 }
 
 func (s *BackupSession) isFinishing() bool {
@@ -382,14 +465,30 @@ func (sm *SessionManager) Get(sessionID string) *BackupSession {
 // and GC and prune keep treating the folder as in flight. If Finish fails, the
 // folder is cleaned up as a cancel would (EBS-209).
 func (sm *SessionManager) Finish(sessionID string) (m *chunkfmt.Manifest, err error) {
+	// Look the session up and claim it under the manager lock, so a Cancel or
+	// idle expiry sees either no session or a finishing one, never one Finish
+	// is about to claim.
 	sm.mu.RLock()
 	s := sm.sessions[sessionID]
+	if afterLookup != nil {
+		afterLookup()
+	}
+	started := s != nil && s.startFinishing()
 	sm.mu.RUnlock()
 	if s == nil {
 		return nil, fmt.Errorf("session not found")
 	}
-	if !s.startFinishing() {
+	if !started {
+		if s.isRemoved() {
+			return nil, ErrSessionGone
+		}
 		return nil, ErrFinishing
+	}
+	// Wait for uploads already admitted, but not forever: one that stalls
+	// reopens the session so the client can retry or cancel.
+	if !s.waitWrites(finishWait) {
+		s.stopFinishing()
+		return nil, ErrUploadsBusy
 	}
 	defer func() {
 		if err != nil {
@@ -399,7 +498,6 @@ func (sm *SessionManager) Finish(sessionID string) (m *chunkfmt.Manifest, err er
 		delete(sm.sessions, sessionID)
 		sm.mu.Unlock()
 	}()
-	s.writes.Wait()
 	if beforeManifest != nil {
 		beforeManifest()
 	}
@@ -447,14 +545,23 @@ func (sm *SessionManager) Cancel(sessionID string) error {
 		sm.mu.Unlock()
 		return fmt.Errorf("session not found")
 	}
-	if s.isFinishing() {
+	// One step under the session's lock: refuse while finishing or while an
+	// upload is writing (it keeps the snapshot reserved), otherwise mark the
+	// session removed so an upload that looked it up a moment ago cannot
+	// start writing into the folder about to be deleted.
+	if err := s.claimRemoval(); err != nil {
 		sm.mu.Unlock()
-		return ErrFinishing
+		return err
 	}
-	delete(sm.sessions, sessionID)
 	sm.mu.Unlock()
 
+	// Remove the folder while the session still holds the snapshot, and only
+	// then let the snapshot go, so a new session cannot take a folder that is
+	// about to disappear.
 	s.removeOwnDir()
+	sm.mu.Lock()
+	delete(sm.sessions, sessionID)
+	sm.mu.Unlock()
 	log.Printf("[backup] session %s cancelled", sessionID[:8])
 	return nil
 }
@@ -532,11 +639,10 @@ func (sm *SessionManager) expireIdle(now time.Time) {
 	for id, s := range sm.sessions {
 		s.mu.Lock()
 		idle := now.Sub(s.lastAccess)
-		finishing := s.finishing
 		s.mu.Unlock()
-		if idle > sm.timeout && !finishing {
-			delete(sm.sessions, id)
+		if idle > sm.timeout && s.claimRemoval() == nil {
 			s.removeOwnDir()
+			delete(sm.sessions, id)
 			log.Printf("[backup] session %s expired (idle %s)", id[:8], idle.Round(time.Minute))
 		}
 	}
