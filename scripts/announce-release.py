@@ -149,6 +149,8 @@ def main(argv):
               f"check the {SECRET} secret.", file=sys.stderr)
         return 1
     print(f"Announced {args.tag} in the Imogen Labs announcements channel (message {detail}).")
+    # The workflow reads this line to write the receipt into the release.
+    print(f"message-id={detail}")
     return 0
 
 
@@ -213,6 +215,8 @@ def self_test():
     content = msg.get("content", "")
     expect("a release is announced once", p.returncode == 0 and len(seen) == 1,
            f"exit {p.returncode}, {len(seen)} posts, stderr {p.stderr!r}")
+    expect("the posted message id is printed for the receipt", "message-id=123" in p.stdout.splitlines(),
+           repr(p.stdout))
     expect("the post names the version and links where to get it",
            "Eight.ly Backup Server v9.9.9 is out" in content and GUIDE_URL in content,
            repr(content))

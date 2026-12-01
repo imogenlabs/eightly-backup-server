@@ -1,4 +1,6 @@
 name: Announce release
+# "Announce v0.2.0" by hand, "Announce Release v0.2.0" after a release run.
+run-name: Announce ${{ inputs.tag || github.event.workflow_run.display_title }}
 
 # Post one message in the Imogen Labs announcements channel for each backup
 # server release, built from the release's customer notes
@@ -25,9 +27,27 @@ on:
         description: 'Release to announce again, e.g. v0.2.0. Posts ONE message to the public announcements channel.'
         required: true
         type: string
+      again:
+        description: 'Post even if this release was already announced (it carries a receipt).'
+        required: false
+        type: boolean
+        default: false
 
+# Two runs for the same tag wait for each other, so the second sees the
+# first one's receipt and does not post again.
+concurrency:
+  # One lock per tag, shared with release.yml ("release-Release <tag>"; the
+  # release run's own name is "Release <tag>"): a hand run, an automatic one
+  # and a re-run of the release itself all wait for each other.
+  group: release-${{ inputs.tag && format('Release {0}', inputs.tag) || github.event.workflow_run.display_title }}
+  cancel-in-progress: false
+  # Keep every waiting run, so a second hand-started re-announce is not
+  # cancelled by a third (GitHub's default keeps only one pending run).
+  queue: max
+
+# contents: write only to add the announcement receipt to the release body.
 permissions:
-  contents: read
+  contents: write
   actions: read
 
 jobs:
@@ -47,8 +67,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DISPATCH_TAG: ${{ inputs.tag }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          AGAIN: ${{ inputs.again }}
           RUN_TITLE: ${{ github.event.workflow_run.display_title }}
         run: |
           set -euo pipefail
@@ -74,30 +93,6 @@ jobs:
             exit 1
           fi
 
-          # One post per release. A tag push and a hand-started run can both
-          # build the same tag, and a successful run can be re-run; whichever
-          # succeeded first was the one announced.
-          if [ "$GITHUB_EVENT_NAME" = "workflow_run" ]; then
-            CODE="$(api "actions/workflows/release.yml/runs?status=success&per_page=100" "$OUT")"
-            [ "$CODE" = 200 ] || { echo "::error::Could not list release runs (HTTP $CODE); not announcing twice by guess."; exit 1; }
-            EARLIER="$(jq -r --argjson id "$RUN_ID" --arg title "Release $TAG" \
-              '[.workflow_runs[] | select(.id < $id and .display_title == $title) | .id] | first // empty' "$OUT")"
-            if [ -n "$EARLIER" ]; then
-              echo "$TAG was already announced when release run $EARLIER succeeded; not posting it again."
-              exit 0
-            fi
-          fi
-          if [ "${RUN_ATTEMPT:-1}" -gt 1 ]; then
-            for n in $(seq 1 $((RUN_ATTEMPT - 1))); do
-              CODE="$(api "actions/runs/${RUN_ID}/attempts/${n}" "$OUT")"
-              [ "$CODE" = 200 ] || { echo "::error::Could not read attempt $n of run $RUN_ID (HTTP $CODE); not announcing twice by guess."; exit 1; }
-              if [ "$(jq -r .conclusion "$OUT")" = success ]; then
-                echo "$TAG was announced by attempt $n of this release run; not posting it again."
-                exit 0
-              fi
-            done
-          fi
-
           CODE="$(api "releases/tags/${TAG}" "$OUT")"
           if [ "$CODE" != 200 ]; then
             echo "::error::There is no published GitHub release for '$TAG' (HTTP $CODE). Nothing was announced."
@@ -107,15 +102,53 @@ jobs:
             echo "$TAG is a prerelease; prereleases are not announced to customers."
             exit 0
           fi
+          # One post per release. Each post leaves a receipt in the release's
+          # body, naming the run that posted, so the release itself records
+          # that it was announced, whatever run, re-run or attempt did it. A
+          # hand run posts again only when asked to (again: true), and even
+          # then not when an earlier attempt of the same run already posted.
+          if jq -e --arg run "(run ${GITHUB_RUN_ID})" '(.body // "") | contains($run)' "$OUT" >/dev/null; then
+            echo "$TAG was already announced by an earlier attempt of this run; not posting it again."
+            exit 0
+          fi
+          if jq -e '(.body // "") | contains("<!-- announced in Discord: message ")' "$OUT" >/dev/null; then
+            if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$AGAIN" = true ]; then
+              echo "$TAG was announced before; posting it again as asked (again: true)."
+            else
+              echo "$TAG was already announced (its release carries the receipt); not posting it again."
+              exit 0
+            fi
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_id=$(jq -r .id "$OUT")" >> "$GITHUB_OUTPUT"
 
       - name: Post to the Imogen Labs announcements channel
         if: steps.release.outputs.tag != ''
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_IMOGENLABS_WEBHOOK }}
           TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_ID: ${{ steps.release.outputs.release_id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           # The notes from main: a release's notes file is written before its
           # tag, and main keeps every one (v0.1.16's was added after its tag).
-          python3 scripts/announce-release.py --tag "$TAG"
+          LOG="$(python3 scripts/announce-release.py --tag "$TAG")"
+          printf '%s\n' "$LOG"
+          MID="$(printf '%s\n' "$LOG" | sed -n 's/^message-id=//p' | tail -1)"
+
+          # The receipt: appended to the release body as a hidden comment.
+          fail() { echo "::error::$TAG was posted (message ${MID:-unknown}) but its receipt was not written: $1. Do not re-run this; add <!-- announced in Discord: message ${MID:-unknown} --> to the release body by hand."; exit 1; }
+          [ -n "$MID" ] || fail "no message id came back"
+          REL="${RUNNER_TEMP:-/tmp}/announce-release-body.json"
+          gh_api() {
+            curl -sS -o "$REL" -w '%{http_code}' \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H 'Accept: application/vnd.github+json' \
+              -H 'X-GitHub-Api-Version: 2022-11-28' \
+              "$@" "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}"
+          }
+          [ "$(gh_api)" = 200 ] || fail "the release could not be read"
+          jq --arg r "<!-- announced in Discord: message ${MID} (run ${GITHUB_RUN_ID}) -->" '{body: ((.body // "") + "\n\n" + $r)}' "$REL" > "$REL.patch"
+          [ "$(gh_api -X PATCH --data @"$REL.patch")" = 200 ] || fail "the release could not be updated"
+          echo "Receipt written to the $TAG release (message ${MID})."
