@@ -19,7 +19,7 @@ Environment=EBS_PORT=8007
 Environment=EBS_USERS_PATH=/etc/eightly-backup/users.json
 Environment=EBS_AUTH_SECRET_PATH=/etc/eightly-backup/auth-secret
 
-# --- Hardening (EBS-85 / SA-014) ---
+# --- Hardening ---
 # Drop all capabilities and forbid privilege escalation.
 NoNewPrivileges=yes
 CapabilityBoundingSet=

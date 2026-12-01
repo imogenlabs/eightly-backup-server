@@ -4,9 +4,8 @@ A **reproducible, attestable** compliance binder mapping the security controls
 EBS actually ships against three industry frameworks, backed by evidence collected
 from real commands run against this source tree.
 
-This is the Phase 7 deliverable of the enterprise security gauntlet: not a
-hand-waved crosswalk table, but a regenerable bundle a customer's security team or
-a procurement reviewer can re-run and check.
+It is not a hand-waved crosswalk table but a regenerable bundle a customer's
+security team or a procurement reviewer can re-run and check.
 
 ## What's here
 
@@ -37,7 +36,7 @@ bash compliance/test-binder-reproducibility.sh # 4. prove reproducibility
 
 `collect-evidence.sh` runs static evidence (greps, Dockerfile/systemd directives,
 `go vet`, `govulncheck`, SBOM/license parse) unconditionally. Set
-`EVIDENCE_HOST=https://backup-dev.eight.ly` to additionally capture live header /
+`EVIDENCE_HOST=https://your-server.example` to additionally capture live header /
 route-gating probes; without it those degrade gracefully to a "skipped" note.
 
 ## Headline gates (this run)
@@ -55,9 +54,9 @@ using these artifacts.
 
 ## Honest scope note
 
-This binder is the Phase 7 (compliance + supply chain) half. The Phase 5
-**Detect** and **Respond** deliverables this note once listed as missing have
-since shipped: a structured hash-chained audit store (`internal/audit`, EBS-125),
+This binder covers compliance and supply chain. The **Detect** and **Respond**
+capabilities this note once listed as missing have since shipped: a structured
+hash-chained audit store (`internal/audit`),
 notification-based alerting (`internal/notify` + the stale-backup watchdog), and
 an incident-response runbook (`docs/INCIDENT-RESPONSE.md`).
 

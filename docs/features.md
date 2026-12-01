@@ -1,0 +1,82 @@
+# Features
+
+## Datastores
+
+A datastore is a folder on a disk where backups live. Create one under **Datastore, Add Datastore** by giving it a name and a backing directory. Before it is created, the dashboard checks where the directory lives and warns about the usual traps: a network share (slow, and less reliable for a chunk store), a spinning disk (restores will be slower) and low free space.
+
+Each datastore has its own encryption key, created the first time it is used and stored in the datastore folder as `.ebs-key`. Keep a copy somewhere else. Without it, the backups cannot be read.
+
+Datastores belong to the user who created them. Another user cannot see, list or read them, and a datastore that is not theirs looks the same as one that does not exist. Admins grant access under a datastore's **Permissions** tab.
+
+A datastore's page has tabs for **Summary**, **Content** (every snapshot, with restore and delete), **Prune & GC**, **Sync Jobs**, **Verify Jobs**, **Options** and **Permissions**.
+
+## What can be backed up
+
+- Any **Linux, macOS or Windows** machine, files and Docker volumes, with the [agent](agent.md)
+- **Eight.ly OS**: virtual machines (disk images and configuration), containers, Docker volumes and Compose stacks (compose files, environment and port mappings), and NAS configuration (SnapRAID, MergerFS, SMB and NFS shares)
+
+To connect Eight.ly OS, open **Settings, Backup, EBS Server** in Eight.ly OS and enter the server's address. Backup jobs are created from the Eight.ly OS Backup page, and the VM and container backup tabs list both local and server backups.
+
+## Deduplication and compression
+
+Files are cut into variable-size chunks wherever the content says to, not at fixed offsets, so an insertion in the middle of a file does not change every chunk after it. Each chunk is named by the SHA-256 of its contents and stored once, however many snapshots use it. Chunks are compressed with Zstandard before they are encrypted.
+
+## Encryption
+
+Every chunk is encrypted with AES-256-GCM before it is written, with a fresh nonce each time. The key is per datastore. Two separate keys are derived from it, one for chunks and one for signing manifests, so no key does two jobs.
+
+This is encryption at rest on the server. Agents send chunks over TLS and the server encrypts them as it stores them. Anyone who can read both the datastore and its key file can read the backups, so guard the key as you would the data. Remote and cloud passwords saved in the server's settings are encrypted too.
+
+## Retention and prune
+
+A datastore keeps whatever its retention policy says: the last N snapshots, and one per hour, day, week, month and year for as many periods as you choose. The policies add up: a snapshot is kept if any of them keeps it. Open **Prune & GC** to see exactly which snapshots a prune would remove before you run it, then schedule it hourly, daily, weekly or monthly.
+
+Pruning removes snapshots. **Garbage collection** then removes chunks no snapshot uses any more. They are run together as one job. Garbage collection reads the snapshot indexes to see which chunks are in use, so it does not depend on file access times and mount options like `noatime` make no difference. A backup that is still running is never touched: its chunks are protected until it finishes.
+
+## Verify and repair
+
+A verify job re-reads every chunk, checks its checksum and its encryption tag, and checks that every snapshot's signed manifest is intact. If a chunk is damaged and the datastore has a remote that holds a good copy, the chunk is fetched again and put back.
+
+## Immutable cloud copies
+
+Under **Configuration, Cloud Targets**, add an S3-compatible bucket: Amazon S3, Backblaze B2, Cloudflare R2, or your own gateway. Enter the endpoint, bucket, region, access key and secret, and an optional prefix.
+
+Set **Object Lock (days)** to make everything pushed there read-only for that long. The server writes objects in Compliance mode, so nobody, including the account that owns the bucket, can change or delete them until the date passes. Create the bucket with Object Lock turned on; it cannot be added afterwards.
+
+A cloud job pushes a datastore to the target on a schedule. Chunks that are already there are not sent again. Chunks are already encrypted when they are sent.
+
+If you lose the server, you can restore a new one from the cloud copy with a saved recovery key. See [Restore from the cloud](restore-from-cloud.md).
+
+## Sync between servers
+
+Under **Configuration, Remotes**, add another Eight.ly Backup Server. A **sync job** on a datastore pulls snapshots from it, and a push job sends them to it, on an hourly, daily, weekly or monthly schedule. Data moves as stored chunks, so an encrypted datastore replicates without being decrypted on the way. A bandwidth limit can be set per job, and the connection's certificate is pinned the first time.
+
+## Jobs and progress
+
+Verify, prune and sync jobs run on a schedule you choose from hourly, daily, weekly or monthly, or by hand with **Run now**. A job's next run is counted from when the last one finished. Long operations show progress and the time remaining, and a job that fails on any snapshot is shown as failed.
+
+A datastore on a removable disk can run its jobs automatically when the disk is plugged back in.
+
+## Alerts
+
+Under **Configuration, Notifications**, add a webhook, Gotify or email target. The server alerts when a sync or cloud job fails, and when a machine has not backed up for 24 hours: because the server receives backups rather than starting them, a missed backup is a group that stopped growing. Each alert is sent once and not repeated until the machine recovers.
+
+## Traffic control
+
+**Configuration, Traffic Control** limits bandwidth, so a backup does not use the whole connection.
+
+## Users and tokens
+
+**Configuration, Access Control** manages users, API tokens and permissions. There are two roles. Admins configure the server and see everything. Users see the datastores they own or have been given. A token can never do more than the user who owns it.
+
+## The dashboard
+
+A React and TypeScript web app served by the server itself, with 14 colour themes (Obsidian by default), loading skeletons on every page, a welcome page and a first-run setup screen. It is built with shadcn components and Tailwind CSS. A datastore's key figures, deduplication ratio and storage use are on its Summary tab and the main Dashboard.
+
+## Administration
+
+**Administration** has a web shell, for admins only, and a storage page showing disks, directories and ZFS pools. The **Notes** page keeps free text for the whole server.
+
+## Security events
+
+Denied requests, forged or revoked sessions, probes and attempts to read another user's datastore are written to the system log as `[SECURITY]` events. A decoy datastore named `__canary__` raises a high-severity event if anyone touches it. An audit log records administrative actions in a hash chain, so editing or deleting history is detectable; see [Audit log](audit-store.md). The [incident runbook](INCIDENT-RESPONSE.md) says what to do when one fires.

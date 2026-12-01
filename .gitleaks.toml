@@ -1,6 +1,6 @@
 # gitleaks config for EBS. Extends the default ruleset; the allowlist below
 # scopes paths that legitimately contain secret-SHAPED strings (detection
-# patterns, example placeholders) but no real secrets. Reviewed under EBS-136.
+# patterns, example placeholders) but no real secrets. Reviewed.
 
 [extend]
 useDefault = true

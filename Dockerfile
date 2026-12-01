@@ -4,8 +4,8 @@
 # Base images are pinned by digest (multi-arch index) for reproducible, supply-chain-safe builds.
 # Tags are kept in the comments so dependabot/renovate and humans can read what each digest is.
 #
-# Multi-arch (EOS-1185): the image publishes linux/amd64 AND linux/arm64 so the
-# first arm64 appliances (EOS-1180/EOS-1184) can run EBS from the App Store.
+# Multi-arch: the image publishes linux/amd64 AND linux/arm64 so the
+# first arm64 appliances can run EBS from the App Store.
 # Both build stages run natively on the BUILD platform — the dashboard output
 # is arch-independent and the Go compiler cross-compiles via TARGETARCH — so an
 # amd64 runner never compiles under qemu emulation; only the final stage's tiny
@@ -22,7 +22,7 @@ RUN npm run build
 # go.mod. alpine images set GOTOOLCHAIN=local, so if this base is older than
 # go.mod requires, `go mod download` fails with "requires go >= X (running Y;
 # GOTOOLCHAIN=local)" instead of self-upgrading. Bump this digest whenever the
-# go.mod toolchain moves (EBS-172; the 1.26.4 pin broke the v0.1.2 image build).
+# go.mod toolchain moves (the 1.26.4 pin broke the v0.1.2 image build).
 FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS build
 WORKDIR /src
 COPY go.mod go.sum ./

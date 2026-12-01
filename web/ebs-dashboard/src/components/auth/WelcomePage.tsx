@@ -95,7 +95,7 @@ export function WelcomePage({ onSignIn }: WelcomePageProps) {
             icon={MessageCircle}
             title="Discord"
             description="Join the community for support and discussion."
-            href="https://discord.gg/Pc7mXX786x"
+            href="https://discord.gg/Y9jbyrnTTj"
           />
           <HelpLink
             icon={GitBranch}

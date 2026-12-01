@@ -2,7 +2,7 @@
 set -e
 
 # Create the dedicated unprivileged system user the hardened unit runs as
-# (EBS-85 / SA-014). No login shell, no home beyond its data dir.
+# No login shell, no home beyond its data dir.
 if ! getent group eightly-backup >/dev/null 2>&1; then
     groupadd --system eightly-backup
 fi

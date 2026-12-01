@@ -1,9 +1,7 @@
 Contact: mailto:security@eight.ly
-Contact: mailto:security@eight.ly
 Contact: https://github.com/imogenlabs/eightly-backup-server/security/advisories/new
 Expires: 2027-06-18T00:00:00.000Z
 Preferred-Languages: en
-Canonical: https://backup.eight.ly/.well-known/security.txt
 Policy: https://github.com/imogenlabs/eightly-backup-server/blob/main/SECURITY.md
 
 # Eight.ly Backup Server (EBS) — Imogen Labs.

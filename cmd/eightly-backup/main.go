@@ -76,7 +76,7 @@ func main() {
 	// docs/manifest-signing.md for the upgrade path.
 	if requireSignedManifestsEnabled() {
 		chunkfmt.SetRequireSignedManifests(true)
-		log.Println("[manifest] strict mode ON: unsigned manifests will be rejected on read (EBS-126)")
+		log.Println("[manifest] strict mode ON: unsigned manifests will be rejected on read")
 	}
 
 	healthHandler := health.NewHandler()

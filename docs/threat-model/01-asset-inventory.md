@@ -33,6 +33,6 @@ costs a customer, not what it costs us.
    same datastore tree. An attacker who reads both gets plaintext backups. Confidentiality rests on
    filesystem isolation + RBAC, not on the keys being held elsewhere (documented residual risk, see `07`).
 2. **A-05 ownership map** — the *only* thing standing between tenant A and tenant B's backups. A flaw
-   here is a cross-tenant breach (the EBS-109 class of bug).
+   here is a cross-tenant breach (a cross-tenant access flaw).
 3. **A-13 admin shell** — a root PTY. Owning an admin session = owning the host = owning every
    datastore on it.

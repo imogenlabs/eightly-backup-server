@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail when a GitHub Actions workflow downloads with wget.
 
-EOS-2459. Not every self-hosted runner has wget: eightly-ci-5 failed the Trivy
+Not every self-hosted runner has wget: one runner failed the Trivy
 and gitleaks installs with `wget: command not found` (exit 127) while the
 runners that did have it stayed green, so the same workflow passed or failed by
 which machine drew the job. curl is on all of them. Every download was moved to
@@ -155,7 +155,7 @@ def main(root):
             print(f"{f.relative_to(root)}:{n}: {text}")
             bad += 1
     if bad:
-        print(f"\n{bad} wget call(s). Not every runner has wget (EOS-2459); use `curl -fsSL` instead.")
+        print(f"\n{bad} wget call(s). Not every runner has wget; use `curl -fsSL` instead.")
         return 1
     if unreadable:
         return 2

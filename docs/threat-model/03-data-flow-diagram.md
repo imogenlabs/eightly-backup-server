@@ -12,13 +12,13 @@ flowchart LR
   AGENT[Backup Agent<br/>ebs-agent]:::ext
   APICLI[API client<br/>ebs_ token A-08]:::ext
 
-  SRV[EBS HTTP server :8007<br/>EBS-110 timeouts]:::ours
-  AUTH[Auth + RBAC policy<br/>EBS-72 policy.go]:::ours
-  BACKUP[Backup ingest/restore<br/>EBS-76/77/108/116]:::ours
-  DS[Datastore mgr<br/>EBS-73/74/109 AccessibleBy]:::ours
-  SESS[Session registry<br/>A-15 EBS-107/115]:::ours
-  NETG[netguard egress<br/>EBS-79 dial-pin]:::ours
-  SHELL[Web shell PTY<br/>EBS-90/96 admin+origin]:::ours
+  SRV[EBS HTTP server :8007<br/>timeouts]:::ours
+  AUTH[Auth + RBAC policy<br/>policy.go]:::ours
+  BACKUP[Backup ingest/restore]:::ours
+  DS[Datastore mgr<br/>AccessibleBy]:::ours
+  SESS[Session registry<br/>A-15]:::ours
+  NETG[netguard egress<br/>dial-pin]:::ours
+  SHELL[Web shell PTY<br/>admin+origin]:::ours
 
   KEY[/Master key A-01<br/>.ebs-key 0600/]:::ours
   CHUNK[(Chunks A-02<br/>AES-256-GCM)]:::ours
@@ -55,29 +55,28 @@ flowchart LR
 
 ## Flow 1 — Backup ingest
 
-`agent → POST /api/backup` (open session, `CreateForOwner`, per-user cap EBS-115) → `POST chunks`
-(digest-verify EBS-76 → zstd+AES-256-GCM seal → write `.tmp`→rename) → `POST .fidx/.didx`
-(`ReadFixedIndex` bounded EBS-108, streamed via ingest semaphore EBS-116) → `Finish` (build manifest
-→ HMAC-sign EBS-77 → atomic write). Datastore ownership re-checked per request (EBS-73/109).
+`agent → POST /api/backup` (open session, `CreateForOwner`, per-user cap) → `POST chunks`
+(digest-verify → zstd+AES-256-GCM seal → write `.tmp`→rename) → `POST .fidx/.didx`
+(`ReadFixedIndex` bounded, streamed via ingest semaphore) → `Finish` (build manifest
+→ HMAC-sign → atomic write). Datastore ownership re-checked per request.
 
 ## Flow 2 — Restore / read
 
 `client → GET /api/reader/<store>/<type>/<id>/<ts>/…` → `AccessibleBy` ownership gate (404 to
-non-owner, EBS-109) → segment whitelist + `withinRoot` traversal check → manifest HMAC verify
-(EBS-77) → chunk decrypt + digest check → stream. Agent-side `Restore` re-validates manifest filename
+non-owner) → segment whitelist + `withinRoot` traversal check → manifest HMAC verify
+→ chunk decrypt + digest check → stream. Agent-side `Restore` re-validates manifest filename
 (`validManifestFilename`), confines every path (`confinedRestorePath`), and re-verifies the manifest
-signature before writing (EBS-106).
+signature before writing.
 
 ## Flow 3 — Offsite sync
 
 `scheduler/API → cloud upload or sync-peer push` → resolve target host → `netguard.Dialer` resolves +
-validates IP at dial time, pins the connection (EBS-79, kills DNS rebind) → TLS TOFU pin verify
-(EBS-78) → push already-encrypted chunks. Target secrets decrypted from `enc:v1:` only in memory
-(EBS-84).
+validates IP at dial time, pins the connection (kills DNS rebind) → TLS TOFU pin verify
+→ push already-encrypted chunks. Target secrets decrypted from `enc:v1:` only in memory.
 
 ## Flow 4 — GC / prune
 
 `scheduler/mountwatch/API → RunGCSafe / RunPruneSafe` → sample active-session floor BEFORE index scan
 (`OldestActiveStart`, `ActiveSnapDirs`) → keep any chunk written at/after the floor and any active
-snapshot dir, even if unreferenced → only then sweep (EBS-107). The non-safe `RunGC`/`RunPrune`
+snapshot dir, even if unreferenced → only then sweep. The non-safe `RunGC`/`RunPrune`
 variants bypass this and are test/offline-only.

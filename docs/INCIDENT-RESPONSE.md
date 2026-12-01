@@ -16,13 +16,13 @@ Phases: **detect → triage → contain → eradicate → recover → post-morte
 |-------|-------|
 | Service unit | `eightly-backup.service` (User/Group `eightly-backup`, non-root) |
 | Binary | `/usr/bin/eightly-backup` |
-| Rollback binary | `/usr/bin/eightly-backup.bak-rollback` (auto-snapshotted by every deploy = the immediately-previous build; EBS-173). Dated fallbacks: `.bak-preresid` etc. |
-| Older rollbacks | `.bak-pre-ent1fix`, `.bak-prewave4`, `.bak-pre-ebs68` — progressively older; each one *removes* the fixes that came after it |
+| Rollback binary | `/usr/bin/eightly-backup.bak-rollback`, the previous build. **Only the project's own CI deploy workflow creates it.** The workflow ignores a failed copy, so the file can be an older build than the previous one: check which build it is before trusting it (step 2 below). A `.deb` install or a Docker update does not, so on those use the rollback for your install type in section 4. Older dated `.bak-*` snapshots may also exist on hosts deployed that way. |
+| Older rollbacks | Any dated `.bak-*` snapshot beside the binary — progressively older; each one *removes* the fixes that came after it |
 | Config dir | `/etc/eightly-backup/` (`users.json`, `auth-secret`) |
 | Data root | `/var/lib/eightly-backup/` (datastores, chunk store) |
 | Logs | systemd journal — `journalctl -u eightly-backup` |
-| Hosts | dev / prod EBS VMs (see CLAUDE.md) |
-| Deploy | dev = push to `dev`; prod = a `v*` tag or Actions -> "Deploy EBS" -> target=prod. A merge to `main` deploys nothing (EBS-137). |
+| Hosts | Your EBS servers |
+| Deploy | Release builds ship from a `v*` tag. Installing the `.deb` replaces the binary and restarts the `eightly-backup` service. A Docker update recreates the container; no host service restarts. |
 
 Two forensic sources, plus one hard limit on both.
 
@@ -30,7 +30,7 @@ Two forensic sources, plus one hard limit on both.
    it is on the host an attacker may control.
 2. **The durable audit log** — a hash-chained SQLite table at
    `/var/lib/eightly-backup/audit.db`, readable by an admin over
-   `GET /api/audit/log` and checkable with `GET /api/audit/verify` (EBS-125).
+   `GET /api/audit/log` and checkable with `GET /api/audit/verify`.
 
 There is still **no `/metrics`** surface.
 
@@ -43,11 +43,16 @@ doctored rows, because no secret is involved. A clean `verify` is therefore not
 evidence that nothing happened. Corroborate against the journal and any offbox
 log shipping.
 
-Detection coverage is now 11 emitted / 5 partial / 0 silent
-(`docs/audit/EBS-detection-gap.md`). The blind spots that document once listed
-for RBAC denial, cross-tenant IDOR, forged session, SSRF, path traversal and DoS
-caps were closed by ENT-1 and EBS-121..124. Absence of a deny line is now
-meaningful — but see the truncation caveat above before treating it as proof.
+**What the journal covers.** `pentest/expected-detections.yaml` scores each attack
+class: 12 emit a `[SECURITY]` line, 5 are partial, none are fully silent. Those
+five are the GC log (operational, not `[SECURITY]`-tagged) and four classes
+(backup-id traversal, SSRF, DNS rebind, oversized `.fidx`) where the manifest
+only grades the anonymous attempt (caught at the auth gate as
+`auth.unauthenticated`) and rates the authenticated attempt partial. The code
+does log at the point of block for three of them (see the list in section 1),
+but treat the absence of such a line as weak evidence, not proof. For the 12
+emitted classes, a missing line is meaningful, subject to the truncation caveat
+above. The full list of events is in section 1.
 
 ---
 
@@ -59,10 +64,24 @@ Primary (and essentially only) detection source is the journal:
 journalctl -u eightly-backup -o cat --since '-1h'
 ```
 
-Greppable security signals that EBS **does** emit today:
+Greppable security signals that EBS **does** emit today. Each is a
+`[SECURITY] <event>` line:
+
+| Event | Fires on |
+|-------|----------|
+| `auth.login_failed`, `login brute-force suspected`, `locked out` | failed logins, bursts, lockouts |
+| `auth.unauthenticated` | anonymous request to a protected route |
+| `auth.session_invalid`, `auth.session_forged`, `auth.session_revoked` | bad, forged or revoked session cookie |
+| `authz.rbac_denied`, `authz.unknown_route` | role too low; route with no policy rule |
+| `authz.cross_tenant_denied` | another user's datastore, API and reader |
+| `reader.path_traversal_rejected`, `reader.path_denied` | traversal in a path segment; path escaping the datastore |
+| `csrf.rejected` | missing or invalid CSRF token |
+| `honeytoken.trip` | anything touching the `__canary__` datastore |
+| `net.timeout_drop` | connections closed before finishing a request (sampled) |
+| `netguard.ssrf_blocked`, `session.backup_id_rejected`, `fidx.chunk_count_exceeded` | blocked outbound address, rejected backup id, oversized index. Logged where the block happens; rated partial in the manifest |
 
 ```sh
-# Brute force / lockout (the one strong detection — SA-017):
+# Brute force / lockout (the one strong detection):
 journalctl -u eightly-backup -o cat | grep '\[auth\]\[SECURITY\]'
 #   -> "login brute-force suspected: N consecutive failures for ip/user ..."
 #   -> "locked out ip/user ... for <dur> after repeated failures"
@@ -78,13 +97,13 @@ journalctl -u eightly-backup -o cat | grep 'EBS_AUTH_DISABLED=1 honored'
 journalctl -u eightly-backup -o cat | grep '\[gc\]'
 ```
 
-**Blind spots — treat as "attempted but unlogged" if other evidence points there:**
-RBAC/admin-route denials, cross-tenant datastore IDOR (404s), CSRF rejections,
-reader path-traversal, SSRF egress blocks, and `.fidx`/body DoS rejections are
-all **silent** in this build. If a reverse proxy / Cloudflare tunnel fronts EBS,
-pull *its* access log for 403/404/400 bursts and odd `..`, `169.254.169.254`,
-or admin-path requests from non-admin sessions — that is your only window into
-the silent classes until the gap-audit fixes land.
+**Blind spots.** The garbage-collection log (`[gc]`) is operational and not
+`[SECURITY]`-tagged, so a GC-abuse attempt leaves no security event. The four
+partial classes above (backup-id traversal, SSRF, rebind, oversized `.fidx`) are
+not fully tagged for authenticated requests. Treat all of these as "attempted
+but possibly unlogged" if other evidence points there. If a reverse proxy fronts
+EBS, pull *its* access log for 403/404/400 bursts and odd `..`,
+`169.254.169.254`, or admin-path requests from non-admin sessions.
 
 ---
 
@@ -123,7 +142,7 @@ sudo systemctl restart eightly-backup        # all cookie sessions now invalid
 
 # (c) Revoke a specific compromised user's sessions WITHOUT logging everyone out:
 #     change that user's password via the API (bumps their TokenVersion, which the
-#     middleware revocation check rejects — SA-018), or delete the user in users.json.
+#     middleware revocation check rejects), or delete the user in users.json.
 
 # (d) Revoke leaked API bearer tokens via the ACL admin API (Settings > Security /
 #     /api/acl token endpoints) — bearer tokens are independent of the cookie secret.
@@ -139,29 +158,71 @@ and is also your evidence.
 
 ## 4. Eradicate
 
-1. **Confirm the binary is the trusted build:**
-   ```sh
-   sha256sum /usr/bin/eightly-backup        # compare to the known-good release hash
-   /usr/bin/eightly-backup --version 2>/dev/null || journalctl -u eightly-backup | grep 'starting on port'
-   ```
-2. If the binary is suspect, roll back to the last trusted build:
-   ```sh
-   sudo systemctl stop eightly-backup
-   sudo cp /usr/bin/eightly-backup.bak-rollback /usr/bin/eightly-backup
-   sudo chmod +x /usr/bin/eightly-backup
-   sudo systemctl start eightly-backup
-   ```
-   `.bak-rollback` is the build **immediately before the current one**,
-   snapshotted automatically by every deploy (EBS-173) — this is your one-step
-   rollback. It exists from the first deploy after EBS-173 onward; if it is
-   absent (older deploys didn't create it), fall back to the dated descriptive
-   snapshots below.
+1. **Confirm what is running is the trusted build.**
+   - **Host installs (`.deb`, CI deploys):**
+     ```sh
+     sha256sum /usr/bin/eightly-backup
+     journalctl -u eightly-backup | grep 'starting on port'   # prints the version
+     ```
+     Compare the hash with the `eightly-backup` asset of the release that
+     version belongs to. The server has no `--version` flag, so do not run the
+     binary to ask it.
+     ```sh
+     gh release download <tag> --repo imogenlabs/eightly-backup-server \
+       --pattern eightly-backup --output - | sha256sum
+     ```
+     The `.deb` ships the same binary, so for a `.deb` install this is the
+     comparison too.
+   - **Docker:** find the image the container really runs and compare its digest
+     with the registry's digest for the release tag:
+     ```sh
+     docker inspect --format '{{.Image}}' <container>
+     docker image inspect --format '{{index .RepoDigests 0}}' <image>
+     docker buildx imagetools inspect ghcr.io/imogenlabs/eightly-backup-server:<tag>
+     ```
+     The digest in the last command's output must equal the `RepoDigests` value.
+     If it does not, or the image is not a published tag, treat the container as
+     untrusted and pick a rollback tag from the releases page.
+     A matching digest proves the image, not the container: files changed inside
+     a running container are not part of the image. If the container itself is
+     suspect, recreate it from the trusted image (remove it and run it again with
+     the same volumes) rather than keep it running.
+2. If the binary is suspect, roll back to the last trusted build. How depends
+   on how it was installed:
+   - **Docker:** run the previous image tag (for example
+     `ghcr.io/imogenlabs/eightly-backup-server:v0.1.14`) in place of the
+     current one. See [Install](installation.md#upgrading).
+   - **`.deb`:** install the previous release's `.deb` from the releases page
+     with `sudo apt install ./eightly-backup_<version>_amd64.deb`.
+   - **Deployed by the project's CI workflow:** `.bak-rollback` exists, and only
+     there. The CI deploy copies the current binary there before installing the
+     new one and ignores a failed copy, so the file can be older than the previous
+     build, or tampered with. The block below refuses to use it unless its
+     sha256 equals the published `eightly-backup` binary of the release you want
+     to return to. Set `TAG` to that release, then run it; the service is stopped
+     and restarted only if every step before succeeded:
+     ```sh
+     TAG=v0.1.14   # the release you want to go back to
+     ASSET=$(mktemp)
+     gh release download "$TAG" --repo imogenlabs/eightly-backup-server \
+         --pattern eightly-backup --output "$ASSET" --clobber \
+       && test -s "$ASSET" \
+       && WANT=$(sha256sum "$ASSET") && WANT=${WANT%% *} \
+       && test -f /usr/bin/eightly-backup.bak-rollback \
+       && HAVE=$(sha256sum /usr/bin/eightly-backup.bak-rollback) && HAVE=${HAVE%% *} \
+       && test ${#WANT} -eq 64 && test "$HAVE" = "$WANT" \
+       && sudo systemctl stop eightly-backup \
+       && sudo cp /usr/bin/eightly-backup.bak-rollback /usr/bin/eightly-backup \
+       && sudo chmod +x /usr/bin/eightly-backup \
+       && sudo systemctl start eightly-backup \
+       || echo "release download failed, rollback file missing, not the build of $TAG, or a step failed: do NOT use it. Install a trusted release with the .deb or Docker steps above"
+     rm -f "$ASSET"
+     ```
+     If the check fails, do not use `.bak-rollback`. Install a trusted release with the `.deb` or Docker steps.
 
-   Older descriptive rollbacks (`.bak-preresid`, `.bak-pre-ent1fix`,
-   `.bak-prewave4`, `.bak-pre-ebs68`, newest→oldest) each *remove* every fix that
-   landed after them — `.bak-preresid` reverts the entire EBS-141 sweep (the TLS
-   fix, enroll-token race, dep-security bumps, etc.); `.bak-prewave4` also drops
-   the EBS-120 residual set including the durable audit log. Only roll back at
+   Older dated `.bak-*` snapshots (newest→oldest) each *remove* every fix that
+   landed after them, which can include the TLS fix, the enroll-token race fix,
+   dependency security bumps and the durable audit log. Only roll back at
    all if the current binary itself is the threat, and go back the minimum
    distance.
 3. **Purge unauthorized identities:** remove rogue users from
@@ -196,7 +257,7 @@ journalctl -u eightly-backup -o cat | grep '\[verify\] complete'
 - Force every user to re-authenticate (already true after the secret rotation).
 - Require affected admins to reset passwords (bumps TokenVersion again).
 - If chunks were destroyed (GC-abuse), restore from the paired sync remote /
-  off-box copy; EBS GC is session-aware (EBS-107) so in-flight data should be
+  off-box copy; EBS GC is session-aware so in-flight data should be
   intact, but verify confirms it.
 
 ---
@@ -205,14 +266,14 @@ journalctl -u eightly-backup -o cat | grep '\[verify\] complete'
 
 1. Build the timeline from the journal snapshot taken in §3(a):
    `journalctl --file /root/ebs-incident-*.journal -o cat`.
-2. Root cause: which control failed, or — more likely given the gap audit —
+2. Root cause: which control failed, or — more likely given the detection gaps —
    which attack **succeeded silently** because nothing logged it. Cross-check
    against `pentest/expected-detections.yaml`.
-3. **Close the detection gap that hid this incident.** Most EBS attack classes
-   are blocked-but-silent (`docs/audit/EBS-detection-gap.md`). If this incident
+3. **Close the detection gap that hid this incident.** Some EBS attack
+   classes are blocked-but-silent (see `pentest/expected-detections.yaml`). If this incident
    rode a silent class, the corrective action is to add the missing
-   `[SECURITY]` log line (the gap audit lists each one and the cheapest fix —
-   one denial log in `pkg/api/auth/middleware.go` closes four classes at once).
+   `[SECURITY]` log line (`pentest/expected-detections.yaml` lists each class and its status;
+   one denial log in `pkg/api/auth/middleware.go` can cover several classes at once).
 4. Update `pentest/expected-detections.yaml`: any newly-added detection flips a
    `silent` row to `emitted`; re-run the `pentest/README.md` harness to prove it
    fires and doesn't false-fire on normal traffic.

@@ -1,14 +1,14 @@
 # Security Policy
 
 Eight.ly Backup Server (EBS) is maintained by **Imogen Labs**. This document is
-the canonical vulnerability-intake and coordinated-disclosure policy. A
-machine-readable pointer to it is published at
-`https://backup.eight.ly/.well-known/security.txt` (RFC 9116).
+the canonical vulnerability-intake and coordinated-disclosure policy. Every EBS
+server also serves a machine-readable pointer to it at
+`/.well-known/security.txt` (RFC 9116).
 
 ## Supported Versions
 
 EBS ships as a rolling single-binary appliance; there are no long-lived release
-branches. Only the **latest released build** (deployed to `backup.eight.ly`) is
+branches. Only the **latest released build** is
 supported and patched. Older self-hosted binaries should be upgraded to receive
 a fix — we do not backport security patches to prior builds.
 
@@ -27,7 +27,7 @@ Report privately through either channel:
 
 1. **GitHub private advisory (preferred):**
    <https://github.com/imogenlabs/eightly-backup-server/security/advisories/new>
-2. **Email:** **security@eight.ly** (you may also CC security@eight.ly).
+2. **Email:** **security@eight.ly**.
 
 Include as much of the following as you can:
 
@@ -61,9 +61,8 @@ pursue a reporter who acted in good faith and within this policy.
 We will **not pursue or support legal action** against anyone who, in good
 faith and in accordance with this policy:
 
-- Tests **only systems and data they own** (their own self-hosted EBS instance,
-  or the public demo at `backup-dev.eight.ly` within its rate limits), and
-  never another operator's data or instance;
+- Tests **only systems and data they own** (their own self-hosted EBS
+  instance), and never another operator's data or instance;
 - Avoids privacy violations, data destruction, and service degradation
   (no DoS / resource-exhaustion testing against shared infrastructure);
 - Does not exfiltrate data beyond the minimum needed to demonstrate the issue,
@@ -78,8 +77,8 @@ whether a specific test is in scope, ask first at security@eight.ly.
 ## Out of scope for safe harbour
 
 - Testing against any host or data you do not own or are not explicitly
-  authorised to test (this includes other operators' instances and any host
-  outside `backup-dev.eight.ly`).
+  authorised to test (this includes other operators' instances and any server
+  run by Imogen Labs).
 - Volumetric DoS / DDoS, brute-force flooding, or load testing.
 - Social engineering of Imogen Labs staff, users, or contractors.
 - Physical attacks, and findings that require a fully compromised host or
@@ -203,6 +202,11 @@ manifests are signed with the manifest-MAC key and that signature is verified
 (constant-time) on every read, restore, and verify — a tampered manifest is
 rejected.
 
+This is server-side encryption at rest. Backup agents send compressed chunks to
+the server over TLS, and the server encrypts them as it stores them; the agent
+does not hold the key, and a host that can read the server's key file can read
+the backups.
+
 Operational notes:
 
 - The master key is the single secret protecting a datastore's contents at rest.
@@ -219,10 +223,7 @@ We follow coordinated disclosure. We will credit reporters in release notes unle
 ## Machine-readable disclosure contact
 
 A machine-readable copy of this policy's contact and pointer is served per
-RFC 9116 at:
-
-- <https://backup.eight.ly/.well-known/security.txt> (production)
-- <https://backup-dev.eight.ly/.well-known/security.txt> (dev)
+RFC 9116 by every EBS server at `/.well-known/security.txt`.
 
 The source of truth for that file is
 `web/ebs-dashboard/public/.well-known/security.txt`, which Vite copies into the

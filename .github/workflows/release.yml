@@ -18,11 +18,10 @@ permissions:
   packages: write
 
 # Runs on the self-hosted pool. ubuntu-latest is billing-dead for this org —
-# jobs there are refused before their first step (the same failure EBS-137 hit
-# on deploy.yml). Since release.yml is the only producer of the GHCR image, the
+# jobs there are refused before their first step (the same failure deploy.yml hit). Since release.yml is the only producer of the GHCR image, the
 # .deb, the agent binaries and the GitHub Release, a v* tag was deploying prod
 # while publishing nothing, and every install path in the README pointed at
-# artifacts that were never built (EBS-143).
+# artifacts that were never built.
 #
 # The image is a separate job on purpose. It is the only part needing a working
 # Docker daemon, so isolating it means a Docker problem costs us the image and
@@ -32,8 +31,8 @@ permissions:
 jobs:
   release:
     name: Binaries, .deb and GitHub Release
-    # While private: release-disk marks the runners with room for a release
-    # (gitrunner1-6); the image build once filled gitrunner9's disk mid-release.
+    # While private: release-disk marks the runners with room for a release;
+    # the image build once filled a runner's disk mid-release.
     # A public repository uses GitHub-hosted runners.
     runs-on: ${{ github.event.repository.private == false && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64","release-disk"]') }}
     steps:
@@ -43,7 +42,7 @@ jobs:
           node-version: '22'
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
-          cache: false  # EOS-2461: persistent self-hosted runners keep the Go cache on disk
+          cache: false  # persistent self-hosted runners keep the Go cache on disk
           go-version-file: go.mod
       - name: Resolve version
         id: ver
@@ -65,7 +64,7 @@ jobs:
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          # No sudo on the runners (EBS-138); go install lands in GOPATH/bin.
+          # No sudo on the runners; go install lands in GOPATH/bin.
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
           export VERSION="${VERSION#v}"   # deb versions are numeric, drop leading v
           "$(go env GOPATH)/bin/nfpm" pkg --packager deb --config nfpm.yaml \
@@ -125,7 +124,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Set up QEMU
-        # EOS-1185: registers arm64 binfmt handlers so the final image stage's
+        # registers arm64 binfmt handlers so the final image stage's
         # RUN steps can execute emulated. The compile stages never touch qemu —
         # the Dockerfile cross-compiles from $BUILDPLATFORM via TARGETARCH.
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
@@ -136,8 +135,8 @@ jobs:
         with:
           context: .
           push: true
-          # EOS-1185: publish a multi-arch index — arm64 appliances
-          # (EOS-1180/EOS-1184) install EBS from the App Store, and an
+          # publish a multi-arch index — arm64 appliances
+          # install EBS from the App Store, and an
           # amd64-only :latest is exactly the image the arch-aware catalog
           # would have to mark "not available on this hardware".
           platforms: linux/amd64,linux/arm64
