@@ -5,6 +5,7 @@ import { SkeletonCard } from '@/components/ui/skeletons';
 import { formatBytes, formatDate } from '@/lib/utils';
 import { Loader2, Play } from 'lucide-react';
 import { apiFetch } from '../../../services/api';
+import RecoveryCard from './RecoveryCard';
 
 interface DatastoreStatus {
   total: number;
@@ -292,6 +293,7 @@ export default function SummaryTab({ name }: { name: string }) {
           )}
         </CardContent>
       </Card>
+      <RecoveryCard name={name} cloudTargets={cloudTargets} onImported={loadStatus} />
     </div>
   );
 }

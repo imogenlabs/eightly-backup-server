@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/agent"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 // buildVersion is stamped by release.yml with -X main.buildVersion.
@@ -51,7 +52,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	pre := fs.String("pre", "", "comma-separated pre-backup hook commands")
 	post := fs.String("post", "", "comma-separated post-backup hook commands")
 	out := fs.String("out", "", "file to write the issued API token to (enroll mode)")
-	keyfile := fs.String("keyfile", "", "datastore master key file (restore: verifies the manifest signature)")
+	keyfile := fs.String("keyfile", "", "the datastore's recovery key file, or its raw key file (restore: verifies the manifest signature)")
 	snapshot := fs.Bool("snapshot", false, "take a point-in-time snapshot (VSS on Windows)")
 	var volumes stringList
 	fs.Var(&volumes, "volume", "docker volume to back up (repeatable)")
@@ -111,7 +112,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		if *keyfile != "" {
-			key, err := os.ReadFile(*keyfile)
+			key, err := readKeyFile(*keyfile)
 			if err != nil {
 				fmt.Fprintf(stderr, "read keyfile: %v\n", err)
 				return 1
@@ -223,4 +224,21 @@ func usage(w io.Writer) {
 
 The default port is 443. Use -port 8007 when connecting directly to a backup server.
 --version also prints the version. Use -- before paths that start with a dash.`)
+}
+
+// readKeyFile accepts the recovery key file the dashboard hands out, or the
+// datastore's raw 32-byte key file.
+func readKeyFile(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 32 {
+		return data, nil
+	}
+	mk, err := chunkfmt.ParseRecoveryKey(string(data))
+	if err != nil {
+		return nil, err
+	}
+	return mk[:], nil
 }

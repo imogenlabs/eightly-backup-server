@@ -235,6 +235,19 @@ func (cs *ChunkStore) PutChunkRaw(hexDigest string, storedData []byte) (bool, er
 	return cs.writeStored(hexDigest, storedData)
 }
 
+// PutChunkStoredVerified stores sealed bytes fetched from somewhere untrusted,
+// such as a cloud bucket, only after opening them with this store's key and
+// confirming they hash to hexDigest (EBS-212).
+func (cs *ChunkStore) PutChunkStoredVerified(hexDigest string, storedData []byte) (bool, error) {
+	if cs.HasChunk(hexDigest) {
+		return true, nil
+	}
+	if err := cs.verifyStored(hexDigest, storedData); err != nil {
+		return false, err
+	}
+	return cs.writeStored(hexDigest, storedData)
+}
+
 // verifyStored confirms on-disk bytes reconstruct to hexDigest: open (decrypt if
 // keyed, decompress) and compare the plaintext SHA256. This is the SA-005 guard
 // applied to every client-reachable "trust the bytes" write path.

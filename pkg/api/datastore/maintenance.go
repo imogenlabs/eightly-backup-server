@@ -56,19 +56,10 @@ func (h *Handler) handleCloudPush(w http.ResponseWriter, r *http.Request, name s
 // snapshot that needs it. The cloud-push endpoint and a cloud sync job's
 // "Run now" both come through here.
 func (h *Handler) runCloudPush(w http.ResponseWriter, ctx context.Context, c ds.Config, target string) {
-	tgt := h.cfgMgr.S3Targets.Get(target)
-	if tgt == nil {
-		writeErr(w, http.StatusBadRequest, "unknown cloud target — configure one in Configuration > Cloud Targets")
+	ct, msg := h.cloudTarget(target)
+	if msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
 		return
-	}
-	if tgt.SecretKey == "" {
-		writeErr(w, http.StatusBadRequest, "cloud target '"+tgt.Name+"' has no secret key configured")
-		return
-	}
-	ct := cloud.Target{
-		Endpoint: tgt.Endpoint, Bucket: tgt.Bucket, Region: tgt.Region,
-		AccessKeyID: tgt.AccessKeyID, SecretKey: tgt.SecretKey, Prefix: tgt.Prefix,
-		UseSSL: tgt.UseSSL, ObjectLockDays: tgt.ObjectLockDays, AllowPrivate: tgt.AllowPrivate,
 	}
 	defer bkp.LockStore(c.Path)()
 	t := tasks.Default.Start(c.Name, "cloud-push", time.Now())
@@ -80,6 +71,10 @@ func (h *Handler) runCloudPush(w http.ResponseWriter, ctx context.Context, c ds.
 		failed = syncengine.FailedSnapshots(result.Errors)
 	}
 	tasks.Default.Finish(t, firstErr(err, failed), time.Now())
+	if errors.Is(err, cloud.ErrPrefixOwned) {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		serverErr(w, http.StatusBadGateway, "PushDatastore", err)
 		return

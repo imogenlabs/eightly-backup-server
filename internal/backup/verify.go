@@ -58,9 +58,20 @@ func RunVerifyWithRepair(datastorePath string, repair RepairSource, onProgress f
 	// encrypted snapshots) and the manifest HMAC subkey (SA-006/SA-004). Legacy
 	// plaintext snapshots verify with the plainStore. We pick per-snapshot from
 	// the manifest's Encrypted flag.
-	mk, err := chunkfmt.LoadOrCreateMasterKey(datastorePath)
+	// Verify only reads the key, never creates one: a new datastore must stay
+	// keyless until its first backup or a restore from the cloud gives it the
+	// owner's key (EBS-212). Without a key there is nothing encrypted to check,
+	// and a keyed snapshot whose key is gone fails, as it should.
+	// With no key on disk, check against a random key held only in memory:
+	// keyed snapshots then fail, and nothing predictable can verify.
+	mk, err := chunkfmt.GenerateMasterKey()
 	if err != nil {
-		return nil, fmt.Errorf("load datastore key: %w", err)
+		return nil, err
+	}
+	if chunkfmt.MasterKeyExists(datastorePath) {
+		if mk, err = chunkfmt.LoadMasterKey(datastorePath); err != nil {
+			return nil, fmt.Errorf("load datastore key: %w", err)
+		}
 	}
 	hmacKey := mk.HMACKey()
 	encStore := NewChunkStore(datastorePath)

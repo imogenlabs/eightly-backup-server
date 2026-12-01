@@ -35,6 +35,7 @@ Content-addressed and deduplicating, content-addressed chunk store, fixed/dynami
 - **Database-indexed reference-count GC** — garbage collection uses a SQLite refcount index, not filesystem access times, so there's no atime dependency or SSD/relatime assumption
 - **Self-healing verify** — corrupt chunks are detected and automatically re-fetched and repaired from a configured remote
 - **Immutable cloud offsite** — push a datastore to S3 / Backblaze B2 / Cloudflare R2 with Object-Lock retention, for ransomware-resistant write-once copies
+- **Restore from the cloud copy** — save each datastore's recovery key, and a new server can bring every backup back from the bucket ([how](docs/restore-from-cloud.md))
 - **Datastore sync** — pull from or push to a remote EBS server; a raw-chunk reader lets encrypted datastores replicate without decryption
 - **Scheduled maintenance** — verify, prune-GC, and sync jobs on a cron schedule
 - **Zero-config alerting + missed-backup watchdog** — webhook / Gotify / SMTP; alerts when a backup group goes stale

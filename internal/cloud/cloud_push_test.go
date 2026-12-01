@@ -40,6 +40,11 @@ type fakeBucket struct {
 	failRetention    string
 	failStat         string
 	failGetRetention string
+	// raceMarker: a PutObject of this key finds raceValue already written.
+	raceMarker, raceValue string
+	// failGet makes every Get fail, failGetKey one key (import tests).
+	failGet    bool
+	failGetKey string
 }
 
 func newFakeBucket() *fakeBucket {
@@ -63,6 +68,12 @@ func (f *fakeBucket) PutObject(_ context.Context, _, key string, r io.Reader, _ 
 	defer f.mu.Unlock()
 	if f.failSuf != "" && strings.HasSuffix(key, f.failSuf) {
 		return minio.UploadInfo{}, errors.New("injected upload failure")
+	}
+	// Another writer creates this key just before us, and the bucket refuses
+	// our create-only write.
+	if key == f.raceMarker {
+		f.objects[key] = []byte(f.raceValue)
+		return minio.UploadInfo{}, minio.ErrorResponse{Code: "PreconditionFailed", StatusCode: http.StatusPreconditionFailed}
 	}
 	b, _ := io.ReadAll(r)
 	f.objects[key] = b

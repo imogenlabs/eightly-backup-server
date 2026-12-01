@@ -7,6 +7,8 @@ package cloud
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +22,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/internal/netguard"
 )
@@ -167,6 +170,27 @@ func PushDatastore(ctx context.Context, localPath string, t Target, onProgress f
 		}
 	}
 
+	// A prefix holds one datastore's backups. Chunks are named by content, so
+	// two datastores (two keys) sharing a prefix would reuse each other's
+	// chunks and leave a copy no recovery key can read (EBS-212).
+	ps := prefixStore{minioReader{c, t.Bucket}, c}
+	switch mk, kerr := chunkfmt.LoadMasterKey(localPath); {
+	case kerr == nil:
+		if err := claimPrefix(ctx, ps, t, mk); err != nil {
+			return nil, err
+		}
+	case os.IsNotExist(kerr):
+		// No key yet (no backups made, or only from before encryption): it
+		// may not push into a prefix that names a key.
+		if _, err := ps.Get(ctx, t.key(ownerName)); err == nil {
+			return nil, ErrPrefixOwned
+		} else if !isNotFound(err) {
+			return nil, fmt.Errorf("read %s: %w", ownerName, err)
+		}
+	default:
+		return nil, fmt.Errorf("load datastore key: %w", kerr)
+	}
+
 	groups, err := ds.ListContent(localPath)
 	if err != nil {
 		return nil, fmt.Errorf("list datastore: %w", err)
@@ -214,6 +238,101 @@ func PushDatastore(ctx context.Context, localPath string, t Target, onProgress f
 		report(i+1, total, stage)
 	}
 	return result, nil
+}
+
+// ownerName is the object at a target's prefix that names the datastore key
+// whose backups the prefix holds, as a fingerprint of the key (EBS-212).
+const ownerName = ".ebs-datastore-key"
+
+// ErrPrefixOwned means a cloud target's prefix already holds another
+// datastore's backups.
+var ErrPrefixOwned = errors.New("this cloud target's prefix already holds backups from a different datastore; give each datastore its own prefix")
+
+type prefixWriter interface {
+	PutObject(ctx context.Context, bucketName, objectName string, reader io.Reader, objectSize int64, opts minio.PutObjectOptions) (minio.UploadInfo, error)
+}
+
+type prefixStore struct {
+	objectReader
+	w prefixWriter
+}
+
+func keyFingerprint(mk chunkfmt.MasterKey) string {
+	return chunkfmt.KeyFingerprint(mk.EncryptionKey())
+}
+
+// claimPrefix records which datastore key the prefix belongs to, or refuses
+// a prefix that belongs to another.
+func claimPrefix(ctx context.Context, s prefixStore, t Target, mk chunkfmt.MasterKey) error {
+	key := t.key(ownerName)
+	want := keyFingerprint(mk)
+	owned := func() error {
+		have, err := s.Get(ctx, key)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", ownerName, err)
+		}
+		if strings.TrimSpace(string(have)) != want {
+			return ErrPrefixOwned
+		}
+		return nil
+	}
+	if _, err := s.Get(ctx, key); err == nil {
+		return owned()
+	} else if !isNotFound(err) {
+		return fmt.Errorf("read %s: %w", ownerName, err)
+	}
+
+	// No marker yet. A prefix that already holds backups (pushed before the
+	// marker existed) is adopted only if they verify under this key; backups
+	// too old to be signed cannot show whose they are, so they are refused.
+	snaps, err := listSnapshots(ctx, s, t)
+	if err != nil {
+		return err
+	}
+	if err := allSignedBy(ctx, s, t, mk, snaps); err != nil {
+		return err
+	}
+
+	// Create the marker only if no one else has: two first pushes at once
+	// cannot both win. If another writer got there first, its marker decides.
+	opts := minio.PutObjectOptions{ContentType: "text/plain"}
+	opts.SetMatchETagExcept("*")
+	if _, err := s.w.PutObject(ctx, t.Bucket, key, strings.NewReader(want), int64(len(want)), opts); err != nil {
+		r := minio.ToErrorResponse(err)
+		switch {
+		case r.StatusCode == http.StatusPreconditionFailed || r.Code == "PreconditionFailed":
+			return owned()
+		case r.StatusCode == http.StatusNotImplemented || r.Code == "NotImplemented":
+			// A store without create-only writes: write it plainly, then read
+			// back which marker stands.
+			if _, err := s.w.PutObject(ctx, t.Bucket, key, strings.NewReader(want), int64(len(want)), minio.PutObjectOptions{ContentType: "text/plain"}); err != nil {
+				return fmt.Errorf("write %s: %w", ownerName, err)
+			}
+			return owned()
+		}
+		return fmt.Errorf("write %s: %w", ownerName, err)
+	}
+	return nil
+}
+
+// allSignedBy adopts nothing unless every backup already under the prefix
+// carries a signature that verifies under mk: one from another key, or one
+// too old to be signed, means the prefix is not this datastore's.
+func allSignedBy(ctx context.Context, r objectReader, t Target, mk chunkfmt.MasterKey, snaps []cloudSnap) error {
+	for _, sn := range snaps {
+		data, err := r.Get(ctx, t.key(sn.typ, sn.id, sn.ts, manifestName))
+		if err != nil {
+			return fmt.Errorf("read %s: %w", sn, err)
+		}
+		var m chunkfmt.Manifest
+		if err := json.Unmarshal(data, &m); err != nil {
+			return fmt.Errorf("%s: damaged manifest: %w", sn, err)
+		}
+		if m.Signature == "" || chunkfmt.VerifyManifestSignature(&m, mk.HMACKey()) != nil {
+			return ErrPrefixOwned
+		}
+	}
+	return nil
 }
 
 // bucket is the slice of *minio.Client that pushSnapshot needs; tests use a fake.

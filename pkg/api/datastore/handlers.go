@@ -10,6 +10,7 @@ import (
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	"github.com/imogenlabs/eightly-backup-server/internal/cloud"
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
@@ -24,9 +25,10 @@ type Handler struct {
 	active bkp.ActiveSessions // in-flight sessions, so manual GC/prune skip live data (EBS-107)
 
 	// The copy engines, swappable so tests can fail a single snapshot.
-	pushToRemote   func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
-	pullFromRemote func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
-	pushToCloud    func(ctx context.Context, path string, t cloud.Target, progress func(int, int, string)) (*cloud.PushResult, error)
+	pushToRemote    func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
+	pullFromRemote  func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
+	pushToCloud     func(ctx context.Context, path string, t cloud.Target, progress func(int, int, string)) (*cloud.PushResult, error)
+	importFromCloud func(ctx context.Context, path string, t cloud.Target, mk chunkfmt.MasterKey, progress func(int, int, string)) (*cloud.ImportResult, error)
 }
 
 // NewHandler builds the datastore handler. active supplies the in-flight upload
@@ -41,7 +43,8 @@ func NewHandler(mgr *ds.Manager, cfgMgr *cfg.Manager, active bkp.ActiveSessions)
 		pullFromRemote: func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error) {
 			return syncengine.RunSync(path, c, remoteDS, progress)
 		},
-		pushToCloud: cloud.PushDatastore,
+		pushToCloud:     cloud.PushDatastore,
+		importFromCloud: cloud.ImportDatastore,
 	}
 }
 
@@ -203,6 +206,10 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 		h.handleTasks(w, r, name)
 	case "cloud-push":
 		h.handleCloudPush(w, r, name)
+	case "cloud-import":
+		h.handleCloudImport(w, r, name)
+	case "recovery-key":
+		h.handleRecoveryKey(w, r, name)
 	case "prune":
 		h.handlePrune(w, r, name)
 	case "prune-gc":
