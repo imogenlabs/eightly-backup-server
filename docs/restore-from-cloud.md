@@ -61,3 +61,12 @@ other backup, for example with the backup agent's `restore` command.
   `POST /api/datastores/<name>/cloud-import?target=<cloud target>` with
   `{"recovery_key": "<the key file's text>"}` brings the backups in. Both need
   an admin.
+
+## Drill record
+
+**1 December 2026, test servers.** A datastore's recovery key was downloaded
+from its server's dashboard and kept apart from it. A brand-new server with
+empty storage was given only the cloud bucket and that key file. It refused a
+wrong key before writing anything, then restored all three backups in the
+bucket; running the restore again skipped them. Files restored from the new
+server to another computer were byte-for-byte identical to the originals.

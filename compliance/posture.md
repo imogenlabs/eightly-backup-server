@@ -11,7 +11,7 @@
 |-----------|-----|---------|-----|----------------|--------------|
 | CIS Docker v1.6.0 (Sec 4–5, systemd-realized) | 16 | 3 (accepted) | 0 | 2 | 21 |
 | OWASP ASVS v4.0.3 L2 | 42 | 3 | 1 | 1 | 47 |
-| NIST CSF 2.0 | 23 | 5 | 1 | 4 | 33 |
+| NIST CSF 2.0 | 22 | 2 | 1 | 4 | 29 |
 
 The Detect/Respond movement (NIST CSF +4 Met, −3 Partial, −2 Gap) reflects the
 detection work: structured `[SECURITY]` events on every
@@ -67,7 +67,7 @@ operator's SIEM, which ingests EBS's journald signal.
 |----|--------|----------|----------------------|
 | ASVS V3.3.4 | Partial — accepted | No separate idle timeout | 8h absolute TTL (down from 12h); `HttpOnly`/`SameSite=Lax`/`Secure` cookie |
 | ASVS V7.4.1 | Partial — accepted | Off-box log shipping operator-config | Local `[SECURITY]` emission comprehensive (V7.2.2); operator's SIEM ingests journald |
-| CSF RC.RP-01 | Partial — accepted | DR drill not recorded | EBS *is* the restore tool; restore path tested (`internal/agent/restore*.go`) |
+| CSF RC.RP-01 | Met | Restore-from-cloud drill recorded 1 Dec 2026 ([drill record](../docs/restore-from-cloud.md#drill-record)) | A new server restores the cloud copy with the saved recovery key; restore path tested (`internal/agent/restore*.go`, `internal/cloud/restore*.go`) |
 | CIS 4.6 | Partial — accepted | No baked-in HEALTHCHECK | `/api/health` exists + documented; minimal Alpine ships no curl/wget to bake a CMD |
 | CIS 5.10 | Partial — accepted | No `MemoryMax=` in unit | App-level bounds + CI fuzz gate (`GOMEMLIMIT=1GiB`); add `MemoryMax=` for hostile hosts |
 | RR-01 / RR-02 | Accepted | Master key co-located with ciphertext; admin web-shell == host root | Self-hosted appliance model (no HSM); Unraid/TrueNAS parity |

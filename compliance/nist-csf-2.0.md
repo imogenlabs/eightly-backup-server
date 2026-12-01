@@ -72,7 +72,7 @@ paging on it is the operator's stack. The DE.AE-02 gap is that deliberate bounda
 
 | Outcome | EBS posture | Status |
 |---------|-------------|--------|
-| RC.RP-01 — Recovery plan executed | EBS *is* the backup/restore tool; restore path is tested (`internal/agent/restore*.go`). A documented DR drill of EBS-restoring-itself is not recorded. | [Partial] |
+| RC.RP-01 — Recovery plan executed | EBS *is* the backup/restore tool; restore path is tested (`internal/agent/restore*.go`, `internal/cloud/restore*.go`). A restore-from-cloud drill onto a brand-new server was recorded on 1 Dec 2026 ([drill record](../docs/restore-from-cloud.md#drill-record)). | [Met] |
 | RC.CO — Recovery communicated | Operator-owned. | [Operator] |
 
 ---
@@ -81,12 +81,12 @@ paging on it is the operator's stack. The DE.AE-02 gap is that deliberate bounda
 
 | Function | Met | Partial | Gap | Operator |
 |----------|-----|---------|-----|----------|
-| Govern   | 2 | 2 | 0 | 1 |
-| Identify | 4 | 2 | 0 | 0 |
-| Protect  | 12 | 0 | 0 | 0 |
+| Govern   | 2 | 1 | 0 | 1 |
+| Identify | 4 | 1 | 0 | 0 |
+| Protect  | 10 | 0 | 0 | 0 |
 | Detect   | 2 | 0 | 1 | 1 |
 | Respond  | 3 | 0 | 0 | 1 |
-| Recover  | 0 | 1 | 0 | 1 |
+| Recover  | 1 | 0 | 0 | 1 |
 
 **Verdict:** Protect is comprehensive and evidenced. Identify is solid (SBOM-backed).
 Detect and Respond — historically the weak spots — were materially closed by the
