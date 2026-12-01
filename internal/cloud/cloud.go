@@ -81,11 +81,14 @@ func (t Target) key(parts ...string) string {
 	return strings.Join(nonEmpty, "/")
 }
 
-func (t Target) putOpts(contentType string) minio.PutObjectOptions {
+// putOpts returns the upload options for one object. until is the snapshot's
+// lock deadline: every object of a snapshot gets the same one, so no chunk it
+// needs unlocks before its manifest does (EBS-210).
+func (t Target) putOpts(contentType string, until time.Time) minio.PutObjectOptions {
 	o := minio.PutObjectOptions{ContentType: contentType}
 	if t.ObjectLockDays > 0 {
 		o.Mode = minio.Compliance
-		o.RetainUntilDate = t.lockUntil()
+		o.RetainUntilDate = until
 		// S3 refuses a write with Object Lock parameters unless it carries a
 		// Content-MD5 or checksum header.
 		o.SendContentMd5 = true
@@ -93,8 +96,11 @@ func (t Target) putOpts(contentType string) minio.PutObjectOptions {
 	return o
 }
 
+// now is the clock lockUntil reads; tests replace it.
+var now = time.Now
+
 func (t Target) lockUntil() time.Time {
-	return time.Now().UTC().AddDate(0, 0, t.ObjectLockDays)
+	return now().UTC().AddDate(0, 0, t.ObjectLockDays)
 }
 
 // extendRetention makes sure an existing object stays locked at least until
@@ -214,6 +220,8 @@ func pushSnapshot(ctx context.Context, c bucket, cs *bkp.ChunkStore, t Target, s
 	if err != nil {
 		return err
 	}
+	// One deadline for the whole snapshot: reused chunks, new chunks, index
+	// files and the manifest all stay locked until the same moment (EBS-210).
 	lockUntil := t.lockUntil()
 	for _, dig := range digests {
 		chunkKey := t.key("chunks", dig)
@@ -230,7 +238,7 @@ func pushSnapshot(ctx context.Context, c bucket, cs *bkp.ChunkStore, t Target, s
 		if rerr != nil {
 			return fmt.Errorf("read chunk %s: %w", dig[:12], rerr)
 		}
-		if _, perr := c.PutObject(ctx, t.Bucket, chunkKey, bytes.NewReader(data), int64(len(data)), t.putOpts("application/octet-stream")); perr != nil {
+		if _, perr := c.PutObject(ctx, t.Bucket, chunkKey, bytes.NewReader(data), int64(len(data)), t.putOpts("application/octet-stream", lockUntil)); perr != nil {
 			return fmt.Errorf("upload chunk %s: %w", dig[:12], perr)
 		}
 		result.ChunksPushed++
@@ -264,7 +272,7 @@ func pushSnapshot(ctx context.Context, c bucket, cs *bkp.ChunkStore, t Target, s
 			return rerr
 		}
 		key := t.key(typ, id, ts, name)
-		if _, perr := c.PutObject(ctx, t.Bucket, key, bytes.NewReader(data), int64(len(data)), t.putOpts("application/octet-stream")); perr != nil {
+		if _, perr := c.PutObject(ctx, t.Bucket, key, bytes.NewReader(data), int64(len(data)), t.putOpts("application/octet-stream", lockUntil)); perr != nil {
 			return fmt.Errorf("upload %s: %w", name, perr)
 		}
 	}
