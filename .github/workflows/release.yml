@@ -1,4 +1,5 @@
 name: Release
+run-name: Release ${{ github.event.inputs.tag || github.ref_name }}
 
 on:
   push:
@@ -29,8 +30,21 @@ permissions:
 # Dockerfile builds the frontend in its own stage), so they also run in parallel.
 
 jobs:
+  notes:
+    name: Customer release notes
+    # Both publishing jobs wait for this one: a tag with no customer notes, or
+    # notes in developer words, publishes nothing (docs/versioning.md).
+    runs-on: ${{ github.event.repository.private == false && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Check this tag's notes
+        env:
+          V: ${{ github.event.inputs.tag || github.ref_name }}
+        run: python3 scripts/check-release-notes.py --tag "$V" > /dev/null
+
   release:
     name: Binaries, .deb and GitHub Release
+    needs: notes
     # While private: release-disk marks the runners with room for a release;
     # the image build once filled a runner's disk mid-release.
     # A public repository uses GitHub-hosted runners.
@@ -52,6 +66,13 @@ jobs:
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}
         run: echo "version=${INPUT_TAG:-$GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+      - name: Customer release notes
+        # The release body is the customer notes for this tag, never generated
+        # pull request titles (ticket keys and developer words). A tag with no
+        # notes file stops here, before anything is built. docs/versioning.md.
+        env:
+          V: ${{ steps.ver.outputs.version }}
+        run: python3 scripts/check-release-notes.py --tag "$V" > "$RUNNER_TEMP/release-body.md"
       - name: Build frontend
         working-directory: web/ebs-dashboard
         run: npm ci && npm run build
@@ -86,13 +107,14 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ steps.ver.outputs.version }}
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release-body.md
           files: |
             eightly-backup
             eightly-backup_*.deb
             dist/ebs-agent-*
 
   image:
+    needs: notes
     name: GHCR image
     # While private: the release-disk runners (the image build once filled a
     # smaller runner's disk). A public repository uses GitHub-hosted runners.
