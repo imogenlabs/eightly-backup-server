@@ -112,6 +112,12 @@ func main() {
 	defer sessionMgr.Close()
 
 	dsHandler := pkgds.NewHandler(dsMgr, cfgMgr, sessionMgr)
+	dsHandler.SetOwnerNames(func(userID string) string {
+		if u := authService.Store.ByID(userID); u != nil {
+			return u.Username
+		}
+		return ""
+	})
 	dsHandler.RegisterRoutes(http.DefaultServeMux)
 
 	cfgHandler := pkgcfg.NewHandler(cfgMgr)

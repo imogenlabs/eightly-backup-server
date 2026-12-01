@@ -726,3 +726,42 @@ func TestDatastores_OptionsPut_CommentOnlyKeepsRemovable(t *testing.T) {
 		t.Fatalf("comment not applied: %q", c.Comment)
 	}
 }
+
+// The Content tab names the datastore's owner. It said "root" for every group,
+// an account that does not exist on this server.
+func TestDatastores_Content_NamesTheOwner(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "owned")
+	snap := filepath.Join(storePath, "host", "imac", "2026-12-01T21:09:57Z")
+	if err := os.MkdirAll(snap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snap, "index.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := ds.TestConfig("owned", storePath)
+	c.Owner = "user-1"
+	dsMgr := ds.NewTestManagerWithPath(filepath.Join(dir, "datastores.json"), c)
+	h := NewHandler(dsMgr, cfg.NewTestManager(t.TempDir()), nil)
+	h.SetOwnerNames(func(id string) string {
+		if id == "user-1" {
+			return "admin"
+		}
+		return ""
+	})
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	rec := httptest.NewRecorder()
+	adminCtx(mux).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/datastores/owned/content", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var groups []ds.BackupGroup
+	if err := json.Unmarshal(decode(t, rec).Data, &groups); err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 1 || groups[0].Owner != "admin" {
+		t.Fatalf("groups = %+v, want one group owned by admin", groups)
+	}
+}

@@ -24,6 +24,10 @@ type Handler struct {
 	cfgMgr *cfg.Manager
 	active bkp.ActiveSessions // in-flight sessions, so manual GC/prune skip live data (EBS-107)
 
+	// ownerName turns a datastore's owner (a user ID) into the name the Content
+	// tab shows; nil or an unknown ID shows no owner.
+	ownerName func(userID string) string
+
 	// The copy engines, swappable so tests can fail a single snapshot.
 	pushToRemote    func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
 	pullFromRemote  func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
@@ -263,6 +267,10 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request, name stri
 	writeOK(w, status)
 }
 
+// SetOwnerNames gives the handler the user store's lookup, so the Content tab
+// names each group's real owner.
+func (h *Handler) SetOwnerNames(fn func(userID string) string) { h.ownerName = fn }
+
 func (h *Handler) handleContent(w http.ResponseWriter, r *http.Request, name string) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -276,6 +284,13 @@ func (h *Handler) handleContent(w http.ResponseWriter, r *http.Request, name str
 	if err != nil {
 		serverErr(w, http.StatusInternalServerError, "ListContent", err)
 		return
+	}
+	owner := ""
+	if h.ownerName != nil && c.Owner != "" {
+		owner = h.ownerName(c.Owner)
+	}
+	for i := range groups {
+		groups[i].Owner = owner
 	}
 	writeOK(w, groups)
 }

@@ -14,13 +14,13 @@ import (
 // → rendered "Dec 31, 1"). The JSON contract is: omit last_backup entirely for
 // empty groups, include it for groups with real snapshots.
 
+// writeSnapshotFile writes a finished backup: its index.json is written last,
+// and that time is when the backup finished.
 func writeSnapshotFile(t *testing.T, dir string, mtime time.Time) {
 	t.Helper()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	f := filepath.Join(dir, "backup.img")
-	if err := os.WriteFile(f, []byte("data"), 0o644); err != nil {
+	writeFidx(t, filepath.Join(dir, "drive-scsi0.fidx"), 8<<20)
+	f := filepath.Join(dir, "index.json")
+	if err := os.WriteFile(f, []byte("{}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(f, mtime, mtime); err != nil {
@@ -94,5 +94,42 @@ func TestListContentRealBackupKeepsLastBackup(t *testing.T) {
 	}
 	if !round.LastBackup.Equal(mtime) {
 		t.Errorf("real backup JSON must carry last_backup=%v, got %s", mtime, b)
+	}
+}
+
+// The Content tab's size is the data the newest backup holds, its count is the
+// finished backups, and a snapshot still uploading counts for neither. It
+// showed 190.34 KB, the index files on disk, for a 101 MB agent backup.
+func TestListContentSizesTheNewestFinishedBackup(t *testing.T) {
+	root := t.TempDir()
+	group := filepath.Join(root, "host", "imac")
+	older := time.Date(2026, 12, 1, 21, 9, 57, 0, time.UTC)
+	newer := older.Add(5 * time.Minute)
+
+	writeDidx(t, filepath.Join(group, "2026-12-01T21:09:57Z", "big.bin.didx"), 52428800)
+	finishAt(t, filepath.Join(group, "2026-12-01T21:09:57Z"), older)
+	writeDidx(t, filepath.Join(group, "2026-12-01T21:14:57Z", "big.bin.didx"), 52428800, 106214964)
+	finishAt(t, filepath.Join(group, "2026-12-01T21:14:57Z"), newer)
+	// An upload in progress, newer than both: not counted, not sized.
+	writeDidx(t, filepath.Join(group, "2026-12-01T21:20:00Z", "big.bin.didx"), 999999999)
+
+	groups, err := ListContent(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 1 {
+		t.Fatalf("expected 1 group, got %d", len(groups))
+	}
+	g := groups[0]
+	if g.Count != 2 || g.Size != 106214964 || !g.LastBackup.Equal(newer) {
+		t.Fatalf("got count %d, size %d, last %v; want 2, 106214964, %v", g.Count, g.Size, g.LastBackup, newer)
+	}
+}
+
+func finishAt(t *testing.T, snap string, at time.Time) {
+	t.Helper()
+	finishSnapshot(t, snap)
+	if err := os.Chtimes(filepath.Join(snap, "index.json"), at, at); err != nil {
+		t.Fatal(err)
 	}
 }
