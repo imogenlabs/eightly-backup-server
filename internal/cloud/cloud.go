@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -40,12 +41,15 @@ type Target struct {
 }
 
 type PushResult struct {
-	SnapshotsPushed  int      `json:"snapshots_pushed"`
-	SnapshotsSkipped int      `json:"snapshots_skipped"`
-	ChunksPushed     int      `json:"chunks_pushed"`
-	ChunksSkipped    int      `json:"chunks_skipped"`
-	BytesPushed      int64    `json:"bytes_pushed"`
-	Errors           []string `json:"errors"`
+	SnapshotsPushed  int `json:"snapshots_pushed"`
+	SnapshotsSkipped int `json:"snapshots_skipped"`
+	// SnapshotsRepaired counts snapshots already marked complete in the bucket
+	// that were missing files and have now been finished (EBS-211).
+	SnapshotsRepaired int      `json:"snapshots_repaired"`
+	ChunksPushed      int      `json:"chunks_pushed"`
+	ChunksSkipped     int      `json:"chunks_skipped"`
+	BytesPushed       int64    `json:"bytes_pushed"`
+	Errors            []string `json:"errors"`
 }
 
 func newClient(t Target) (*minio.Client, error) {
@@ -191,7 +195,14 @@ func PushDatastore(ctx context.Context, localPath string, t Target, onProgress f
 		snapDir := filepath.Join(localPath, s.typ, s.id, s.ts)
 		manifestKey := t.key(s.typ, s.id, s.ts, manifestName)
 		if _, serr := c.StatObject(ctx, t.Bucket, manifestKey, minio.StatObjectOptions{}); serr == nil {
-			result.SnapshotsSkipped++
+			switch repaired, rerr := finishSnapshot(ctx, c, t, snapDir, s.typ, s.id, s.ts); {
+			case rerr != nil:
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: finish incomplete cloud copy: %v", stage, rerr))
+			case repaired:
+				result.SnapshotsRepaired++
+			default:
+				result.SnapshotsSkipped++
+			}
 			report(i+1, total, stage)
 			continue
 		}
@@ -277,6 +288,123 @@ func pushSnapshot(ctx context.Context, c bucket, cs *bkp.ChunkStore, t Target, s
 		}
 	}
 	return nil
+}
+
+// finishSnapshot uploads any of a snapshot's files that the bucket is missing
+// although the snapshot's index.json is there, and reports whether it uploaded
+// anything. Before v0.1.15 index.json could go up ahead of files that sort
+// after it, so a push stopped in between left a snapshot marked complete with
+// files missing, and every later push skipped it. Chunks always went up before
+// any file, so only the snapshot's own files are checked (EBS-211).
+func finishSnapshot(ctx context.Context, c bucket, t Target, snapDir, typ, id, ts string) (bool, error) {
+	entries, err := os.ReadDir(snapDir)
+	if err != nil {
+		return false, err
+	}
+	var missing, present []string
+	for _, e := range entries {
+		if e.IsDir() || e.Name() == manifestName {
+			continue
+		}
+		key := t.key(typ, id, ts, e.Name())
+		switch _, serr := c.StatObject(ctx, t.Bucket, key, minio.StatObjectOptions{}); {
+		case serr == nil:
+			present = append(present, key)
+		case isNotFound(serr):
+			missing = append(missing, e.Name())
+		default:
+			// Only a file the bucket says is absent is uploaded: an error that
+			// is not "not found" stops the repair rather than rewriting a file
+			// that may well be there.
+			return false, fmt.Errorf("check %s: %w", e.Name(), serr)
+		}
+	}
+	if len(missing) == 0 {
+		return false, nil
+	}
+
+	// A repaired file takes the snapshot's own deadline (EBS-210), read from
+	// its manifest, or a new one if that lock has already run out. Before any
+	// file is uploaded, the files already there and every chunk the snapshot
+	// references are extended to that deadline (extending never shortens a
+	// lock, and an older copy may carry earlier ones), then the manifest, last:
+	// its deadline is what tells the next push the renewal is done. A renewal
+	// that fails leaves the missing files for the next push to find.
+	// The manifest's lock decides, whatever the target is set to now: a
+	// snapshot pushed while locking was on keeps its lock even if the setting
+	// has since been turned off (CodeRabbit on #151).
+	manifestKey := t.key(typ, id, ts, manifestName)
+	until, locked, renewManifest := time.Time{}, false, false
+	_, have, rerr := c.GetObjectRetention(ctx, t.Bucket, manifestKey, "")
+	switch {
+	case rerr == nil && have != nil && have.After(now()):
+		until, locked = *have, true
+	case (rerr == nil || isNoRetention(rerr)) && t.ObjectLockDays > 0:
+		// The manifest's lock has run out, or it never had one: the
+		// snapshot gets a new deadline.
+		until, locked, renewManifest = t.lockUntil(), true, true
+	case rerr == nil || isNoRetention(rerr) || (t.ObjectLockDays == 0 && isNoLockBucket(rerr)):
+		// No live lock and locking is off: plain uploads.
+	default:
+		// Without the manifest's deadline any choice could be shorter than
+		// it; stop, and leave the missing files for the next push.
+		return false, fmt.Errorf("read %s retention: %w", manifestName, rerr)
+	}
+	if locked {
+		digests, derr := bkp.SnapshotDigests(snapDir)
+		if derr != nil {
+			return false, derr
+		}
+		renew := append([]string{}, present...)
+		for _, d := range digests {
+			renew = append(renew, t.key("chunks", d))
+		}
+		if renewManifest {
+			renew = append(renew, manifestKey)
+		}
+		for _, key := range renew {
+			if err := extendRetention(ctx, c, t.Bucket, key, until); err != nil {
+				return false, fmt.Errorf("%s: %w", path.Base(key), err)
+			}
+		}
+	}
+	opts := minio.PutObjectOptions{ContentType: "application/octet-stream"}
+	if locked {
+		opts.Mode = minio.Compliance
+		opts.RetainUntilDate = until
+		opts.SendContentMd5 = true
+	}
+	for _, name := range missing {
+		data, rerr := os.ReadFile(filepath.Join(snapDir, name))
+		if rerr != nil {
+			return false, rerr
+		}
+		key := t.key(typ, id, ts, name)
+		if _, perr := c.PutObject(ctx, t.Bucket, key, bytes.NewReader(data), int64(len(data)), opts); perr != nil {
+			return false, fmt.Errorf("upload %s: %w", name, perr)
+		}
+	}
+	return true, nil
+}
+
+// isNoRetention reports whether a bucket said an object carries no lock.
+func isNoRetention(err error) bool {
+	return minio.ToErrorResponse(err).Code == "NoSuchObjectLockConfiguration"
+}
+
+// isNoLockBucket reports whether a bucket said it has no Object Lock at all.
+func isNoLockBucket(err error) bool {
+	switch minio.ToErrorResponse(err).Code {
+	case "ObjectLockConfigurationNotFoundError", "InvalidRequest":
+		return true
+	}
+	return false
+}
+
+// isNotFound reports whether a bucket said the object does not exist.
+func isNotFound(err error) bool {
+	r := minio.ToErrorResponse(err)
+	return r.StatusCode == http.StatusNotFound || r.Code == "NoSuchKey" || r.Code == "NotFound"
 }
 
 // FetchChunk downloads a chunk's bytes from the bucket (for restore / integrity

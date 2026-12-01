@@ -140,7 +140,8 @@ export default function SummaryTab({ name }: { name: string }) {
       } else {
         const p = data.data;
         const errs = (p.errors ?? []).length;
-        setResult(`Pushed ${p.snapshots_pushed} snapshot(s) (${p.snapshots_skipped} already in cloud), ${p.chunks_pushed} chunk(s), ${formatBytes(p.bytes_pushed)}${errs ? `, ${errs} error(s)` : ''}.`);
+        const fixed = p.snapshots_repaired ? `, finished ${p.snapshots_repaired} incomplete cloud copy(s)` : '';
+        setResult(`Pushed ${p.snapshots_pushed} snapshot(s) (${p.snapshots_skipped} already in cloud)${fixed}, ${p.chunks_pushed} chunk(s), ${formatBytes(p.bytes_pushed)}${errs ? `, ${errs} error(s)` : ''}.`);
         if (errs) setError((p.errors as string[]).join('; '));
       }
     } catch (e: unknown) {

@@ -108,7 +108,8 @@ export default function SyncJobsTab({ name }: { name: string }) {
         const verb = pushed ? 'Pushed' : 'Pulled';
         const snaps = (r.snapshots_pushed || 0) + (r.snapshots_pulled || 0);
         const chunks = (r.chunks_pushed || 0) + (r.chunks_pulled || 0);
-        setRunMsg(`${verb} ${snaps} snapshot(s) (${r.snapshots_skipped} already present), ${chunks} chunk(s)${errs ? `, ${errs} error(s)` : ''}.`);
+        const fixed = r.snapshots_repaired ? `, finished ${r.snapshots_repaired} incomplete cloud copy(s)` : '';
+        setRunMsg(`${verb} ${snaps} snapshot(s) (${r.snapshots_skipped} already present)${fixed}, ${chunks} chunk(s)${errs ? `, ${errs} error(s)` : ''}.`);
         if (errs) setRunErr((r.errors as string[]).join('; '));
       }
     } catch (e: unknown) {

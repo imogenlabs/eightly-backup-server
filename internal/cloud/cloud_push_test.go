@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,6 +35,11 @@ type fakeBucket struct {
 	puts    []string
 	failSuf string
 	retain  map[string]time.Time
+	// failRetention makes PutObjectRetention fail for this key, failStat
+	// StatObject.
+	failRetention    string
+	failStat         string
+	failGetRetention string
 }
 
 func newFakeBucket() *fakeBucket {
@@ -43,8 +49,11 @@ func newFakeBucket() *fakeBucket {
 func (f *fakeBucket) StatObject(_ context.Context, _, key string, _ minio.StatObjectOptions) (minio.ObjectInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if key == f.failStat {
+		return minio.ObjectInfo{}, errors.New("injected stat failure")
+	}
 	if _, ok := f.objects[key]; !ok {
-		return minio.ObjectInfo{}, errors.New("not found")
+		return minio.ObjectInfo{}, minio.ErrorResponse{Code: "NoSuchKey", StatusCode: http.StatusNotFound}
 	}
 	return minio.ObjectInfo{Key: key}, nil
 }
@@ -137,9 +146,12 @@ func TestPushSnapshotUploadsIndexLastAndResumes(t *testing.T) {
 func (f *fakeBucket) GetObjectRetention(_ context.Context, _, key, _ string) (*minio.RetentionMode, *time.Time, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if key == f.failGetRetention {
+		return nil, nil, errors.New("injected retention read failure")
+	}
 	u, ok := f.retain[key]
 	if !ok {
-		return nil, nil, errors.New("no retention")
+		return nil, nil, minio.ErrorResponse{Code: "NoSuchObjectLockConfiguration", StatusCode: http.StatusNotFound}
 	}
 	m := minio.Compliance
 	return &m, &u, nil
@@ -148,6 +160,9 @@ func (f *fakeBucket) GetObjectRetention(_ context.Context, _, key, _ string) (*m
 func (f *fakeBucket) PutObjectRetention(_ context.Context, _, key string, o minio.PutObjectRetentionOptions) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if key == f.failRetention {
+		return errors.New("injected retention failure")
+	}
 	f.retain[key] = *o.RetainUntilDate
 	return nil
 }
