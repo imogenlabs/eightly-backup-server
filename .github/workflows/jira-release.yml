@@ -1,17 +1,18 @@
 # Record each release in Jira.
 #
 # keen release sync makes the Jira version named as the tag (released, dated,
-# linked to the GitHub release), adds it as a Fix Version on every EBS issue
+# linked to the GitHub release), adds it as a Fix Version on every issue
 # the release is the first to contain (never replacing one), and turns the
 # unreleased "next" version into the tag. It is safe to re-run.
 #
 # It runs on the tag push, not on release.published: a release published with
 # the workflow's own GITHUB_TOKEN starts no other workflow.
 #
-# No Jira token is kept in GitHub, so normally this job records nothing,
-# passes, and its summary names the keen command whoever cut the release runs.
-# If JIRA_BASE_URL, JIRA_USER and JIRA_API_TOKEN secrets ever exist, it records
-# the release itself; they reach only the two steps that use them.
+# The Jira project comes from the JIRA_PROJECT repository variable and the
+# site and login from the JIRA_BASE_URL, JIRA_USER and JIRA_API_TOKEN secrets,
+# so this file names no tenant. The secrets reach only the steps that use them.
+# Without them the job records nothing, passes, and its summary names the keen
+# command whoever cut the release runs.
 name: Jira release
 
 on:
@@ -28,22 +29,27 @@ permissions:
 
 jobs:
   jira:
-    runs-on: [self-hosted, linux, x64]
+    # A public repository uses GitHub-hosted runners; ours serve private repos only.
+    runs-on: ${{ github.event.repository.private == false && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
+      JIRA_PROJECT: ${{ vars.JIRA_PROJECT }}
       # keen at a reviewed commit that has `release sync`; move it deliberately.
       KEEN_REF: 12202a7b4122c7e39c8e66800ca6794b87a134e9  # keen v1.9.0
     steps:
-      - name: Jira credentials are present
+      - name: Check Jira configuration
         id: creds
         env:
           JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
           JIRA_USER: ${{ secrets.JIRA_USER }}
           JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
         run: |
-          if [ -z "$JIRA_BASE_URL" ] || [ -z "$JIRA_USER" ] || [ -z "$JIRA_API_TOKEN" ]; then
+          if [ -z "$JIRA_PROJECT" ]; then
             echo "have=false" >> "$GITHUB_OUTPUT"
-            echo "Not recorded in Jira here (no Jira secrets in this repository). Whoever cut the release runs: \`keen release sync --repo-path <checkout of imogenlabs/eightly-backup-server> --project EBS --tag $TAG --head origin/main\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "Skipped Jira release recording: JIRA_PROJECT is not set." >> "$GITHUB_STEP_SUMMARY"
+          elif [ -z "$JIRA_BASE_URL" ] || [ -z "$JIRA_USER" ] || [ -z "$JIRA_API_TOKEN" ]; then
+            echo "have=false" >> "$GITHUB_OUTPUT"
+            echo "Not recorded in Jira (credentials are not configured). Run: \`keen release sync --repo-path <checkout of $GITHUB_REPOSITORY> --project \"$JIRA_PROJECT\" --tag $TAG --head origin/main\`" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "have=true" >> "$GITHUB_OUTPUT"
           fi
@@ -74,6 +80,6 @@ jobs:
           JIRA_CLOUD_PLATFORM_USERNAME: ${{ secrets.JIRA_USER }}
           JIRA_CLOUD_PLATFORM_PASSWORD: ${{ secrets.JIRA_API_TOKEN }}
         run: >-
-          "$RUNNER_TEMP/keen" release sync --repo-path . --project EBS
-          --tag "$TAG" --head origin/main --github-repo imogenlabs/eightly-backup-server
+          "$RUNNER_TEMP/keen" release sync --repo-path . --project "$JIRA_PROJECT"
+          --tag "$TAG" --head origin/main --github-repo "$GITHUB_REPOSITORY"
 

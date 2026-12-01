@@ -37,7 +37,8 @@ permissions:
 jobs:
   build:
     name: Build & Verify
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -101,7 +102,8 @@ jobs:
 
   short-tests:
     name: Short test suite (tree-wide gate)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -129,7 +131,8 @@ jobs:
 
   govulncheck:
     name: Vulnerability scan
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -144,7 +147,8 @@ jobs:
 
   gosec:
     name: gosec (security baseline)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -172,7 +176,8 @@ jobs:
 
   integration:
     name: Integration (nightly, full suite)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     if: github.event_name == 'schedule'
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5

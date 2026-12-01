@@ -218,7 +218,10 @@ cd web/ebs-dashboard && npm install && npm run build
 
 ## Deploying (maintainers)
 
-CI/CD runs on self-hosted runners (`.github/workflows/`). The deploy triggers are
+CI/CD (`.github/workflows/`) runs on our own runners while the repository is
+private; a public repository and pull requests from forks use GitHub-hosted
+runners. Deploys and the pentest run only from this repository's own branches
+and tags, and remove their SSH key when the job ends. The deploy triggers are
 deliberate — **a merge to `main` deploys nothing**:
 
 | Target | How to deploy |

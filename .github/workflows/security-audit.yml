@@ -36,7 +36,8 @@ env:
 jobs:
   trivy-fs:
     name: Trivy filesystem (vuln, secret, misconfig)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
@@ -94,7 +95,8 @@ jobs:
 
   semgrep:
     name: Semgrep SAST (p/default)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
@@ -164,7 +166,8 @@ jobs:
 
   gitleaks:
     name: gitleaks (full history)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
@@ -205,7 +208,8 @@ jobs:
 
   osv-scanner:
     name: OSV-Scanner (Go + npm lockfiles)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
@@ -225,7 +229,8 @@ jobs:
 
   sbom:
     name: CycloneDX SBOM (Go)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
@@ -250,7 +255,8 @@ jobs:
 
   bundle-secret-scan:
     name: Bundle secret scan (web/static)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
@@ -281,7 +287,8 @@ jobs:
 
   license-audit:
     name: License whitelist
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
@@ -320,7 +327,8 @@ jobs:
 
   summary:
     name: Security audit summary
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     needs: [trivy-fs, semgrep, gitleaks, osv-scanner, sbom, bundle-secret-scan, license-audit]
     if: always()
     steps:

@@ -14,18 +14,23 @@ permissions:
 
 jobs:
   cla:
-    runs-on: [self-hosted, linux, x64]
-    # Only gate genuine outside contributors. Internal PRs (owner/member/
-    # collaborator) and the recheck comment are handled without burning minutes
-    # on every internal PR.
+    # A public repository uses GitHub-hosted runners; ours serve private repos only.
+    runs-on: ${{ github.event.repository.private == false && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    # Runs for an outside contributor's pull request, and for the signing
+    # sentence or "recheck" posted on a pull request. Internal pull requests
+    # (owner, member, collaborator) and every other comment start nothing.
+    # The action never checks out pull-request code.
     if: >
-      github.event_name == 'issue_comment' ||
-      (github.event.pull_request.author_association != 'OWNER' &&
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request &&
+       (github.event.comment.body == 'recheck' ||
+        github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA')) ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.pull_request.author_association != 'OWNER' &&
        github.event.pull_request.author_association != 'MEMBER' &&
        github.event.pull_request.author_association != 'COLLABORATOR')
     steps:
       - name: CLA check
-        if: (github.event.comment.body == 'recheck' || github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA') || github.event_name == 'pull_request_target'
         uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

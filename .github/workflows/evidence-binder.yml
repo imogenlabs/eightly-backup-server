@@ -36,7 +36,8 @@ concurrency:
 
 jobs:
   rebuild:
-    runs-on: [self-hosted, linux, x64]
+    # A public repository uses GitHub-hosted runners; ours serve private repos only.
+    runs-on: ${{ github.event.repository.private == false && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     # Loop guard: the auto-PR/commit carries this marker in its message, so a
     # merge of the regenerated binder won't re-trigger this workflow forever.
     if: "!contains(github.event.head_commit.message, 'regenerate evidence binder')"
