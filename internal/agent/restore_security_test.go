@@ -43,7 +43,7 @@ func (s *restoreServer) handler() http.Handler {
 		// /api/reader/{ds}/{type}/{id}/{ts} -> manifest (JSON envelope)
 		if len(parts) == 4 {
 			body, _ := json.Marshal(struct {
-				Success bool              `json:"success"`
+				Success bool               `json:"success"`
 				Data    *chunkfmt.Manifest `json:"data"`
 			}{Success: true, Data: s.manifest})
 			w.Header().Set("Content-Type", "application/json")
