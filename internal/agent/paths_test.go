@@ -339,3 +339,45 @@ func TestBackupRestore_MultiBatchFile(t *testing.T) {
 		t.Fatal("restored file differs")
 	}
 }
+
+// A folder given through a link is backed up and restored under the link's
+// name, byte for byte (EBS-214).
+func TestBackupRestore_SymlinkedSourceFolder(t *testing.T) {
+	cfg, _ := liveServer(t)
+	base := t.TempDir()
+	real := filepath.Join(base, "private", "etc")
+	write(t, filepath.Join(real, "hosts"), "127.0.0.1 localhost\n")
+	write(t, filepath.Join(real, "ssh", "ssh_config"), "Host *\n")
+	link := filepath.Join(base, "etc")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skip("symlinks not available:", err)
+	}
+	cfg.Paths = []string{link}
+
+	if _, err := Backup(cfg, nil); err != nil {
+		t.Fatalf("backup: %v", err)
+	}
+	dest := t.TempDir()
+	res, err := Restore(cfg, "", dest, nil)
+	if err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if res.Files != 2 {
+		t.Fatalf("restored %d files, want 2", res.Files)
+	}
+	for _, rel := range []string{"etc/hosts", "etc/ssh/ssh_config"} {
+		if sum(t, filepath.Join(dest, rel)) != sum(t, filepath.Join(base, "private", rel)) {
+			t.Errorf("%s: checksum differs after restore", rel)
+		}
+	}
+}
+
+// A backup that finds no files fails instead of reporting success (EBS-214).
+func TestBackup_NothingToBackUpFails(t *testing.T) {
+	cfg, _ := liveServer(t)
+	cfg.Paths = []string{t.TempDir()}
+	_, err := Backup(cfg, nil)
+	if err == nil || !strings.Contains(err.Error(), "nothing to back up") {
+		t.Fatalf("empty source: want a 'nothing to back up' error, got %v", err)
+	}
+}

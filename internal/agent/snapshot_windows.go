@@ -21,6 +21,8 @@ type vssSnapshot struct {
 	logf     func(string, ...interface{})
 }
 
+// newSnapshot shadows the volumes of paths, which are the paths the backup
+// will actually read (links already resolved by the caller, EBS-214).
 func newSnapshot(useVSS bool, paths []string, logf func(string, ...interface{})) (snapshot, error) {
 	if !useVSS {
 		return passthrough{}, nil
@@ -32,9 +34,17 @@ func newSnapshot(useVSS bool, paths []string, logf func(string, ...interface{}))
 		if err != nil {
 			return nil, err
 		}
-		if v := strings.ToUpper(filepath.VolumeName(abs)); v != "" {
-			vols[v] = true
+		v := strings.ToUpper(filepath.VolumeName(abs))
+		if v == "" {
+			continue
 		}
+		// Only a drive letter reaches the PowerShell that creates the shadow:
+		// a network share (which a link can point at) is refused here, so no
+		// path text can ever be read as PowerShell.
+		if !isDriveVolume(v) {
+			return nil, fmt.Errorf("-snapshot works on local drives only; %s is read from %s", p, v)
+		}
+		vols[v] = true
 	}
 	if len(vols) == 0 {
 		return passthrough{}, nil

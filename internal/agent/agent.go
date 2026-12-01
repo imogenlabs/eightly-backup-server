@@ -92,13 +92,16 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 		}
 	}()
 
-	snap, err := newSnapshot(cfg.Snapshot, cfg.Paths, logf)
+	// Resolve every source once: the snapshot shadows exactly the volumes
+	// the walk then reads, even if a link changes during the run (EBS-214).
+	sources := resolveSources(cfg.Paths)
+	snap, err := newSnapshot(cfg.Snapshot, readPaths(sources), logf)
 	if err != nil {
 		return nil, err
 	}
 	defer snap.cleanup()
 
-	files, err := collectFiles(cfg.Paths)
+	files, err := collectSources(sources)
 	if err != nil {
 		return nil, err
 	}
@@ -109,6 +112,9 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 		}
 		files = append(files, vfiles...)
 		logf("docker volume %s: %d files", vol, len(vfiles))
+	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("nothing to back up: no files found in %s", strings.Join(append(append([]string{}, cfg.Paths...), cfg.Volumes...), ", "))
 	}
 	if err := checkIndexNames(files); err != nil {
 		return nil, err
@@ -172,19 +178,46 @@ func displayPath(f fileEntry) string {
 // Each key is relative to the parent of its source, with forward slashes, so a
 // source folder keeps its own name: /etc/app/config.json is app/config.json.
 func collectFiles(paths []string) ([]fileEntry, error) {
+	return collectSources(resolveSources(paths))
+}
+
+// source is a backup path as the user gave it and the path it is read from.
+type source struct{ given, read string }
+
+func resolveSources(paths []string) []source {
+	out := make([]source, len(paths))
+	for i, p := range paths {
+		out[i] = source{given: p, read: resolveSource(p)}
+	}
+	return out
+}
+
+func readPaths(srcs []source) []string {
+	out := make([]string, len(srcs))
+	for i, s := range srcs {
+		out[i] = s.read
+	}
+	return out
+}
+
+func collectSources(srcs []source) ([]fileEntry, error) {
 	var out []fileEntry
-	for _, p := range paths {
-		info, err := os.Stat(p)
+	for _, s := range srcs {
+		p := s.given
+		info, err := os.Stat(s.read)
 		if err != nil {
 			return nil, err
 		}
+		// Read from where a link points: filepath.Walk does not follow a
+		// symlinked root, so /etc on a Mac (a link to /private/etc) used to back
+		// up nothing. The files keep the name the user gave (EBS-214).
+		root := s.read
 		if !info.IsDir() {
-			out = append(out, fileEntry{abs: p, rel: filepath.Base(p)})
+			out = append(out, fileEntry{abs: root, rel: filepath.Base(p)})
 			continue
 		}
-		root := p
 		prefix := sourceName(p)
-		err = filepath.Walk(p, func(path string, fi os.FileInfo, werr error) error {
+		err = filepath.Walk(root, func(path string, fi os.FileInfo, werr error) error {
 			if werr != nil {
 				return werr
 			}
@@ -203,6 +236,23 @@ func collectFiles(paths []string) ([]fileEntry, error) {
 		}
 	}
 	return out, nil
+}
+
+// isDriveVolume reports whether v is a local drive letter such as "C:", the
+// only kind of volume a Windows snapshot may name. Anything else (a network
+// share a link points at) never reaches the PowerShell that makes the shadow.
+func isDriveVolume(v string) bool {
+	return len(v) == 2 && v[1] == ':' && v[0] >= 'A' && v[0] <= 'Z'
+}
+
+// resolveSource is the path a backup source is actually read from: the target
+// of a link, or the path itself. The Windows snapshot shadows the volumes of
+// these paths, so it covers exactly what the backup reads.
+func resolveSource(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	return p
 }
 
 // sourceName is the folder's own name plus a slash, or "" for a filesystem root
