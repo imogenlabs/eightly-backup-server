@@ -153,6 +153,18 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Uploads are refused once Finish has started, and Finish waits for any
+	// upload already admitted, so nothing lands after the manifest is built
+	// (EBS-209).
+	switch action {
+	case "chunk", "blob", "fixed-index", "dynamic-index":
+		if !session.BeginWrite() {
+			writeErr(w, http.StatusConflict, "this backup is being finished")
+			return
+		}
+		defer session.EndWrite()
+	}
+
 	switch action {
 	case "chunk":
 		h.handleUploadChunk(w, r, session)
@@ -329,6 +341,10 @@ func (h *Handler) handleFinish(w http.ResponseWriter, r *http.Request, sessionID
 		writeErr(w, http.StatusConflict, "a finished backup already exists for this snapshot")
 		return
 	}
+	if errors.Is(err, session.ErrFinishing) {
+		writeErr(w, http.StatusConflict, "this backup is already being finished")
+		return
+	}
 	if err != nil {
 		serverErr(w, "session.Finish", err)
 		return
@@ -342,6 +358,10 @@ func (h *Handler) handleCancel(w http.ResponseWriter, r *http.Request, sessionID
 		return
 	}
 	if err := h.sessions.Cancel(sessionID); err != nil {
+		if errors.Is(err, session.ErrFinishing) {
+			writeErr(w, http.StatusConflict, "this backup is being finished and can no longer be cancelled")
+			return
+		}
 		apierr.WriteError(w, r, http.StatusBadRequest, "could not cancel session", err)
 		return
 	}

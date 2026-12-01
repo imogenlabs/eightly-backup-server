@@ -40,6 +40,14 @@ var ErrTooManySessions = errors.New("too many active backup sessions")
 // it to HTTP 409 (EBS-202).
 var ErrSnapshotExists = errors.New("a backup with this type, id and time already exists or is being uploaded")
 
+// ErrFinishing is returned for an upload, a cancel or a second finish on a
+// session whose manifest is being written. The API layer maps it to 409.
+var ErrFinishing = errors.New("this backup is being finished")
+
+// beforeManifest runs in Finish after the session's uploads have drained and
+// before its manifest is built. Tests set it to hold Finish in that window.
+var beforeManifest func()
+
 // DefaultMaxSessions caps concurrent in-flight upload sessions server-wide.
 const DefaultMaxSessions = 50
 
@@ -106,10 +114,48 @@ type BackupSession struct {
 	indexNames map[string]bool
 	lastAccess time.Time
 	chunks     int64
-	finished   bool
+	// finishing is set when Finish starts. From then on no upload is admitted,
+	// and the session stays in the manager's map, holding the snapshot against a
+	// second session, GC and prune, until its manifest is written (EBS-209).
+	finishing bool
+	// writes counts uploads in progress, so Finish builds the manifest only
+	// after the last one has landed.
+	writes sync.WaitGroup
 	// ownsDir is true when this session created its snapshot folder, so Cancel
 	// and expiry know the folder is theirs to remove (EBS-202).
 	ownsDir bool
+}
+
+// BeginWrite admits an upload into the session, or reports false once Finish
+// has started. Every true must be paired with EndWrite.
+func (s *BackupSession) BeginWrite() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.finishing {
+		return false
+	}
+	s.writes.Add(1)
+	return true
+}
+
+// EndWrite marks an upload admitted by BeginWrite as done.
+func (s *BackupSession) EndWrite() { s.writes.Done() }
+
+// startFinishing closes the session to uploads; false if it already was.
+func (s *BackupSession) startFinishing() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.finishing {
+		return false
+	}
+	s.finishing = true
+	return true
+}
+
+func (s *BackupSession) isFinishing() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.finishing
 }
 
 func (s *BackupSession) Touch() {
@@ -331,22 +377,35 @@ func (sm *SessionManager) Get(sessionID string) *BackupSession {
 	return s
 }
 
-func (sm *SessionManager) Finish(sessionID string) (*chunkfmt.Manifest, error) {
-	sm.mu.Lock()
+// Finish writes the session's manifest. The session stays registered until the
+// manifest is on disk, so no second session for the same snapshot is admitted,
+// and GC and prune keep treating the folder as in flight. If Finish fails, the
+// folder is cleaned up as a cancel would (EBS-209).
+func (sm *SessionManager) Finish(sessionID string) (m *chunkfmt.Manifest, err error) {
+	sm.mu.RLock()
 	s := sm.sessions[sessionID]
+	sm.mu.RUnlock()
 	if s == nil {
-		sm.mu.Unlock()
 		return nil, fmt.Errorf("session not found")
 	}
-	delete(sm.sessions, sessionID)
-	sm.mu.Unlock()
+	if !s.startFinishing() {
+		return nil, ErrFinishing
+	}
+	defer func() {
+		if err != nil {
+			s.removeOwnDir()
+		}
+		sm.mu.Lock()
+		delete(sm.sessions, sessionID)
+		sm.mu.Unlock()
+	}()
+	s.writes.Wait()
+	if beforeManifest != nil {
+		beforeManifest()
+	}
+	chunks := s.ChunkCount()
 
-	s.mu.Lock()
-	s.finished = true
-	chunks := s.chunks
-	s.mu.Unlock()
-
-	m, err := chunkfmt.BuildManifest(s.SnapDir, s.BackupType, s.BackupID, s.BackupTime, chunks)
+	m, err = chunkfmt.BuildManifest(s.SnapDir, s.BackupType, s.BackupID, s.BackupTime, chunks)
 	if err != nil {
 		return nil, fmt.Errorf("build manifest: %w", err)
 	}
@@ -360,21 +419,21 @@ func (sm *SessionManager) Finish(sessionID string) (*chunkfmt.Manifest, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("datastore '%s' not found", s.Store)
 	}
-	mk, err := chunkfmt.LoadOrCreateMasterKey(cfg.Path)
-	if err != nil {
-		return nil, fmt.Errorf("load datastore key: %w", err)
+	mk, kerr := chunkfmt.LoadOrCreateMasterKey(cfg.Path)
+	if kerr != nil {
+		return nil, fmt.Errorf("load datastore key: %w", kerr)
 	}
 	m.Encrypted = true
 	hmacKey := mk.HMACKey()
-	if err := chunkfmt.SignManifestStruct(m, hmacKey); err != nil {
-		return nil, fmt.Errorf("sign manifest: %w", err)
+	if serr := chunkfmt.SignManifestStruct(m, hmacKey); serr != nil {
+		return nil, fmt.Errorf("sign manifest: %w", serr)
 	}
 
-	if err := chunkfmt.WriteManifestNew(s.SnapDir, m); err != nil {
-		if errors.Is(err, chunkfmt.ErrManifestExists) {
+	if werr := chunkfmt.WriteManifestNew(s.SnapDir, m); werr != nil {
+		if errors.Is(werr, chunkfmt.ErrManifestExists) {
 			return nil, ErrSnapshotExists
 		}
-		return nil, fmt.Errorf("write manifest: %w", err)
+		return nil, fmt.Errorf("write manifest: %w", werr)
 	}
 
 	log.Printf("[backup] session %s finished: %d chunks, %d files", sessionID[:8], chunks, len(m.Files))
@@ -387,6 +446,10 @@ func (sm *SessionManager) Cancel(sessionID string) error {
 	if s == nil {
 		sm.mu.Unlock()
 		return fmt.Errorf("session not found")
+	}
+	if s.isFinishing() {
+		sm.mu.Unlock()
+		return ErrFinishing
 	}
 	delete(sm.sessions, sessionID)
 	sm.mu.Unlock()
@@ -416,8 +479,8 @@ func (sm *SessionManager) ActiveCount() int {
 }
 
 // ActiveSnapDirs returns the snapshot directory of every in-flight session. A
-// session is in-flight exactly while it is in the map: Finish, Cancel and the
-// idle cleanup all delete it. Used by GC and prune to avoid touching a backup
+// session is in-flight exactly while it is in the map: Cancel and the idle
+// cleanup delete it, and Finish only once the manifest is written. Used by GC and prune to avoid touching a backup
 // that is still uploading (EBS-107). Implements backup.ActiveSessions.
 func (sm *SessionManager) ActiveSnapDirs() []string {
 	sm.mu.RLock()
@@ -469,8 +532,9 @@ func (sm *SessionManager) expireIdle(now time.Time) {
 	for id, s := range sm.sessions {
 		s.mu.Lock()
 		idle := now.Sub(s.lastAccess)
+		finishing := s.finishing
 		s.mu.Unlock()
-		if idle > sm.timeout {
+		if idle > sm.timeout && !finishing {
 			delete(sm.sessions, id)
 			s.removeOwnDir()
 			log.Printf("[backup] session %s expired (idle %s)", id[:8], idle.Round(time.Minute))
