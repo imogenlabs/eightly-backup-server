@@ -236,12 +236,14 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 func collectReferencedDigests(datastorePath string) (map[string]struct{}, error) {
 	referenced := make(map[string]struct{})
 	chunksDir := filepath.Join(datastorePath, ".chunks")
+	removing := filepath.Join(datastorePath, removingDir)
 	err := filepath.WalkDir(datastorePath, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
-			if path == chunksDir {
+			// Backups being deleted reference nothing that must be kept.
+			if path == chunksDir || path == removing {
 				return filepath.SkipDir
 			}
 			return nil

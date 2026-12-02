@@ -140,8 +140,14 @@ func (s *Scheduler) maybeCleanup(store ds.Config, now time.Time) {
 // process's last attempt, so a lost report cannot cause a pass every tick.
 func (s *Scheduler) cleanupDueFor(store ds.Config, now time.Time) bool {
 	var last *time.Time
-	if st, _ := bkp.LoadState(store.Path); st != nil && st.LastCleanup != nil {
-		last = &st.LastCleanup.FinishedAt
+	if st, _ := bkp.LoadState(store.Path); st != nil {
+		switch {
+		case st.LastBuiltinCleanup != nil:
+			last = st.LastBuiltinCleanup
+		case st.LastCleanup != nil && st.LastCleanup.Job == "":
+			// Recorded before the built-in pass had its own clock.
+			last = &st.LastCleanup.FinishedAt
+		}
 	}
 	s.mu.Lock()
 	if at, ok := s.cleanupAttempt[store.Name]; ok && (last == nil || at.After(*last)) {
@@ -267,7 +273,7 @@ func warnUnknownSchedule(schedule string) {
 
 func (s *Scheduler) runVerify(store ds.Config) {
 	t := tasks.Default.Start(store.Name, "verify", time.Now())
-	res, err := bkp.RunVerifyWithRepair(store.Path, s.repairSourceFor(store.Name), func(cur, total int, stage string) {
+	res, err := bkp.RunVerifyWithSessions(store.Path, s.repairSourceFor(store.Name), s.active, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
 	tasks.Default.Finish(t, err, time.Now())
@@ -323,20 +329,26 @@ func (s *Scheduler) runPruneGC(store ds.Config, job ds.PruneGCJob) {
 		KeepLast: job.KeepLast, KeepHourly: job.KeepHourly, KeepDaily: job.KeepDaily,
 		KeepWeekly: job.KeepWeekly, KeepMonthly: job.KeepMonthly, KeepYearly: job.KeepYearly,
 	}
-	if groups, err := ds.ListContent(store.Path); err == nil {
-		for _, g := range groups {
-			if _, err := bkp.RunPruneSafe(store.Path, g.BackupType, g.BackupID, policy, false, s.active); err != nil {
-				log.Printf("[scheduler] %s: prune %s/%s failed: %v", store.Name, g.BackupType, g.BackupID, err)
-			}
+	var groups []string
+	if content, err := ds.ListContent(store.Path); err == nil {
+		for _, g := range content {
+			groups = append(groups, g.BackupType+"/"+g.BackupID)
 		}
+	} else {
+		log.Printf("[scheduler] %s: list backups failed, nothing pruned: %v", store.Name, err)
 	}
 	t := tasks.Default.Start(store.Name, "gc", time.Now())
-	_, err := bkp.RunGCSafe(store.Path, s.active, func(cur, total int, stage string) {
+	rep, err := bkp.RunCleanupWithPolicy(store.Path, job.Name, groups, policy, s.active, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
 	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
 		log.Printf("[scheduler] %s: gc failed: %v", store.Name, err)
+	}
+	if rep != nil {
+		for _, e := range rep.Errors {
+			log.Printf("[scheduler] %s: %s", store.Name, e)
+		}
 	}
 }
 

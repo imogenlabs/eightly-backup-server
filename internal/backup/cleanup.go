@@ -30,6 +30,25 @@ func RunCleanup(datastorePath string, active ActiveSessions) (*CleanupReport, er
 		rep.Errors = append(rep.Errors, "could not read the remembered retentions, so nothing was pruned: "+err.Error())
 		policies = nil
 	}
+	return pruneAndCollect(datastorePath, policies, active, rep, nil)
+}
+
+// RunCleanupWithPolicy is RunCleanup for a scheduled prune-and-GC job: the
+// job's retention applies to every listed group ("type/id"), and the result is
+// recorded as the datastore's last cleanup, the same as the built-in pass, so
+// the datastore page shows what the job pruned and freed.
+func RunCleanupWithPolicy(datastorePath, job string, groups []string, policy RetentionPolicy, active ActiveSessions, progress func(cur, total int, stage string)) (*CleanupReport, error) {
+	rep := &CleanupReport{StartedAt: time.Now().UTC(), Job: job}
+	policies := make(map[string]RetentionPolicy, len(groups))
+	for _, g := range groups {
+		policies[g] = policy
+	}
+	return pruneAndCollect(datastorePath, policies, active, rep, progress)
+}
+
+// pruneAndCollect prunes each group by its policy, collects garbage, reconciles
+// the chunk index and records the report as the last cleanup.
+func pruneAndCollect(datastorePath string, policies map[string]RetentionPolicy, active ActiveSessions, rep *CleanupReport, progress func(cur, total int, stage string)) (*CleanupReport, error) {
 	groups := make([]string, 0, len(policies))
 	for g := range policies {
 		groups = append(groups, g)
@@ -53,7 +72,7 @@ func RunCleanup(datastorePath string, active ActiveSessions) (*CleanupReport, er
 		}
 	}
 
-	gc, gerr := RunGCSafe(datastorePath, active, nil)
+	gc, gerr := RunGCSafe(datastorePath, active, progress)
 	if gerr != nil {
 		rep.Errors = append(rep.Errors, "garbage collection failed: "+gerr.Error())
 	} else {
@@ -68,7 +87,13 @@ func RunCleanup(datastorePath string, active ActiveSessions) (*CleanupReport, er
 	}
 	rep.FinishedAt = time.Now().UTC()
 
-	if serr := updateState(datastorePath, func(st *State) { st.LastCleanup = rep }); serr != nil {
+	if serr := updateState(datastorePath, func(st *State) {
+		st.LastCleanup = rep
+		if rep.Job == "" {
+			at := rep.FinishedAt
+			st.LastBuiltinCleanup = &at
+		}
+	}); serr != nil {
 		log.Printf("[cleanup] could not record the report: %v", serr)
 	}
 	if gerr != nil {

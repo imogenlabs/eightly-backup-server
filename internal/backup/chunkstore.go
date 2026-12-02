@@ -406,6 +406,9 @@ func isTmpName(name string) bool {
 	return strings.Contains(name, ".tmp")
 }
 
+// ValidDigest reports whether s is a chunk digest: 64 lower-case hex digits.
+func ValidDigest(s string) bool { return validDigest(s) }
+
 func validDigest(hexDigest string) bool {
 	if len(hexDigest) != 64 {
 		return false

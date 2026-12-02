@@ -18,6 +18,9 @@ type BackupGroup struct {
 	Size       int64     `json:"size"`
 	Count      int       `json:"count"`
 	Owner      string    `json:"owner"`
+	// Overdue is set by the API when the newest finished backup is older than
+	// the stale-backup alert's threshold, so the page and the alert agree.
+	Overdue bool `json:"overdue"`
 }
 
 // ListContent lists the backup groups in a datastore. A group's size is the

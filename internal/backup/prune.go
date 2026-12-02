@@ -1,8 +1,11 @@
 package backup
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -100,6 +103,55 @@ type snapshotEntry struct {
 // only when no backup can be in flight (tests / offline tooling). Live server
 // paths must use RunPruneSafe so an in-flight backup's snapshot directory is
 // never removed out from under it (EBS-107).
+// removingDir holds backups being deleted. A backup is first moved here in one
+// rename, so to verify and everything else reading the backup folders it
+// disappears all at once, never as a folder that has lost its index.json but
+// still has its indexes. GC does not read it.
+const removingDir = ".ebs-removing"
+
+// removeSnapshot deletes a backup folder: one rename out of the backup tree,
+// then the delete. If the rename cannot be made (another file system), the
+// folder is deleted where it is. moved reports that the backup is out of the
+// backup tree; err that its files could not all be deleted, so their space is
+// not yet free.
+func removeSnapshot(datastorePath, dir string) (moved bool, err error) {
+	trash := filepath.Join(datastorePath, removingDir)
+	if err := os.MkdirAll(trash, 0o700); err == nil {
+		var b [6]byte
+		rand.Read(b[:])
+		target := filepath.Join(trash, filepath.Base(dir)+"-"+hex.EncodeToString(b[:]))
+		if err := os.Rename(dir, target); err == nil {
+			if rerr := os.RemoveAll(target); rerr != nil {
+				return true, fmt.Errorf("removed from the backups, but its files in %s could not be deleted: %w", removingDir, rerr)
+			}
+			return true, nil
+		}
+	}
+	return false, os.RemoveAll(dir)
+}
+
+// clearRemoving deletes what an earlier prune could not finish deleting, and
+// reports what still cannot be.
+func clearRemoving(datastorePath string) []PruneError {
+	trash := filepath.Join(datastorePath, removingDir)
+	entries, err := os.ReadDir(trash)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		// Leftovers may be in there; not being able to look is a failure too.
+		return []PruneError{{Snapshot: removingDir, Reason: deleteReason(err)}}
+	}
+	var failed []PruneError
+	for _, e := range entries {
+		if err := os.RemoveAll(filepath.Join(trash, e.Name())); err != nil {
+			log.Printf("[prune] could not finish deleting %s: %v", e.Name(), err)
+			failed = append(failed, PruneError{Snapshot: removingDir + "/" + e.Name(), Reason: deleteReason(err)})
+		}
+	}
+	return failed
+}
+
 func RunPrune(datastorePath, backupType, backupID string, policy RetentionPolicy, dryRun bool) (*PruneResult, error) {
 	return RunPruneSafe(datastorePath, backupType, backupID, policy, dryRun, nil)
 }
@@ -111,6 +163,10 @@ func RunPrune(datastorePath, backupType, backupID string, policy RetentionPolicy
 // destroy the upload in progress. active (may be nil) supplies the set of live
 // snapshot directories to force-keep.
 func RunPruneSafe(datastorePath, backupType, backupID string, policy RetentionPolicy, dryRun bool, active ActiveSessions) (*PruneResult, error) {
+	var leftover []PruneError
+	if !dryRun {
+		leftover = clearRemoving(datastorePath)
+	}
 	groupPath := filepath.Join(datastorePath, backupType, backupID)
 	entries, err := os.ReadDir(groupPath)
 	if err != nil {
@@ -174,7 +230,7 @@ func RunPruneSafe(datastorePath, backupType, backupID string, policy RetentionPo
 		applyRetention(snapshots, policy)
 	}
 
-	result := &PruneResult{DryRun: dryRun}
+	result := &PruneResult{DryRun: dryRun, Errors: leftover}
 	for _, s := range snapshots {
 		ts := s.time.UTC().Format("2006-01-02T15:04:05Z")
 		// An active upload's directory is force-kept even if retention would drop
@@ -190,10 +246,13 @@ func RunPruneSafe(datastorePath, backupType, backupID string, policy RetentionPo
 			continue
 		}
 		if !dryRun {
-			if err := os.RemoveAll(s.dir); err != nil {
+			moved, err := removeSnapshot(datastorePath, s.dir)
+			if err != nil {
 				log.Printf("[prune] failed to remove %s/%s %s: %v", backupType, backupID, ts, err)
 				result.Errors = append(result.Errors, PruneError{Snapshot: ts, Reason: deleteReason(err)})
-				continue
+				if !moved {
+					continue
+				}
 			}
 		}
 		result.Removed++
@@ -209,10 +268,13 @@ func RunPruneSafe(datastorePath, backupType, backupID string, policy RetentionPo
 			continue
 		}
 		if !dryRun {
-			if err := os.RemoveAll(dir); err != nil {
+			moved, err := removeSnapshot(datastorePath, dir)
+			if err != nil {
 				log.Printf("[prune] failed to remove abandoned upload %s/%s %s: %v", backupType, backupID, name, err)
 				result.Errors = append(result.Errors, PruneError{Snapshot: name, Reason: deleteReason(err)})
-				continue
+				if !moved {
+					continue
+				}
 			}
 		}
 		result.RemovedAbandoned = append(result.RemovedAbandoned, name)

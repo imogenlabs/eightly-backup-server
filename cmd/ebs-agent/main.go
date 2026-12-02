@@ -46,7 +46,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	token := fs.String("token", os.Getenv("EBS_AGENT_TOKEN"), "API token (or EBS_AGENT_TOKEN)")
 	fingerprint := fs.String("fingerprint", "", "pinned TLS fingerprint (TOFU when empty)")
 	datastore := fs.String("datastore", "", "target datastore (required)")
-	id := fs.String("id", "", "backup id / group name (default: hostname)")
+	id := fs.String("id", "", "backup id / group name (default: hostname); give each separate backup job its own id, since a restore brings back the newest run of an id")
 	dest := fs.String("dest", "", "restore destination directory")
 	ts := fs.String("ts", "", "snapshot timestamp to restore (default: latest)")
 	pre := fs.String("pre", "", "comma-separated pre-backup hook commands")

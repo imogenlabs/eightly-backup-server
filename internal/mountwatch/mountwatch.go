@@ -163,7 +163,7 @@ func (w *Watcher) defaultRunJobs(store ds.Config) {
 
 	if len(jm.VerifyJobs.List()) > 0 {
 		t := tasks.Default.Start(store.Name, "verify", time.Now())
-		_, err := bkp.RunVerifyWithProgress(store.Path, func(cur, total int, stage string) {
+		_, err := bkp.RunVerifyWithSessions(store.Path, nil, w.active, func(cur, total int, stage string) {
 			tasks.Default.Progress(t, cur, total, stage, time.Now())
 		})
 		tasks.Default.Finish(t, err, time.Now())

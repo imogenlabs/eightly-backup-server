@@ -2,7 +2,12 @@ package agent
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -193,27 +198,112 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (*RestoreResu
 		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 			return nil, err
 		}
-		out, err := os.Create(outPath)
+		n, err := writeRestoredFile(outPath, entries, func(dig string) ([]byte, error) {
+			return client.GetChunk(cfg.Datastore, dig)
+		})
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s: %w", rel, err)
 		}
-		for _, e := range entries {
-			dig := fmt.Sprintf("%x", e.Digest)
-			data, derr := client.GetChunk(cfg.Datastore, dig)
-			if derr != nil {
-				out.Close()
-				return nil, fmt.Errorf("download chunk %s for %s: %w", dig[:12], rel, derr)
-			}
-			n, werr := out.Write(data)
-			if werr != nil {
-				out.Close()
-				return nil, werr
-			}
-			result.BytesWritten += int64(n)
-		}
-		out.Close()
+		result.BytesWritten += n
 		result.Files++
 		logf("restored %s", rel)
 	}
 	return result, nil
+}
+
+// writeRestoredFile assembles one file from its chunks.
+//
+// A file that does not exist yet is written to a hidden temporary file beside
+// it and renamed into place only once every chunk has arrived, so a restore
+// that fails part-way leaves no half-written new file behind. The temporary
+// file is created as os.Create would create it, so the umask and any default
+// ACL of the folder apply.
+//
+// A file that already exists is written in place, exactly as before (os.Create
+// and stream), so it keeps its owner, permissions and access rules. What an
+// overwrite should promise beyond that is an open product decision (EBS-192).
+func writeRestoredFile(outPath string, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error)) (int64, error) {
+	if prev, err := os.Lstat(outPath); err == nil && prev.Mode().IsRegular() {
+		return writeInPlace(outPath, entries, fetch)
+	}
+	tmp, err := createRestoreTemp(filepath.Dir(outPath))
+	if err != nil {
+		return 0, err
+	}
+	done := false
+	defer func() {
+		if !done {
+			tmp.Close()
+			os.Remove(tmp.Name())
+		}
+	}()
+	written, err := writeChunks(tmp, entries, fetch)
+	if err != nil {
+		return 0, err
+	}
+	if err := tmp.Sync(); err != nil {
+		return 0, err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmp.Name())
+		done = true
+		return 0, err
+	}
+	if err := os.Rename(tmp.Name(), outPath); err != nil {
+		os.Remove(tmp.Name())
+		done = true
+		return 0, err
+	}
+	done = true
+	return written, nil
+}
+
+// writeInPlace writes over an existing file the way the agent always has.
+func writeInPlace(outPath string, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error)) (int64, error) {
+	out, err := os.Create(outPath)
+	if err != nil {
+		return 0, err
+	}
+	written, err := writeChunks(out, entries, fetch)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return written, err
+}
+
+func writeChunks(w io.Writer, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error)) (int64, error) {
+	var written int64
+	for _, e := range entries {
+		dig := fmt.Sprintf("%x", e.Digest)
+		data, err := fetch(dig)
+		if err != nil {
+			return written, fmt.Errorf("download chunk %s: %w", dig[:12], err)
+		}
+		n, err := w.Write(data)
+		written += int64(n)
+		if err != nil {
+			return written, err
+		}
+	}
+	return written, nil
+}
+
+// createRestoreTemp makes a new, uniquely named hidden file in dir, with the
+// mode os.Create gives (0666 before the umask and the folder's default ACL).
+// The name is short and fixed: the restored file's own name can already be
+// near the 255-byte limit.
+func createRestoreTemp(dir string) (*os.File, error) {
+	for i := 0; i < 100; i++ {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return nil, err
+		}
+		name := filepath.Join(dir, ".ebs-restore-"+hex.EncodeToString(b[:]))
+		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		return f, err
+	}
+	return nil, fmt.Errorf("could not create a temporary file in %s", dir)
 }

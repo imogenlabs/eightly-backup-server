@@ -15,6 +15,7 @@ import (
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/internal/syncengine"
+	"github.com/imogenlabs/eightly-backup-server/internal/watchdog"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/apierr"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
@@ -289,8 +290,11 @@ func (h *Handler) handleContent(w http.ResponseWriter, r *http.Request, name str
 	if h.ownerName != nil && c.Owner != "" {
 		owner = h.ownerName(c.Owner)
 	}
+	now := time.Now()
 	for i := range groups {
 		groups[i].Owner = owner
+		last := groups[i].LastBackup
+		groups[i].Overdue = !last.IsZero() && now.Sub(last) > watchdog.DefaultThreshold
 	}
 	writeOK(w, groups)
 }

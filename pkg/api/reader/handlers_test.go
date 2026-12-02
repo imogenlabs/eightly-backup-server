@@ -364,3 +364,78 @@ func TestRejectsTraversalSegment(t *testing.T) {
 		t.Fatalf("expected 400 for traversal segment, got %d: %s", w.Code, w.Body.String())
 	}
 }
+
+// A chunk that is on disk but damaged is not "not found": the agent printed
+// "404 chunk not found" for a chunk with one flipped byte, which sends the owner
+// looking for something missing instead of running Verify.
+func TestDownloadChunkDamagedSaysDamaged(t *testing.T) {
+	mux, dir := setup(t)
+	cs, err := bkp.NewEncryptedChunkStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs.Init()
+	data := bytes.Repeat([]byte("payload "), 512)
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	if _, err := cs.PutChunk(digest, data); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, ".chunks", digest[:4], digest)
+	stored, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored[len(stored)/2] ^= 0xff
+	if err := os.WriteFile(path, stored, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/reader/mystore/chunk/"+digest, nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for a damaged chunk, got %d: %s", w.Code, w.Body.String())
+	}
+	if !bytes.Contains(w.Body.Bytes(), []byte("damaged")) || !bytes.Contains(w.Body.Bytes(), []byte("Verify")) {
+		t.Fatalf("the message must say the chunk is damaged and point to Verify: %s", w.Body.String())
+	}
+}
+
+// A malformed digest is a bad request, not damaged data.
+func TestDownloadChunkMalformedDigestIsBadRequest(t *testing.T) {
+	mux, _ := setup(t)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/reader/mystore/chunk/not-a-digest", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// A chunk file holding another chunk's valid bytes opens cleanly but is the
+// wrong data; it must be refused as damaged, not served.
+func TestDownloadChunkWrongContentsIsDamaged(t *testing.T) {
+	mux, dir := setup(t)
+	cs, err := bkp.NewEncryptedChunkStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs.Init()
+	a, b := []byte("chunk a contents"), []byte("chunk b contents")
+	da, db := sha256.Sum256(a), sha256.Sum256(b)
+	ha, hb := hex.EncodeToString(da[:]), hex.EncodeToString(db[:])
+	cs.PutChunk(ha, a)
+	cs.PutChunk(hb, b)
+	// Put b's stored bytes in a's place.
+	stored, err := os.ReadFile(filepath.Join(dir, ".chunks", hb[:4], hb))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".chunks", ha[:4], ha), stored, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/reader/mystore/chunk/"+ha, nil))
+	if w.Code != http.StatusInternalServerError || !bytes.Contains(w.Body.Bytes(), []byte("damaged")) {
+		t.Fatalf("expected 500 damaged, got %d: %s", w.Code, w.Body.String())
+	}
+}

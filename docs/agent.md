@@ -39,6 +39,8 @@ EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent backup -server your-serv
 
 Every run is a new snapshot, but only chunks the server does not already hold are sent. A second run of unchanged data sends almost nothing.
 
+A snapshot holds only the paths named in that run. Back up all of a machine's folders in one command, or give each separate job its own `-id`: runs that share an `-id` share one list, a restore brings back the newest run, and retention counts every run in the list together, so a frequent job could push out the only copies of a folder backed up by another.
+
 Put flags before the paths. Flags written after the paths also work, and `--` ends the flags if a path starts with a dash.
 
 | Flag | Meaning |
@@ -60,7 +62,7 @@ EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent backup -server your-serv
   -datastore main -id "$(hostname)-volumes" -volume myapp_db -volume myapp_uploads
 ```
 
-The agent asks Docker where each volume lives and reads the files from there, so it must run on the Docker host with permission to read the Docker data folder (usually root), and `docker` must be on its path. Volumes come back under `volume/<name>/`.
+The agent runs on the Docker host and needs `docker` on its path and permission to use it: root, or a member of the `docker` group. As root it reads each volume's folder directly. Otherwise it reads the volume through Docker, with a stopped helper container that mounts it read-only (using an image a container already has for that volume, or busybox), and streams the files straight into the backup, so no extra disk space is needed. Volumes come back under `volume/<name>/`.
 
 ### Application-consistent backups
 
@@ -88,7 +90,7 @@ On Linux and macOS `-snapshot` is refused. Use `-pre` and `-post` hooks there.
 
 ### What is and is not backed up
 
-The agent backs up the contents of regular files. Symbolic links, sockets and device files are skipped, and file permissions, owners and timestamps are not stored. Restored files are written with default permissions.
+The agent backs up the contents of regular files. Symbolic links, sockets and device files are skipped, and file permissions, owners and timestamps are not stored. Restored files are written with default permissions. A run that skips anything says how many it skipped. A restore that fails part-way leaves no half-written new file behind; a file that already existed is written over in place, as before.
 
 ## Restore
 

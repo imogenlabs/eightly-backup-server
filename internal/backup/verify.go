@@ -3,25 +3,38 @@ package backup
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 type VerifyResult struct {
-	SnapshotsChecked   int      `json:"snapshots_checked"`
-	ChunksVerified     int      `json:"chunks_verified"`
-	ChunksOK           int      `json:"chunks_ok"`
-	ChunksMissing      int      `json:"chunks_missing"`
-	ChunksCorrupt      int      `json:"chunks_corrupt"`
-	ChunksRepaired     int      `json:"chunks_repaired"`
-	ChunksUnrepairable int      `json:"chunks_unrepairable"`
-	Errors             []string `json:"errors"`
+	SnapshotsChecked   int `json:"snapshots_checked"`
+	ChunksVerified     int `json:"chunks_verified"`
+	ChunksOK           int `json:"chunks_ok"`
+	ChunksMissing      int `json:"chunks_missing"`
+	ChunksCorrupt      int `json:"chunks_corrupt"`
+	ChunksRepaired     int `json:"chunks_repaired"`
+	ChunksUnrepairable int `json:"chunks_unrepairable"`
+	// SnapshotsSkipped counts backups not checked because they were still
+	// uploading or were removed (by prune) while verify ran. Verify runs
+	// alongside prune, GC and cloud copies, instead of holding them
+	// up for hours on a big datastore.
+	SnapshotsSkipped int      `json:"snapshots_skipped,omitempty"`
+	Errors           []string `json:"errors"`
 }
+
+// beforeSnapshotVerify lets a test act between verify listing a backup and
+// checking it.
+var beforeSnapshotVerify func(snapPath string)
 
 // RepairSource fetches a chunk's raw on-disk bytes from another copy (a remote
 // EBS or cloud), so verify can self-heal a missing/corrupt chunk instead of
@@ -42,6 +55,37 @@ func RunVerifyWithProgress(datastorePath string, onProgress func(cur, total int,
 // RunVerifyWithRepair verifies every snapshot and, when a repair source is
 // given, auto re-fetches any missing/corrupt chunk from it (self-healing).
 func RunVerifyWithRepair(datastorePath string, repair RepairSource, onProgress func(cur, total int, stage string)) (*VerifyResult, error) {
+	return RunVerifyWithSessions(datastorePath, repair, nil, onProgress)
+}
+
+// RunVerifyWithSessions is RunVerifyWithRepair that also knows the uploads in
+// progress, so a long upload whose folder has no index.json yet is never
+// reported as a damaged backup, as prune already does (RunPruneSafe).
+func RunVerifyWithSessions(datastorePath string, repair RepairSource, active ActiveSessions, onProgress func(cur, total int, stage string)) (*VerifyResult, error) {
+	// One verify per datastore at a time: two could otherwise both repair the
+	// same chunk, one deleting the copy the other has just put back. This is a
+	// lock of its own, so verify still never holds up GC, prune or a cloud copy.
+	defer lockVerify(datastorePath)()
+	// Read when a folder is judged, not once at the start: an upload can begin
+	// while a long verify runs.
+	isUploading := func(dir string) bool {
+		if active == nil {
+			return false
+		}
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		}
+		dir = filepath.Clean(dir)
+		for _, d := range active.ActiveSnapDirs() {
+			if abs, err := filepath.Abs(d); err == nil {
+				d = abs
+			}
+			if filepath.Clean(d) == dir {
+				return true
+			}
+		}
+		return false
+	}
 	report := func(cur, total int, stage string) {
 		if onProgress != nil {
 			onProgress(cur, total, stage)
@@ -107,14 +151,55 @@ func RunVerifyWithRepair(datastorePath string, repair RepairSource, onProgress f
 	total := len(snapPaths)
 	report(0, total, "verifying snapshots")
 	for i, snapPath := range snapPaths {
-		verifySnapshot(snapPath, plainStore, encStore, hmacKey, result, verifiedChunks, repair)
+		report(i, total, "verifying snapshots")
+		manifestPath := filepath.Join(snapPath, "index.json")
+		if _, err := os.Stat(manifestPath); errors.Is(err, fs.ErrNotExist) {
+			// A folder with no index.json that is gone, or was touched within the
+			// time an upload may take (prune's abandonedAfter), is an upload in
+			// progress or a backup just pruned: skipped. One older than that is a
+			// backup that lost its manifest, and cannot be restored: reported.
+			// Judged by its files' times, not the folder's: deleting index.json
+			// changes the folder's time and would hide the damage for a day.
+			if fi, serr := os.Stat(snapPath); serr != nil || !fi.IsDir() || isUploading(snapPath) || time.Since(newestFileMtime(snapPath)) <= abandonedAfter {
+				result.SnapshotsSkipped++
+				continue
+			}
+			result.SnapshotsChecked++
+			result.Errors = append(result.Errors, fmt.Sprintf("missing manifest %s: the backup has no index.json and cannot be restored", snapPath))
+			continue
+		} else if err != nil {
+			// A backup that exists but cannot be read is reported, never skipped.
+			result.SnapshotsChecked++
+			result.Errors = append(result.Errors, fmt.Sprintf("read manifest %s: %v", snapPath, err))
+			continue
+		}
+		if beforeSnapshotVerify != nil {
+			beforeSnapshotVerify(snapPath)
+		}
+		one := &VerifyResult{}
+		verifySnapshot(snapPath, plainStore, encStore, hmacKey, one, verifiedChunks, repair)
+		if _, err := os.Stat(snapPath); errors.Is(err, fs.ErrNotExist) {
+			// Pruned while it was being read (prune removes a whole backup in
+			// one rename): what it reported is about a backup that no longer
+			// exists, not damage. A backup that is still there but lost its
+			// index.json is reported below like any other damage.
+			result.SnapshotsSkipped++
+			continue
+		}
 		result.SnapshotsChecked++
-		report(i+1, total, "verifying snapshots")
+		result.ChunksVerified += one.ChunksVerified
+		result.ChunksOK += one.ChunksOK
+		result.ChunksMissing += one.ChunksMissing
+		result.ChunksCorrupt += one.ChunksCorrupt
+		result.ChunksRepaired += one.ChunksRepaired
+		result.ChunksUnrepairable += one.ChunksUnrepairable
+		result.Errors = append(result.Errors, one.Errors...)
 	}
+	report(total, total, "verifying snapshots")
 
-	log.Printf("[verify] complete: %d snapshots, %d verified (%d ok, %d missing, %d corrupt, %d repaired, %d unrepairable, %d errors)",
+	log.Printf("[verify] complete: %d snapshots, %d verified (%d ok, %d missing, %d corrupt, %d repaired, %d unrepairable, %d errors), %d skipped (uploading or removed while verifying)",
 		result.SnapshotsChecked, result.ChunksVerified, result.ChunksOK, result.ChunksMissing,
-		result.ChunksCorrupt, result.ChunksRepaired, result.ChunksUnrepairable, len(result.Errors))
+		result.ChunksCorrupt, result.ChunksRepaired, result.ChunksUnrepairable, len(result.Errors), result.SnapshotsSkipped)
 	return result, nil
 }
 
@@ -231,4 +316,51 @@ func tryRepair(cs *ChunkStore, digest string, encrypted bool, repair RepairSourc
 		return false
 	}
 	return checkChunk(cs, digest, encrypted) == nil
+}
+
+// newestFileMtime is the newest modification time of the files in dir, or the
+// folder's own time when it holds no files (an upload that has just begun).
+func newestFileMtime(dir string) time.Time {
+	var newest time.Time
+	filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil && info.ModTime().After(newest) {
+			newest = info.ModTime()
+		}
+		return nil
+	})
+	if newest.IsZero() {
+		if info, err := os.Stat(dir); err == nil {
+			newest = info.ModTime()
+		}
+	}
+	return newest
+}
+
+var (
+	verifyLocksMu sync.Mutex
+	verifyLocks   = map[string]*sync.Mutex{}
+)
+
+// lockVerify serializes verifies of one datastore and returns the unlock.
+func lockVerify(datastorePath string) func() {
+	// The datastore's real path, so two spellings of one folder share a lock.
+	key := filepath.Clean(datastorePath)
+	if abs, err := filepath.Abs(key); err == nil {
+		key = abs
+	}
+	if real, err := filepath.EvalSymlinks(key); err == nil {
+		key = real
+	}
+	verifyLocksMu.Lock()
+	m := verifyLocks[key]
+	if m == nil {
+		m = &sync.Mutex{}
+		verifyLocks[key] = m
+	}
+	verifyLocksMu.Unlock()
+	m.Lock()
+	return m.Unlock
 }

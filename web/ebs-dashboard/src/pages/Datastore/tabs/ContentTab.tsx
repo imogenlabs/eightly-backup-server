@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { SkeletonTable } from '@/components/ui/skeletons';
 import { formatBytes, formatDate } from '@/lib/utils';
@@ -10,6 +11,7 @@ interface BackupGroup {
   size: number;
   count: number;
   owner: string;
+  overdue?: boolean;
 }
 
 export default function ContentTab({ name }: { name: string }) {
@@ -18,12 +20,23 @@ export default function ContentTab({ name }: { name: string }) {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    setLoading(true);
-    fetch(`/api/datastores/${name}/content`, { credentials: 'include' })
-      .then((r) => r.json())
-      .then((d) => { if (d.success) setContent(d.data ?? []); })
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
+    let cancelled = false;
+    // One request at a time: a refresh is skipped while the last is still
+    // running, so responses arrive in order and a slow server still gets
+    // through, instead of every reply being overtaken by the next poll.
+    let pending = false;
+    const load = () => {
+      if (pending) return;
+      pending = true;
+      fetch(`/api/datastores/${name}/content`, { credentials: 'include' })
+        .then((r) => r.json())
+        .then((d) => { if (!cancelled && d.success) setContent(d.data ?? []); })
+        .catch((e) => { if (!cancelled) setError(e.message); })
+        .finally(() => { pending = false; if (!cancelled) setLoading(false); });
+    };
+    load();
+    const timer = setInterval(load, 60_000);
+    return () => { cancelled = true; clearInterval(timer); };
   }, [name]);
 
   return (
@@ -49,7 +62,12 @@ export default function ContentTab({ name }: { name: string }) {
               {content.map((item) => (
                 <tr key={`${item.backup_type}/${item.backup_id}`} className="border-b border-border/50 hover:bg-accent/30">
                   <td className="py-2 px-3 text-foreground font-mono">{item.backup_type}/{item.backup_id}</td>
-                  <td className="py-2 px-3 text-xs text-muted-foreground">{item.last_backup ? formatDate(item.last_backup) : 'Never'}</td>
+                  <td className="py-2 px-3 text-xs text-muted-foreground">
+                    {item.last_backup ? formatDate(item.last_backup) : 'Never'}
+                    {item.overdue && (
+                      <Badge variant="destructive" className="ml-2 text-xs" title="No new backup for more than 24 hours">Overdue</Badge>
+                    )}
+                  </td>
                   <td className="py-2 px-3 text-xs text-muted-foreground">{formatBytes(item.size)}</td>
                   <td className="py-2 px-3 text-xs text-muted-foreground">{item.count}</td>
                   <td className="py-2 px-3 text-xs text-muted-foreground">{item.owner}</td>

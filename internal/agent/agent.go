@@ -7,7 +7,9 @@ package agent
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,6 +50,9 @@ type BackupResult struct {
 	ChunksTotal  int    `json:"chunks_total"`
 	ChunksPushed int    `json:"chunks_pushed"`
 	BytesRead    int64  `json:"bytes_read"`
+	// Skipped counts what was found but not backed up: symbolic links,
+	// sockets and devices inside a backed-up folder.
+	Skipped int `json:"skipped"`
 }
 
 const avgChunkSize = 1 << 20 // 1 MiB average (power of two)
@@ -101,19 +106,28 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 	}
 	defer snap.cleanup()
 
-	files, err := collectSources(sources)
+	files, skipped, err := collectSources(sources)
 	if err != nil {
 		return nil, err
 	}
+	result.Skipped += skipped
+	// A volume whose folder this user cannot read (Docker keeps it root-only)
+	// is read through Docker instead, as a stream, after the files.
+	var streamed []string
 	for _, vol := range cfg.Volumes {
-		vfiles, verr := collectVolume(vol)
+		vfiles, vskipped, verr := collectVolume(vol)
+		if errors.Is(verr, errVolumeNotReadable) {
+			streamed = append(streamed, vol)
+			continue
+		}
 		if verr != nil {
 			return nil, verr
 		}
 		files = append(files, vfiles...)
+		result.Skipped += vskipped
 		logf("docker volume %s: %d files", vol, len(vfiles))
 	}
-	if len(files) == 0 {
+	if len(files) == 0 && len(streamed) == 0 {
 		return nil, fmt.Errorf("nothing to back up: no files found in %s", strings.Join(append(append([]string{}, cfg.Paths...), cfg.Volumes...), ", "))
 	}
 	if err := checkIndexNames(files); err != nil {
@@ -126,6 +140,60 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 			return nil, fmt.Errorf("back up %s: %w", f.rel, err)
 		}
 		result.Files++
+	}
+	if len(streamed) > 0 {
+		names := make(map[string]string, len(files))
+		for _, f := range files {
+			names[encodeIndexName(f.rel)] = displayPath(f)
+		}
+		for _, vol := range streamed {
+			// A hard link arrives with no contents: it is stored as a copy of
+			// the index of the file it names, so it restores as that file.
+			// Only the chunk list is kept (40 bytes a chunk), not the encoded
+			// index with its 4 KiB header.
+			indexes := map[string][]chunkfmt.DynamicEntry{}
+			n, vskipped, err := streamVolume(vol, func(rel string, r io.Reader, linkTo string) error {
+				name := encodeIndexName(rel)
+				if prev, dup := names[name]; dup {
+					return fmt.Errorf("%s and %s would both be stored as %s; back them up in separate runs or with different -id", prev, rel, rel)
+				}
+				names[name] = rel
+				if linkTo != "" {
+					entries, ok := indexes[linkTo]
+					if !ok {
+						return fmt.Errorf("back up %s: it is a hard link to %s, which was not in the stream before it", rel, linkTo)
+					}
+					didx, err := encodeDynamicIndex(entries)
+					if err != nil {
+						return fmt.Errorf("back up %s: %w", rel, err)
+					}
+					if err := client.UploadFile(sessionID, "dynamic-index", name, didx); err != nil {
+						return fmt.Errorf("back up %s: %w", rel, err)
+					}
+					result.Files++
+					return nil
+				}
+				entries, err := backupStreamIndex(client, sessionID, r, rel, result, logf)
+				if err != nil {
+					return fmt.Errorf("back up %s: %w", rel, err)
+				}
+				indexes[rel] = entries
+				result.Files++
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			result.Skipped += vskipped
+			logf("docker volume %s: %d files, read through Docker", vol, n)
+		}
+	}
+	if result.Skipped > 0 {
+		what := "items that are not regular files"
+		if result.Skipped == 1 {
+			what = "item that is not a regular file"
+		}
+		logf("skipped %d %s (symbolic links, sockets and devices are not backed up)", result.Skipped, what)
 	}
 
 	if err := client.FinishSession(sessionID); err != nil {
@@ -178,7 +246,8 @@ func displayPath(f fileEntry) string {
 // Each key is relative to the parent of its source, with forward slashes, so a
 // source folder keeps its own name: /etc/app/config.json is app/config.json.
 func collectFiles(paths []string) ([]fileEntry, error) {
-	return collectSources(resolveSources(paths))
+	files, _, err := collectSources(resolveSources(paths))
+	return files, err
 }
 
 // source is a backup path as the user gave it and the path it is read from.
@@ -200,13 +269,16 @@ func readPaths(srcs []source) []string {
 	return out
 }
 
-func collectSources(srcs []source) ([]fileEntry, error) {
+// collectSources lists the regular files under the sources and counts what it
+// skipped: symbolic links, sockets and devices.
+func collectSources(srcs []source) ([]fileEntry, int, error) {
 	var out []fileEntry
+	skipped := 0
 	for _, s := range srcs {
 		p := s.given
 		info, err := os.Stat(s.read)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		// Read from where a link points: filepath.Walk does not follow a
 		// symlinked root, so /etc on a Mac (a link to /private/etc) used to back
@@ -221,7 +293,11 @@ func collectSources(srcs []source) ([]fileEntry, error) {
 			if werr != nil {
 				return werr
 			}
-			if fi.IsDir() || !fi.Mode().IsRegular() {
+			if fi.IsDir() {
+				return nil
+			}
+			if !fi.Mode().IsRegular() {
+				skipped++
 				return nil
 			}
 			rel, rerr := filepath.Rel(root, path)
@@ -232,10 +308,10 @@ func collectSources(srcs []source) ([]fileEntry, error) {
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
-	return out, nil
+	return out, skipped, nil
 }
 
 // isDriveVolume reports whether v is a local drive letter such as "C:", the
@@ -280,7 +356,18 @@ func backupFile(c *client, sessionID, abs, rel string, result *BackupResult, log
 		return err
 	}
 	defer f.Close()
+	return backupStream(c, sessionID, f, rel, result, logf)
+}
 
+// backupStream chunks one file's contents from r and uploads what the server
+// lacks, then its index under rel.
+func backupStream(c *client, sessionID string, f io.Reader, rel string, result *BackupResult, logf func(string, ...interface{})) error {
+	_, err := backupStreamIndex(c, sessionID, f, rel, result, logf)
+	return err
+}
+
+// backupStreamIndex is backupStream that also returns the file's chunk list.
+func backupStreamIndex(c *client, sessionID string, f io.Reader, rel string, result *BackupResult, logf func(string, ...interface{})) ([]chunkfmt.DynamicEntry, error) {
 	var entries []chunkfmt.DynamicEntry
 	var end uint64
 
@@ -324,7 +411,7 @@ func backupFile(c *client, sessionID, abs, rel string, result *BackupResult, log
 		return nil
 	}
 
-	err = chunkfmt.NewChunker(avgChunkSize).ScanStream(f, func(info chunkfmt.ChunkInfo, data []byte) error {
+	err := chunkfmt.NewChunker(avgChunkSize).ScanStream(f, func(info chunkfmt.ChunkInfo, data []byte) error {
 		end += uint64(info.Length)
 		entries = append(entries, chunkfmt.DynamicEntry{EndOffset: end, Digest: info.Digest})
 		result.BytesRead += info.Length
@@ -338,17 +425,20 @@ func backupFile(c *client, sessionID, abs, rel string, result *BackupResult, log
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := flush(); err != nil {
-		return err
+		return nil, err
 	}
 
 	didx, err := encodeDynamicIndex(entries)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return c.UploadFile(sessionID, "dynamic-index", encodeIndexName(rel), didx)
+	if err := c.UploadFile(sessionID, "dynamic-index", encodeIndexName(rel), didx); err != nil {
+		return nil, err
+	}
+	return entries, nil
 }
 
 // runHooks executes operator-supplied pre/post backup commands.

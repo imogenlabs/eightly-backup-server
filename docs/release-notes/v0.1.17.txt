@@ -2,3 +2,10 @@
 - A datastore's page shows how many backups it holds. It counted every backed-up file as a separate backup.
 - The deduplication ratio on the datastore page and the dashboard is right. It showed 0.00x.
 - The Content tab shows the size of each machine's newest backup and the datastore's real owner.
+- A restore that stops part-way no longer leaves a half-written new file behind.
+- A damaged piece of a backup is reported as damaged, with a pointer to Verify, instead of as missing.
+- Docker volumes can be backed up by any user allowed to use Docker, not only root, with no extra disk space needed.
+- The agent says how many symbolic links and other special files it skipped.
+- The Content tab marks a machine Overdue when it has not backed up for more than 24 hours.
+- A verify that runs while old backups are being removed skips them instead of reporting errors, and never holds up a cloud copy or a cleanup.
+- A scheduled cleanup job's results now show on the datastore page.

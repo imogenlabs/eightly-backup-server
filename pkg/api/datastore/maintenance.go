@@ -110,7 +110,7 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request, name stri
 		return
 	}
 	t := tasks.Default.Start(name, "verify", time.Now())
-	result, err := bkp.RunVerifyWithRepair(c.Path, h.repairSourceFor(name), func(cur, total int, stage string) {
+	result, err := bkp.RunVerifyWithSessions(c.Path, h.repairSourceFor(name), h.active, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
 	tasks.Default.Finish(t, err, time.Now())
@@ -167,6 +167,8 @@ func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name strin
 		writeErr(w, http.StatusBadRequest, "backup_type and backup_id are required")
 		return
 	}
+	// Under the store lock, so a verify never reads a backup this deletes.
+	defer bkp.LockStore(c.Path)()
 	policy := bkp.RetentionPolicy{
 		KeepLast:    req.KeepLast,
 		KeepHourly:  req.KeepHourly,
