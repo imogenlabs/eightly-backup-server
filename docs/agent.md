@@ -90,13 +90,22 @@ On Linux and macOS `-snapshot` is refused. Use `-pre` and `-post` hooks there.
 
 ### What is and is not backed up
 
-The agent backs up the contents of regular files. Symbolic links, sockets and device files are skipped, and file permissions, owners and timestamps are not stored. Restored files are written with default permissions. A run that skips anything says how many it skipped. A restore that fails part-way leaves no half-written new file behind; a file that already existed is written over in place, as before.
+A backup keeps each file's contents and, beside them, the folder tree as it was: every folder (empty ones too), every symbolic link and its target, and each item's permissions (setuid, setgid and sticky included), owner, modification time and extended attributes, which on Linux include POSIX access lists (ACLs).
+
+It does not keep:
+
+- hard links: each name comes back as a separate file;
+- sockets and device files (skipped, and counted in the run's output);
+- macOS access lists, and Windows permissions; on Windows only folders and times are kept, and symbolic links are skipped and counted;
+- extended attributes and access lists of a Docker volume read through Docker (when the agent is not root), because Docker does not pass them on; run the agent as root to keep them.
+
+A link inside a backed-up folder is stored as a link, never followed. A backup made by an agent before v0.2.0 holds file contents only and restores with default permissions.
 
 ## Restore
 
 ```bash
 EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent restore -server your-server -port 8007 \
-  -datastore main -id "$(hostname)" -dest /restore
+  -datastore main -id "$(hostname)" -keyfile recovery-key.txt -dest /restore
 ```
 
 This brings back the latest snapshot. Add `-ts` with a snapshot time to pick an older one; the times are listed in the dashboard under the datastore's **Content** tab.
@@ -105,7 +114,33 @@ Files come back under the name of the folder they were backed up from. Backing u
 
 To restore on another machine, use the original machine's `-id`.
 
-The restore never writes outside the folder you gave with `-dest`, even if a backup were tampered with. To also check the snapshot's signature on the machine, pass `-keyfile` with a copy of the datastore's master key (the file `.ebs-key` in the datastore folder).
+### Pass the recovery key
+
+`-keyfile` takes the datastore's recovery key: download it from the datastore's **Summary** page (**Download recovery key**) and keep a copy away from the server. With it, the agent checks the backup's signature before it writes anything, and is allowed to put back everything the backup kept. A recovery key proves the backup came from your datastore, not who made it: everyone who can write backups to that datastore (every agent token for it) can put files there. Restore as root with the key only from datastores whose writers you trust; `-ignore-ownership` leaves owners, setuid and setgid bits, access lists and file capabilities off.
+
+What it can actually put back still depends on where you restore: owners, setuid bits, file capabilities and access lists need root (access lists name people by number, so they come back only with their owners, and `-ignore-ownership` leaves them off too); access lists and extended attributes come back only on the same kind of system they were backed up on (a Linux backup restored on a Mac leaves them off); and the `-ignore-*` options leave out what they name.
+
+Without it, the agent cannot prove the backup is genuine, so it leaves off what a tampered backup could use to take over the machine: owners, setuid and setgid bits, access lists and system attributes. Files, folders, links, ordinary permissions and times still come back, and the agent says what it left off. Without the key, files belong to the user running the restore, and their group is that user's group (on macOS, and in a folder with the setgid bit, the group of the folder they land in), so their group permissions apply to that group, not the original one. A file whose access list is left off gets no more group access than the list gave its own group. Restore without the key into a folder only you can open, then check what came back.
+
+### Nothing is written over unless you ask
+
+A restore never writes over anything already in `-dest`. Before it writes, it checks every path; if any file or link is already there, it stops, names the first few, and writes nothing. Restore into an empty folder, or pass `-overwrite` to replace them. Folders that already exist are used as they are, and keep their own permissions.
+
+With `-overwrite`, each file is downloaded in full first and then put in place in one step, so a restore that stops part-way leaves the old file whole. The exception is a file the backup kept no permissions for (a backup made before v0.2.0, a backup from Windows, or `-ignore-permissions`): it is written into the existing file, as restores always did, so it keeps its own permissions and access list, and a restore that stops part-way can leave it partly written. A folder is never replaced by a file or link, even with `-overwrite`: the restore stops first.
+
+Without `-overwrite`, a restore adds each file with a hard link, which never replaces anything. A file system without hard links (FAT and exFAT drives, some network shares) is refused; restore into an empty folder there with `-overwrite`.
+
+A restore never writes or changes anything outside `-dest`, even if a backup were tampered with or a link inside `-dest` points elsewhere.
+
+| Option | What it does |
+|--------|--------------|
+| `-overwrite` | Replace files and links already in `-dest` |
+| `-ignore-acls` | Do not put back access lists |
+| `-ignore-xattrs` | Do not put back extended attributes |
+| `-ignore-ownership` | Do not put back owners |
+| `-ignore-permissions` | Do not put back permissions |
+
+If the access list of a file cannot be set (a file system without them, such as some network shares), the restore stops at that file and names `-ignore-acls`.
 
 ## How the agent trusts the server
 

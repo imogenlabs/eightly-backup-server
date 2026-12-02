@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path"
-	"path/filepath"
 	"strings"
 )
 
@@ -33,9 +32,10 @@ var errVolumeNotReadable = errors.New("volume folder not readable")
 
 // collectVolume walks a docker volume's contents into fileEntries namespaced
 // under volume/<name>/ so a restore reconstructs the volume's tree separately
-// from host filesystem paths. It counts what it skipped (links, sockets,
-// devices), and returns errVolumeNotReadable when the folder cannot be read.
-func collectVolume(name string) ([]fileEntry, int, error) {
+// from host filesystem paths. Folders and links go into rec. It counts what it
+// skipped (sockets, devices), and returns errVolumeNotReadable when the folder
+// cannot be read.
+func collectVolume(name string, rec *metaRecorder) ([]fileEntry, int, error) {
 	mp, err := dockerVolumeMountpoint(name)
 	if err != nil {
 		return nil, 0, err
@@ -49,33 +49,25 @@ func collectVolume(name string) ([]fileEntry, int, error) {
 	if _, err := os.ReadDir(mp); errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
 		return nil, 0, errVolumeNotReadable
 	}
-	var out []fileEntry
-	skipped := 0
-	err = filepath.Walk(mp, func(path string, fi os.FileInfo, werr error) error {
-		if errors.Is(werr, fs.ErrPermission) {
-			return errVolumeNotReadable
-		}
-		if werr != nil {
-			return werr
-		}
-		if fi.IsDir() {
-			return nil
-		}
-		if !fi.Mode().IsRegular() {
-			skipped++
-			return nil
-		}
-		rel, rerr := filepath.Rel(mp, path)
-		if rerr != nil {
-			return rerr
-		}
-		out = append(out, fileEntry{abs: path, rel: "volume/" + name + "/" + filepath.ToSlash(rel)})
-		return nil
-	})
+	// A folder this user cannot read part-way down is read through Docker
+	// instead, so what this walk recorded is kept only if it finishes.
+	var mine metaRecorder
+	files, skipped, err := walkTree(mp, "volume/"+name+"/", &mine)
+	if errors.Is(err, fs.ErrPermission) {
+		return nil, 0, errVolumeNotReadable
+	}
 	if err != nil {
 		return nil, 0, err
 	}
-	return out, skipped, nil
+	for _, e := range mine.entries {
+		rec.add(e)
+	}
+	if rec != nil {
+		rec.roots += mine.roots
+		rec.droppedAttrs += mine.droppedAttrs
+		rec.unreadAttrs += mine.unreadAttrs
+	}
+	return files, skipped, nil
 }
 
 // streamVolume reads a volume through Docker, for a user who may use Docker but
@@ -83,7 +75,7 @@ func collectVolume(name string) ([]fileEntry, int, error) {
 // read-only and `docker cp` streams its contents as tar; each regular file goes
 // to each as it arrives, so nothing is staged on disk however big the volume.
 // The helper runs nothing and is removed afterwards.
-func streamVolume(name string, each func(rel string, r io.Reader, linkTo string) error) (files, skipped int, err error) {
+func streamVolume(name string, rec *metaRecorder, each func(rel string, r io.Reader, linkTo string) error) (files, skipped int, err error) {
 	image, err := helperImage(name)
 	if err != nil {
 		return 0, 0, err
@@ -114,7 +106,7 @@ func streamVolume(name string, each func(rel string, r io.Reader, linkTo string)
 	if err := cp.Start(); err != nil {
 		return 0, 0, fmt.Errorf("docker volume %s: read: %w", name, err)
 	}
-	files, skipped, err = eachTarFile(stdout, "volume/"+name+"/", each)
+	files, skipped, err = eachTarFile(stdout, "volume/"+name+"/", rec, each)
 	if err != nil {
 		cp.Process.Kill()
 		cp.Wait()
@@ -131,13 +123,16 @@ const helperMount = "/.ebs-agent-volume-reader"
 
 // eachTarFile hands every regular file in a tar stream to each, named prefix
 // plus its path. A hard link (a second name for a file already in the stream)
-// is handed over with linkTo naming that file and no contents; symbolic links,
-// devices and the like are counted as skipped.
-func eachTarFile(r io.Reader, prefix string, each func(rel string, r io.Reader, linkTo string) error) (files, skipped int, err error) {
+// is handed over with linkTo naming that file and no contents. Folders and
+// symbolic links, and every item's permissions, owner, time and extended
+// attributes, go into rec; devices and the like are counted as skipped.
+func eachTarFile(r io.Reader, prefix string, rec *metaRecorder, each func(rel string, r io.Reader, linkTo string) error) (files, skipped int, err error) {
 	tr := tar.NewReader(r)
-	// Names of skipped entries: a hard link to one of them (Docker links a
-	// hard-linked symlink this way) is skipped too, not treated as missing.
+	// Names of skipped entries: a hard link to one of them is skipped too, not
+	// treated as missing. Docker sends a hard-linked symbolic link as a hard
+	// link to the first name, so links' targets are kept by name.
 	skippedNames := map[string]bool{}
+	linkTargets := map[string]string{}
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -146,20 +141,35 @@ func eachTarFile(r io.Reader, prefix string, each func(rel string, r io.Reader, 
 		if err != nil {
 			return files, skipped, fmt.Errorf("read volume stream: %w", err)
 		}
+		rel, ok := safeTarName(h.Name)
+		if h.Typeflag == tar.TypeDir && !ok && path.Clean(strings.TrimPrefix(h.Name, "./")) == "." {
+			rec.add(tarEntry(strings.TrimSuffix(prefix, "/"), kindDir, h))
+			if rec != nil {
+				rec.roots++
+			}
+			continue
+		}
+		if !ok {
+			return files, skipped, fmt.Errorf("read volume stream: unsafe name %q", h.Name)
+		}
 		switch h.Typeflag {
 		case tar.TypeDir:
+			rec.add(tarEntry(prefix+rel, kindDir, h))
+			continue
+		case tar.TypeSymlink:
+			if h.Linkname == "" || strings.ContainsRune(h.Linkname, 0) {
+				return files, skipped, fmt.Errorf("read volume stream: bad link %q", h.Name)
+			}
+			e := tarEntry(prefix+rel, kindLink, h)
+			e.Target = h.Linkname
+			rec.add(e)
+			linkTargets[rel] = h.Linkname
 			continue
 		case tar.TypeReg, tar.TypeLink:
 		default:
 			skipped++
-			if rel, ok := safeTarName(h.Name); ok {
-				skippedNames[rel] = true
-			}
+			skippedNames[rel] = true
 			continue
-		}
-		rel, ok := safeTarName(h.Name)
-		if !ok {
-			return files, skipped, fmt.Errorf("read volume stream: unsafe name %q", h.Name)
 		}
 		linkTo := ""
 		if h.Typeflag == tar.TypeLink {
@@ -172,13 +182,38 @@ func eachTarFile(r io.Reader, prefix string, each func(rel string, r io.Reader, 
 				skippedNames[rel] = true
 				continue
 			}
+			if t, isLink := linkTargets[target]; isLink {
+				e := tarEntry(prefix+rel, kindLink, h)
+				e.Target = t
+				rec.add(e)
+				linkTargets[rel] = t
+				continue
+			}
 			linkTo = prefix + target
 		}
 		if err := each(prefix+rel, tr, linkTo); err != nil {
 			return files, skipped, err
 		}
+		rec.add(tarEntry(prefix+rel, kindFile, h))
 		files++
 	}
+}
+
+// tarEntry is the metadata a tar header carries. Docker includes extended
+// attributes as PAX records when the volume's files have them.
+func tarEntry(p, kind string, h *tar.Header) metaEntry {
+	mode := uint32(h.Mode) & 0o7777
+	uid, gid := h.Uid, h.Gid
+	e := metaEntry{Path: p, Kind: kind, Mode: &mode, UID: &uid, GID: &gid, MTime: h.ModTime.UnixNano()}
+	for k, v := range h.PAXRecords {
+		if name, ok := strings.CutPrefix(k, "SCHILY.xattr."); ok && name != "" {
+			if e.Xattrs == nil {
+				e.Xattrs = map[string][]byte{}
+			}
+			e.Xattrs[name] = []byte(v)
+		}
+	}
+	return e
 }
 
 // safeTarName cleans a name from the stream and refuses one that leaves the

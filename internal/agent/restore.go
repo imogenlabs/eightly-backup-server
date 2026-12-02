@@ -3,14 +3,23 @@ package agent
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
+	"time"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
@@ -18,6 +27,63 @@ import (
 type RestoreResult struct {
 	Files        int   `json:"files"`
 	BytesWritten int64 `json:"bytes_written"`
+	Links        int   `json:"links"`
+	Folders      int   `json:"folders"`
+	// HasMetadata says the backup kept folders, links and permissions (agents
+	// from v0.2.0); Verified that the restore could prove they are genuine.
+	HasMetadata bool `json:"has_metadata"`
+	Verified    bool `json:"metadata_verified"`
+	// What could not be put back: links on Windows, and extended attributes
+	// the file system or this user cannot set. WithheldAttrs counts those left
+	// off on purpose: from an unverified backup, from another system, a
+	// security label, or by an -ignore flag.
+	SkippedLinks  int `json:"skipped_links,omitempty"`
+	SkippedAttrs  int `json:"skipped_attrs,omitempty"`
+	WithheldAttrs int `json:"withheld_attrs,omitempty"`
+
+	// published is what this restore put in each folder, so that with
+	// -overwrite a second backup name the file system treats as the same as
+	// the first (a case-insensitive folder) is caught instead of replacing it.
+	published map[string]map[string][]publishedItem // folder -> folded name
+}
+
+type publishedItem struct {
+	name string
+	fi   os.FileInfo
+}
+
+func (r *RestoreResult) note(root *os.Root, name string) {
+	fi, err := root.Lstat(name)
+	if err != nil {
+		return
+	}
+	if r.published == nil {
+		r.published = map[string]map[string][]publishedItem{}
+	}
+	dir, base := filepath.Dir(name), filepath.Base(name)
+	if r.published[dir] == nil {
+		r.published[dir] = map[string][]publishedItem{}
+	}
+	key := foldName(base)
+	r.published[dir][key] = append(r.published[dir][key], publishedItem{base, fi})
+}
+
+// clashes reports whether name already holds something this restore put
+// there under another name.
+func (r *RestoreResult) clashes(root *os.Root, name string) bool {
+	fi, err := root.Lstat(name)
+	if err != nil {
+		return false
+	}
+	// Only a different name that folds to the same one counts: two names
+	// already hard-linked to one file are not a clash.
+	base := filepath.Base(name)
+	for _, p := range r.published[filepath.Dir(name)][foldName(base)] {
+		if p.name != base && os.SameFile(fi, p.fi) {
+			return true
+		}
+	}
+	return false
 }
 
 // newRestoreClient builds the EBS client used by Restore. It is a package
@@ -57,51 +123,6 @@ func validManifestFilename(name string) bool {
 	return true
 }
 
-// confinedRestorePath joins rel under dest and proves the result stays inside
-// dest, defeating traversal that survives the "__"→"/" rewrite. It rejects a
-// path that resolves outside dest and refuses to follow a symlinked parent that
-// escapes dest. The returned path is always within dest.
-func confinedRestorePath(dest, rel string) (string, error) {
-	// Anchor dest so the containment check is against a stable, absolute root.
-	absDest, err := filepath.Abs(dest)
-	if err != nil {
-		return "", fmt.Errorf("resolve dest %q: %w", dest, err)
-	}
-
-	rel = filepath.FromSlash(rel)
-	if filepath.IsAbs(rel) || filepath.VolumeName(rel) != "" {
-		return "", fmt.Errorf("restore path escapes dest: %q is absolute", rel)
-	}
-
-	outPath := filepath.Join(absDest, rel)
-
-	// Lexical containment: filepath.Rel from dest to outPath must not climb out.
-	relCheck, err := filepath.Rel(absDest, outPath)
-	if err != nil {
-		return "", fmt.Errorf("restore path escapes dest: %q: %w", rel, err)
-	}
-	if relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
-		return "", fmt.Errorf("restore path escapes dest: %q", rel)
-	}
-
-	// Symlink containment: resolve the existing parent chain and confirm it is
-	// still under dest, so a symlinked directory created by an earlier restored
-	// entry can't redirect a later write outside dest.
-	parent := filepath.Dir(outPath)
-	if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
-		resolvedDest, derr := filepath.EvalSymlinks(absDest)
-		if derr != nil {
-			resolvedDest = absDest
-		}
-		rp, rerr := filepath.Rel(resolvedDest, resolvedParent)
-		if rerr != nil || rp == ".." || strings.HasPrefix(rp, ".."+string(filepath.Separator)) || filepath.IsAbs(rp) {
-			return "", fmt.Errorf("restore path escapes dest via symlinked parent: %q", rel)
-		}
-	}
-
-	return outPath, nil
-}
-
 func encodeDynamicIndex(entries []chunkfmt.DynamicEntry) ([]byte, error) {
 	var buf bytes.Buffer
 	if err := chunkfmt.WriteDynamicIndex(&buf, entries); err != nil {
@@ -110,10 +131,19 @@ func encodeDynamicIndex(entries []chunkfmt.DynamicEntry) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// Restore downloads a snapshot from the EBS server and reassembles its files
-// under dest. backupID + timestamp identify the snapshot; pass an empty
-// timestamp to restore the latest.
-func Restore(cfg Config, timestamp, dest string, log func(string)) (*RestoreResult, error) {
+// restoreFile is one file in the backup: its index's name and checksum in the
+// manifest, and its path.
+type restoreFile struct{ name, csum, rel string }
+
+// Restore downloads a snapshot from the EBS server and rebuilds it under dest:
+// files, folders, symbolic links, and each item's permissions, owner, times
+// and extended attributes when the backup kept them. backupID + timestamp
+// identify the snapshot; pass an empty timestamp to restore the latest.
+//
+// Every change on disk goes through os.Root opened on dest, so nothing, a link
+// planted in dest included, can make it write or change anything outside dest.
+// Nothing already in dest is written over unless cfg.Overwrite is set.
+func Restore(cfg Config, timestamp, dest string, log func(string)) (res *RestoreResult, err error) {
 	logf := func(f string, a ...interface{}) {
 		if log != nil {
 			log(fmt.Sprintf(f, a...))
@@ -143,8 +173,8 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (*RestoreResu
 
 	// EBS-106: the manifest is server-supplied and drives every restore path, so
 	// it is untrusted input. Verify its HMAC-SHA256 signature with the datastore
-	// master key before acting on any filename. Without this a tampered or forged
-	// manifest could redirect writes outside dest.
+	// master key before acting on any filename.
+	verified := false
 	if len(cfg.MasterKey) > 0 {
 		if len(cfg.MasterKey) != 32 {
 			return nil, fmt.Errorf("invalid master key: expected 32 bytes, got %d", len(cfg.MasterKey))
@@ -153,25 +183,30 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (*RestoreResu
 		copy(mk[:], cfg.MasterKey)
 		// A keyed datastore always signs its manifests, so an unsigned manifest on
 		// a keyed restore is itself suspect (a stripped signature). Require one
-		// (EBS-126 strict semantics for the keyed agent path) so a forged unsigned
-		// manifest can't slip past by simply omitting the signature field.
+		// (EBS-126 strict semantics for the keyed agent path).
 		if verr := chunkfmt.EnforceManifestSignature(manifest, mk.HMACKey(), true); verr != nil {
 			return nil, fmt.Errorf("refusing to restore: manifest signature invalid: %w", verr)
 		}
+		verified = true
 	}
 
 	if manifest.PathFormat != 0 && manifest.PathFormat != chunkfmt.PathFormatEscaped {
 		return nil, fmt.Errorf("this backup uses path format %d, which this agent is too old to restore", manifest.PathFormat)
 	}
 
-	result := &RestoreResult{}
+	var files []restoreFile
+	parts := map[int]chunkfmt.ManifestFile{}
 	for _, mf := range manifest.Files {
+		if i, ok := metaPartIndex(mf.Filename); ok {
+			parts[i] = mf
+			continue
+		}
 		if !strings.HasSuffix(strings.ToLower(mf.Filename), ".didx") {
 			continue
 		}
-		// Confine the restore target to dest. The "__"→"/" rewrite below turns
-		// "__" sequences into separators, so traversal segments in the
-		// server-supplied filename could otherwise escape dest (EBS-106).
+		// The "__"→"/" rewrite turns "__" sequences into separators, so
+		// traversal segments in the server-supplied filename could otherwise
+		// escape dest (EBS-106).
 		if !validManifestFilename(mf.Filename) {
 			return nil, fmt.Errorf("refusing to restore: unsafe manifest filename %q", mf.Filename)
 		}
@@ -182,93 +217,805 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (*RestoreResu
 				return nil, fmt.Errorf("refusing to restore: %w", derr)
 			}
 		}
-		outPath, err := confinedRestorePath(dest, rel)
-		if err != nil {
-			return nil, fmt.Errorf("refusing to restore %q: %w", mf.Filename, err)
+		rel = filepath.ToSlash(rel)
+		if !validRestorePath(rel) {
+			return nil, fmt.Errorf("refusing to restore %q: the path leaves the restore folder", mf.Filename)
 		}
-		didx, err := client.GetFile(cfg.Datastore, "host", id, timestamp, mf.Filename)
+		// A verified manifest's checksums are what make each file's chunk list
+		// genuine: without them a server could swap a file's contents under the
+		// signed permissions (a setuid program, say).
+		if verified && mf.CSum == "" {
+			return nil, fmt.Errorf("refusing to restore: %s has no checksum in the signed manifest", mf.Filename)
+		}
+		files = append(files, restoreFile{name: mf.Filename, csum: mf.CSum, rel: rel})
+	}
+
+	hdr, meta, err := loadMeta(client, cfg.Datastore, id, timestamp, parts)
+	if err != nil {
+		return nil, fmt.Errorf("refusing to restore: the list of folders, links and permissions: %w", err)
+	}
+	result := &RestoreResult{HasMetadata: meta != nil, Verified: verified}
+	pol := newMetaPolicy(cfg, verified, hdr)
+	if meta != nil && !verified && runtime.GOOS != "windows" {
+		logf("the backup's permissions could not be verified (no -keyfile): owners, setuid and setgid bits, access lists and system attributes are not restored; pass -keyfile with the datastore's recovery key to restore them")
+	}
+
+	plan, err := planRestore(files, meta, runtime.GOOS != "windows")
+	if err != nil {
+		return nil, fmt.Errorf("refusing to restore: %w", err)
+	}
+
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(dest)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	if err := checkCollisions(root, plan); err != nil {
+		return nil, err
+	}
+	if err := precheck(root, plan, dest, cfg.Overwrite); err != nil {
+		return nil, err
+	}
+	// 3: a restore that must never replace anything needs hard links; find
+	// out before anything is written.
+	if !cfg.Overwrite && len(files) > 0 {
+		if err := canLink(root); err != nil {
+			return nil, fmt.Errorf("refusing to restore: this file system cannot add a file without a chance of replacing one (%v); restore into an empty folder and pass -overwrite", err)
+		}
+	}
+
+	// A folder whose permissions the backup kept is made private and given
+	// them last, deepest first, even when the restore stops part-way, so
+	// nothing is readable meanwhile. Any other folder is made as restores
+	// always made them (0755, less the umask, with any default ACL).
+	kept := func(d string) bool {
+		e, ok := meta[d]
+		return ok && e.Kind == kindDir && pol.perms && e.Mode != nil
+	}
+	created, err := makeFolders(root, plan.dirs, kept, result)
+	finished := false
+	defer func() {
+		if !finished {
+			if ferr := finishFolders(root, created, meta, pol, result); ferr != nil {
+				logf("could not give every folder its permissions after the restore stopped (they stay private): %v", ferr)
+			}
+		}
+	}()
+	if err != nil {
+		return nil, err
+	}
+
+	fetch := func(dig string) ([]byte, error) {
+		data, err := client.GetChunk(cfg.Datastore, dig)
 		if err != nil {
-			return nil, fmt.Errorf("download index %s: %w", mf.Filename, err)
+			return nil, err
+		}
+		if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != dig {
+			return nil, fmt.Errorf("chunk %.12s does not match its fingerprint", dig)
+		}
+		return data, nil
+	}
+	for _, f := range files {
+		didx, err := client.GetFile(cfg.Datastore, "host", id, timestamp, f.name)
+		if err != nil {
+			return nil, fmt.Errorf("download index %s: %w", f.name, err)
+		}
+		if f.csum != "" {
+			if sum := sha256.Sum256(didx); !strings.EqualFold(hex.EncodeToString(sum[:]), f.csum) {
+				return nil, fmt.Errorf("refusing to restore %s: its index does not match the backup's list of files", f.rel)
+			}
 		}
 		entries, err := chunkfmt.ParseDynamicIndex(didx) // EOS-2453: both layouts
 		if err != nil {
-			return nil, fmt.Errorf("parse index %s: %w", mf.Filename, err)
+			return nil, fmt.Errorf("parse index %s: %w", f.name, err)
 		}
-
-		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-			return nil, err
+		var me *metaEntry
+		if e, ok := meta[f.rel]; ok && e.Kind == kindFile {
+			me = &e
 		}
-		n, err := writeRestoredFile(outPath, entries, func(dig string) ([]byte, error) {
-			return client.GetChunk(cfg.Datastore, dig)
-		})
+		n, err := writeRestoredFile(root, f.rel, entries, fetch, me, pol, cfg.Overwrite, result)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", rel, err)
+			return nil, fmt.Errorf("%s: %w", f.rel, err)
 		}
 		result.BytesWritten += n
 		result.Files++
-		logf("restored %s", rel)
+		logf("restored %s", f.rel)
+	}
+
+	for _, p := range plan.links {
+		if err := restoreLink(root, meta[p], pol, cfg.Overwrite, result); err != nil {
+			return nil, fmt.Errorf("%s: %w", p, err)
+		}
+		result.Links++
+	}
+	finished = true
+	if err := finishFolders(root, created, meta, pol, result); err != nil {
+		return nil, err
+	}
+	result.Folders = len(created)
+	result.SkippedLinks = plan.skippedLinks + hdr.SkippedLinks
+	var noAttrs []string
+	for _, p := range hdr.NoAttrs {
+		if validRestorePath(p) {
+			noAttrs = append(noAttrs, p)
+		}
+	}
+	if len(noAttrs) > 0 {
+		logf("this backup did not keep extended attributes or access lists for %s (read through Docker, which does not pass them on)", strings.Join(noAttrs, ", "))
+	}
+	if result.SkippedLinks > 0 {
+		logf("skipped %d symbolic links: Windows cannot create them without special rights", result.SkippedLinks)
+	}
+	if result.SkippedAttrs > 0 {
+		logf("%d extended attributes could not be restored: this file system or user cannot set them", result.SkippedAttrs)
+	}
+	if result.WithheldAttrs > 0 {
+		logf("%d extended attributes were left off (access lists and system attributes need -keyfile; security labels belong to this system; or an -ignore flag)", result.WithheldAttrs)
 	}
 	return result, nil
 }
 
-// writeRestoredFile assembles one file from its chunks.
-//
-// A file that does not exist yet is written to a hidden temporary file beside
-// it and renamed into place only once every chunk has arrived, so a restore
-// that fails part-way leaves no half-written new file behind. The temporary
-// file is created as os.Create would create it, so the umask and any default
-// ACL of the folder apply.
-//
-// A file that already exists is written in place, exactly as before (os.Create
-// and stream), so it keeps its owner, permissions and access rules. What an
-// overwrite should promise beyond that is an open product decision (EBS-192).
-func writeRestoredFile(outPath string, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error)) (int64, error) {
-	if prev, err := os.Lstat(outPath); err == nil && prev.Mode().IsRegular() {
-		return writeInPlace(outPath, entries, fetch)
+// loadMeta downloads the metadata parts, checks each against the manifest,
+// and decodes them. A backup without them returns nil.
+func loadMeta(c *client, ds, id, ts string, parts map[int]chunkfmt.ManifestFile) (metaHeader, map[string]metaEntry, error) {
+	if len(parts) == 0 {
+		return metaHeader{}, nil, nil
 	}
-	tmp, err := createRestoreTemp(filepath.Dir(outPath))
+	var readers []io.Reader
+	for i := 0; i < len(parts); i++ {
+		mf, ok := parts[i]
+		if !ok {
+			return metaHeader{}, nil, fmt.Errorf("part %d of %d is missing", i+1, len(parts))
+		}
+		data, err := c.GetFile(ds, "host", id, ts, mf.Filename)
+		if err != nil {
+			return metaHeader{}, nil, fmt.Errorf("download %s: %w", mf.Filename, err)
+		}
+		sum := sha256.Sum256(data)
+		if mf.CSum == "" || !strings.EqualFold(hex.EncodeToString(sum[:]), mf.CSum) {
+			return metaHeader{}, nil, fmt.Errorf("%s does not match the backup's list of files", mf.Filename)
+		}
+		readers = append(readers, bytes.NewReader(data))
+	}
+	return decodeMeta(io.MultiReader(readers...))
+}
+
+// metaPolicy is what a restore may put back.
+type metaPolicy struct {
+	perms   bool // permission bits
+	special bool // setuid and setgid
+	owner   bool
+	acls    bool
+	xattrs  bool // ordinary extended attributes (user.* on Linux)
+	system  bool // file capabilities (security.capability)
+}
+
+// newMetaPolicy applies owners, setuid/setgid, access lists and system
+// attributes only from a backup whose manifest was verified with the
+// datastore's key, and only as root: from an unverified server they could hand
+// a restore's files root powers. Extended attributes are applied only on the
+// system they came from.
+func newMetaPolicy(cfg Config, verified bool, h metaHeader) metaPolicy {
+	if runtime.GOOS == "windows" {
+		return metaPolicy{}
+	}
+	sameOS := h.OS == runtime.GOOS
+	p := metaPolicy{
+		perms: !cfg.IgnorePermissions,
+		owner: verified && isRoot() && !cfg.IgnoreOwnership,
+		// An access list names users and groups by number, which only mean
+		// the same people when owners are restored too.
+		acls:   verified && isRoot() && !cfg.IgnoreOwnership && sameOS && runtime.GOOS == "linux" && !cfg.IgnoreACLs,
+		xattrs: sameOS && !cfg.IgnoreXattrs,
+	}
+	p.special = p.perms && p.owner
+	p.system = p.xattrs && p.owner
+	return p
+}
+
+// Classes of extended attribute, by what applying one can do.
+const (
+	attrACL    = "acl"
+	attrUser   = "user"
+	attrSystem = "system"
+	attrSkip   = "skip"
+)
+
+func attrClass(name string) string {
+	if runtime.GOOS == "darwin" {
+		return attrUser
+	}
+	switch {
+	case name == "system.posix_acl_access" || name == "system.posix_acl_default":
+		return attrACL
+	case strings.HasPrefix(name, "user."):
+		return attrUser
+	case name == "security.capability":
+		return attrSystem
+	default:
+		return attrSkip // security labels and trusted.* belong to this system, not the backup
+	}
+}
+
+// aclGroupBits reads the owning group's real permission (0 to 7) from a POSIX
+// access ACL as Linux stores it (system.posix_acl_access): its group entry,
+// limited by the mask.
+func aclGroupBits(v []byte) (uint32, bool) {
+	if len(v) < 4 || (len(v)-4)%8 != 0 || binary.LittleEndian.Uint32(v) != 2 {
+		return 0, false
+	}
+	group, mask, found := uint32(0), uint32(7), false
+	for i := 4; i+8 <= len(v); i += 8 {
+		perm := uint32(binary.LittleEndian.Uint16(v[i+2:])) & 7
+		switch binary.LittleEndian.Uint16(v[i:]) {
+		case 0x04: // the owning group
+			group, found = perm, true
+		case 0x10: // the mask
+			mask = perm
+		}
+	}
+	return group & mask, found
+}
+
+// fileMode is the mode applyMeta gives an item. When the item had an access
+// list that is not being put back, its group bits are the list's ceiling, not
+// the owning group's access, so they are lowered to the list's own group entry
+// (none if it cannot be read), so the list's own group gets no more than it
+// had. (Without the key the file also belongs to whoever runs the restore, so
+// its group bits apply to that user's group.)
+func fileMode(e metaEntry, pol metaPolicy, aclApplied bool) os.FileMode {
+	m := *e.Mode
+	if !pol.special {
+		m &^= 0o6000
+	}
+	if acl, ok := e.Xattrs["system.posix_acl_access"]; ok && !aclApplied {
+		g, ok := aclGroupBits(acl)
+		if !ok {
+			g = 0
+		}
+		m = m&^0o070 | g<<3
+	}
+	return goMode(m)
+}
+
+// applyMeta gives an open file or folder the owner, extended attributes and
+// permissions the backup kept, through its handle, in that order (a chown
+// clears setuid). File capabilities are applied after the contents are
+// written (applyCapability), because writing clears them. It returns the mode
+// it set, if any, so it can be set again after the data is written.
+func applyMeta(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (os.FileMode, bool, error) {
+	if pol.owner && e.UID != nil && e.GID != nil {
+		if err := f.Chown(*e.UID, *e.GID); err != nil {
+			return 0, false, fmt.Errorf("set the owner: %w", err)
+		}
+	}
+	aclApplied, defaultApplied := false, false
+	names := make([]string, 0, len(e.Xattrs))
+	for name := range e.Xattrs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		class := attrClass(name)
+		switch {
+		case class == attrSystem:
+			continue // applyCapability
+		case class == attrACL && pol.acls, class == attrUser && pol.xattrs:
+		default:
+			res.WithheldAttrs++
+			continue
+		}
+		if err := setXattr(f, name, e.Xattrs[name]); err != nil {
+			// An access list that cannot be set stops the restore: the file
+			// would come back open to people the list kept out.
+			if class == attrACL {
+				return 0, false, fmt.Errorf("could not set its access list (%v); pass -ignore-acls to restore without access lists", err)
+			}
+			res.SkippedAttrs++
+			continue
+		}
+		switch name {
+		case "system.posix_acl_access":
+			aclApplied = true
+		case "system.posix_acl_default":
+			defaultApplied = true
+		}
+	}
+	if pol.perms && e.Mode != nil {
+		// An item given the backup's own permissions gets exactly those: any
+		// access list it inherited from the folder it was made in is removed,
+		// or setting the group bits below would open its entries.
+		if !aclApplied {
+			if err := removeXattr(f, "system.posix_acl_access"); err != nil {
+				return 0, false, fmt.Errorf("remove an inherited access list: %w", err)
+			}
+		}
+		if e.Kind == kindDir && !defaultApplied {
+			if err := removeXattr(f, "system.posix_acl_default"); err != nil {
+				return 0, false, fmt.Errorf("remove an inherited default access list: %w", err)
+			}
+		}
+		m := fileMode(e, pol, aclApplied)
+		if err := f.Chmod(m); err != nil {
+			return 0, false, fmt.Errorf("set the permissions: %w", err)
+		}
+		return m, true, nil
+	}
+	return 0, false, nil
+}
+
+func applyCapability(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) {
+	val, ok := e.Xattrs["security.capability"]
+	if !ok || attrClass("security.capability") != attrSystem {
+		return
+	}
+	if !pol.system {
+		res.WithheldAttrs++
+	} else if setXattr(f, "security.capability", val) != nil {
+		res.SkippedAttrs++
+	}
+}
+
+// restorePlan is every path a restore makes, and its kind.
+type restorePlan struct {
+	kinds        map[string]string
+	dirs         []string // parents first
+	links        []string
+	skippedLinks int
+}
+
+// planRestore lists every path the restore makes. keepLinks is false on
+// Windows, where links are skipped: they are counted and left out of the plan,
+// so a file already at a link's name does not stop the restore.
+func planRestore(files []restoreFile, meta map[string]metaEntry, keepLinks bool) (*restorePlan, error) {
+	p := &restorePlan{kinds: map[string]string{}}
+	for _, f := range files {
+		if _, dup := p.kinds[f.rel]; dup {
+			return nil, fmt.Errorf("%q is in the backup twice", f.rel)
+		}
+		p.kinds[f.rel] = kindFile
+	}
+	for _, e := range meta {
+		switch e.Kind {
+		case kindDir, kindLink:
+			if e.Kind == kindLink && !keepLinks {
+				p.skippedLinks++
+				continue
+			}
+			if k, ok := p.kinds[e.Path]; ok {
+				return nil, fmt.Errorf("%q is in the backup as both a %s and a %s", e.Path, kindName(k), kindName(e.Kind))
+			}
+			p.kinds[e.Path] = e.Kind
+		}
+	}
+	// Every folder that holds something is made, and must not be a file or a
+	// link in the backup: a link that holds another item would let a later
+	// write go wherever the link points.
+	for name := range p.kinds {
+		for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
+			switch k := p.kinds[dir]; k {
+			case "":
+				p.kinds[dir] = kindDir
+			case kindDir:
+			default:
+				return nil, fmt.Errorf("%q is a %s in the backup but holds %q", dir, kindName(k), name)
+			}
+		}
+	}
+	var dirs []string
+	for name, k := range p.kinds {
+		switch k {
+		case kindDir:
+			dirs = append(dirs, name)
+		case kindLink:
+			p.links = append(p.links, name)
+		}
+	}
+	p.dirs = sortedByDepth(dirs)
+	sort.Strings(p.links)
+	return p, nil
+}
+
+func kindName(k string) string {
+	switch k {
+	case kindDir:
+		return "folder"
+	case kindLink:
+		return "symbolic link"
+	}
+	return "file"
+}
+
+// caseInsensitive reports whether dest's file system treats names that differ
+// only in case as the same name (macOS and Windows by default).
+func caseInsensitive(root *os.Root) bool { return folderFoldsCase(root, ".") }
+
+// folderFoldsCase reports whether names in dir (inside root) that differ only
+// in case are one name. Case can be ignored per folder (Linux casefold), and
+// a new folder takes the setting of the one it is made in, so a folder the
+// restore has yet to make is probed through its nearest existing parent.
+func folderFoldsCase(root *os.Root, dir string) bool {
+	for {
+		if fi, err := root.Lstat(filepath.FromSlash(dir)); err == nil && fi.IsDir() {
+			break
+		}
+		if dir == "." {
+			return false
+		}
+		dir = path.Dir(dir)
+	}
+	var b [6]byte
+	rand.Read(b[:])
+	name := filepath.Join(filepath.FromSlash(dir), ".ebs-case-"+hex.EncodeToString(b[:]))
+	f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return false
+	}
+	f.Close()
+	defer root.Remove(name)
+	_, err = root.Lstat(filepath.Join(filepath.Dir(name), strings.ToUpper(filepath.Base(name))))
+	return err == nil
+}
+
+// checkCollisions refuses, before anything is written, a backup holding two
+// names in one folder that the destination folder treats as the same, so
+// neither replaces or merges into the other. Only folders that would receive
+// such a pair are probed.
+func checkCollisions(root *os.Root, p *restorePlan) error {
+	names := make([]string, 0, len(p.kinds))
+	for name := range p.kinds {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	first := map[string]string{}
+	probed := map[string]bool{}
+	for _, name := range names {
+		dir := path.Dir(name)
+		key := dir + "\x00" + foldName(path.Base(name))
+		prev, dup := first[key]
+		if !dup {
+			first[key] = name
+			continue
+		}
+		folds, ok := probed[dir]
+		if !ok {
+			folds = folderFoldsCase(root, dir)
+			probed[dir] = folds
+		}
+		if folds {
+			return fmt.Errorf("refusing to restore: %q and %q are the same name in that folder on this file system; restore onto one that tells them apart", prev, name)
+		}
+	}
+	return nil
+}
+
+// precheck looks at everything the restore would make before anything is
+// written. A folder where the backup has a file or link, or the reverse, is
+// refused even with overwrite (a folder is never removed); anything else
+// already there is refused unless overwrite.
+func precheck(root *os.Root, p *restorePlan, dest string, overwrite bool) error {
+	names := make([]string, 0, len(p.kinds))
+	for name := range p.kinds {
+		names = append(names, name)
+	}
+	names = sortedByDepth(names)
+	var existing []string
+	for _, name := range names {
+		fi, err := root.Lstat(filepath.FromSlash(name))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("refusing to restore %s: %w", name, err)
+		}
+		want := p.kinds[name]
+		switch {
+		case want == kindDir && fi.IsDir():
+		case want == kindDir:
+			return fmt.Errorf("refusing to restore: %s in %s is a file or link, and the backup has a folder there", name, dest)
+		case fi.IsDir():
+			return fmt.Errorf("refusing to restore: %s in %s is a folder, and the backup has a %s there", name, dest, kindName(want))
+		default:
+			existing = append(existing, name)
+		}
+	}
+	if len(existing) > 0 && !overwrite {
+		first := existing
+		if len(first) > 3 {
+			first = first[:3]
+		}
+		return fmt.Errorf("refusing to restore: %d item(s) already exist in %s (%s); restore into an empty folder, or pass -overwrite to replace them",
+			len(existing), dest, strings.Join(first, ", "))
+	}
+	return nil
+}
+
+// makeFolders makes each missing folder, parents first, and returns those it
+// made: private when the backup kept its permissions (they are applied last),
+// 0755 otherwise, so the umask and any default ACL apply as they always did.
+func makeFolders(root *os.Root, dirs []string, kept func(string) bool, res *RestoreResult) ([]string, error) {
+	var created []string
+	for _, d := range dirs {
+		perm := os.FileMode(0o755)
+		if kept(d) {
+			perm = 0o700
+		}
+		name := filepath.FromSlash(d)
+		err := root.Mkdir(name, perm)
+		if err == nil {
+			created = append(created, d)
+			res.note(root, name)
+			continue
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return created, err
+		}
+		// Two folders in the backup that this file system sees as one (a
+		// case-insensitive folder) would merge: refused.
+		if res.clashes(root, name) {
+			return created, fmt.Errorf("%s: %w", d, errSameName)
+		}
+		if fi, lerr := root.Lstat(filepath.FromSlash(d)); lerr != nil || !fi.IsDir() {
+			return created, fmt.Errorf("%s changed while the restore ran", d)
+		}
+	}
+	return created, nil
+}
+
+// finishFolders gives the folders this restore made their kept permissions,
+// owner, attributes and times, deepest first. Folders that were already there
+// are left exactly as they are.
+func finishFolders(root *os.Root, created []string, meta map[string]metaEntry, pol metaPolicy, res *RestoreResult) error {
+	var firstErr error
+	keep := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for i := len(created) - 1; i >= 0; i-- {
+		d := created[i]
+		e, has := meta[d]
+		has = has && e.Kind == kindDir
+		f, err := root.Open(filepath.FromSlash(d))
+		if err != nil {
+			keep(fmt.Errorf("%s: %w", d, err))
+			continue
+		}
+		if fi, serr := f.Stat(); serr != nil || !fi.IsDir() {
+			f.Close()
+			keep(fmt.Errorf("%s changed while the restore ran", d))
+			continue
+		}
+		if has {
+			_, _, err := applyMeta(f, e, pol, res)
+			keep(wrap(d, err))
+		}
+		f.Close()
+		if has && e.MTime != 0 {
+			t := time.Unix(0, e.MTime)
+			keep(wrap(d, root.Chtimes(filepath.FromSlash(d), t, t)))
+		}
+	}
+	return firstErr
+}
+
+func wrap(name string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", name, err)
+}
+
+// writeRestoredFile assembles one file from its chunks into a hidden temporary
+// file beside it and puts it in place only once every chunk has arrived and
+// the data is on disk, so a restore that stops part-way leaves no half-written
+// file, and with overwrite the old file stays whole until the new one is
+// complete. When the backup kept the file's permissions, the temporary file is
+// created private and given its owner, attributes and permissions before any
+// data is written, so the contents are never more open than the original's.
+//
+// With overwrite, a file whose permissions the backup did not keep (a backup
+// made before v0.2.0, from Windows, or with -ignore-permissions) is written into
+// the existing file, as restores always did, so it keeps the permissions and
+// access list it has; a restore that stops part-way can leave it partly
+// written.
+//
+// Without overwrite the file is published with a hard link, which fails if
+// anything appeared at its name since the check before the restore.
+func writeRestoredFile(root *os.Root, rel string, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error), me *metaEntry, pol metaPolicy, overwrite bool, res *RestoreResult) (int64, error) {
+	name := filepath.FromSlash(rel)
+	kept := me != nil && me.Mode != nil && pol.perms
+	if overwrite && !kept {
+		if fi, err := root.Lstat(name); err == nil && fi.Mode().IsRegular() {
+			return writeInPlace(root, name, entries, fetch, me, pol, res)
+		}
+	}
+	perm := os.FileMode(0o666) // as os.Create: umask and default ACLs apply
+	if kept {
+		perm = 0o600
+	}
+	tmp, f, err := createRestoreTemp(root, path.Dir(rel), perm)
 	if err != nil {
 		return 0, err
 	}
 	done := false
 	defer func() {
 		if !done {
-			tmp.Close()
-			os.Remove(tmp.Name())
+			f.Close()
+			root.Remove(tmp)
 		}
 	}()
-	written, err := writeChunks(tmp, entries, fetch)
+	var mode os.FileMode
+	modeSet := false
+	if me != nil {
+		if mode, modeSet, err = applyMeta(f, *me, pol, res); err != nil {
+			return 0, err
+		}
+	}
+	written, err := writeChunks(f, entries, fetch)
 	if err != nil {
 		return 0, err
 	}
-	if err := tmp.Sync(); err != nil {
+	if me != nil {
+		// A write by a process without CAP_FSETID clears setuid and setgid:
+		// they are set again now the data is in.
+		if modeSet && mode&(os.ModeSetuid|os.ModeSetgid) != 0 {
+			if err := f.Chmod(mode); err != nil {
+				return 0, fmt.Errorf("set the permissions: %w", err)
+			}
+		}
+		applyCapability(f, *me, pol, res)
+	}
+	if err := f.Sync(); err != nil {
 		return 0, err
 	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmp.Name())
-		done = true
+	if err := f.Close(); err != nil {
 		return 0, err
 	}
-	if err := os.Rename(tmp.Name(), outPath); err != nil {
-		os.Remove(tmp.Name())
-		done = true
+	// The time goes on before the file is published, so a failure here leaves
+	// whatever was at the name untouched.
+	if me != nil && me.MTime != 0 {
+		t := time.Unix(0, me.MTime)
+		if err := root.Chtimes(tmp, t, t); err != nil {
+			return 0, fmt.Errorf("set its time: %w", err)
+		}
+	}
+	if err := publish(root, tmp, name, overwrite, res); err != nil {
 		return 0, err
 	}
 	done = true
 	return written, nil
 }
 
-// writeInPlace writes over an existing file the way the agent always has.
-func writeInPlace(outPath string, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error)) (int64, error) {
-	out, err := os.Create(outPath)
+// writeInPlace writes over an existing file the way restores always did: it is
+// opened (never through a link) and truncated, so it keeps its permissions,
+// owner and access list.
+func writeInPlace(root *os.Root, name string, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error), me *metaEntry, pol metaPolicy, res *RestoreResult) (int64, error) {
+	if res.clashes(root, name) {
+		return 0, errSameName
+	}
+	// Opened without truncating, so a refusal below leaves it untouched.
+	f, err := root.OpenFile(name, os.O_WRONLY|noFollow, 0)
 	if err != nil {
 		return 0, err
 	}
-	written, err := writeChunks(out, entries, fetch)
-	if cerr := out.Close(); err == nil {
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return 0, fmt.Errorf("it changed while the restore ran")
+	}
+	// Writing into a file with other names would change it under those
+	// names too, which may be outside the restore folder.
+	n, err := linkCount(f)
+	if err != nil {
+		f.Close()
+		return 0, fmt.Errorf("could not tell whether it has other names: %w", err)
+	}
+	if n > 1 {
+		f.Close()
+		return 0, fmt.Errorf("it has %d names (hard links), so writing into it would change the others too; remove it or restore into an empty folder", n)
+	}
+	if err := f.Truncate(0); err != nil {
+		f.Close()
+		return 0, err
+	}
+	if me != nil {
+		if _, _, err := applyMeta(f, *me, pol, res); err != nil {
+			f.Close()
+			return 0, err
+		}
+	}
+	written, err := writeChunks(f, entries, fetch)
+	if err == nil && me != nil {
+		applyCapability(f, *me, pol, res)
+	}
+	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
-	return written, err
+	if err != nil {
+		return written, err
+	}
+	if me != nil && me.MTime != 0 {
+		t := time.Unix(0, me.MTime)
+		if err := root.Chtimes(name, t, t); err != nil {
+			return written, fmt.Errorf("set its time: %w", err)
+		}
+	}
+	res.note(root, name)
+	return written, nil
+}
+
+var errSameName = errors.New("another name in the backup is the same name in this folder on this file system; restore onto one that tells them apart")
+
+// publish puts a finished temporary file at name. Without overwrite it never
+// replaces anything: it uses a hard link, and a file system without them is
+// refused rather than risk replacing a file that appears meanwhile.
+func publish(root *os.Root, tmp, name string, overwrite bool, res *RestoreResult) error {
+	if overwrite {
+		if res.clashes(root, name) {
+			return errSameName
+		}
+		if err := root.Rename(tmp, name); err != nil {
+			return err
+		}
+		res.note(root, name)
+		return nil
+	}
+	err := root.Link(tmp, name)
+	switch {
+	case err == nil:
+		res.note(root, name)
+		return root.Remove(tmp)
+	case errors.Is(err, fs.ErrExist):
+		return fmt.Errorf("something appeared at this name while the restore ran, and was left as it is")
+	default:
+		return fmt.Errorf("this file system cannot add a file without a chance of replacing one (%v); restore into an empty folder and pass -overwrite", err)
+	}
+}
+
+// restoreLink makes a symbolic link with the target the backup kept, written
+// as text and never followed. With overwrite, whatever is at its name (never a
+// folder; precheck refuses that) is replaced in one rename.
+func restoreLink(root *os.Root, e metaEntry, pol metaPolicy, overwrite bool, res *RestoreResult) error {
+	name := filepath.FromSlash(e.Path)
+	if overwrite && res.clashes(root, name) {
+		return errSameName
+	}
+	if !overwrite {
+		if err := root.Symlink(e.Target, name); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				return fmt.Errorf("something appeared at this name while the restore ran, and was left as it is")
+			}
+			return err
+		}
+	} else {
+		var b [8]byte
+		rand.Read(b[:])
+		tmp := filepath.Join(filepath.Dir(name), ".ebs-restore-"+hex.EncodeToString(b[:]))
+		if err := root.Symlink(e.Target, tmp); err != nil {
+			return err
+		}
+		if err := root.Rename(tmp, name); err != nil {
+			root.Remove(tmp)
+			return err
+		}
+	}
+	if pol.owner && e.UID != nil && e.GID != nil {
+		if err := root.Lchown(name, *e.UID, *e.GID); err != nil {
+			return fmt.Errorf("set the owner: %w", err)
+		}
+	}
+	if e.MTime != 0 {
+		if err := setLinkTime(root, name, time.Unix(0, e.MTime)); err != nil {
+			return fmt.Errorf("set its time: %w", err)
+		}
+	}
+	res.note(root, name)
+	return nil
 }
 
 func writeChunks(w io.Writer, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error)) (int64, error) {
@@ -288,22 +1035,49 @@ func writeChunks(w io.Writer, entries []chunkfmt.DynamicEntry, fetch func(digest
 	return written, nil
 }
 
-// createRestoreTemp makes a new, uniquely named hidden file in dir, with the
-// mode os.Create gives (0666 before the umask and the folder's default ACL).
-// The name is short and fixed: the restored file's own name can already be
-// near the 255-byte limit.
-func createRestoreTemp(dir string) (*os.File, error) {
+// createRestoreTemp makes a new, uniquely named hidden file in dir. The name
+// is short and fixed: the restored file's own name can already be near the
+// 255-byte limit.
+func createRestoreTemp(root *os.Root, dir string, perm os.FileMode) (string, *os.File, error) {
 	for i := 0; i < 100; i++ {
 		var b [8]byte
 		if _, err := rand.Read(b[:]); err != nil {
-			return nil, err
+			return "", nil, err
 		}
-		name := filepath.Join(dir, ".ebs-restore-"+hex.EncodeToString(b[:]))
-		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
+		name := filepath.Join(filepath.FromSlash(dir), ".ebs-restore-"+hex.EncodeToString(b[:]))
+		f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
 		if errors.Is(err, fs.ErrExist) {
 			continue
 		}
-		return f, err
+		return name, f, err
 	}
-	return nil, fmt.Errorf("could not create a temporary file in %s", dir)
+	return "", nil, fmt.Errorf("could not create a temporary file in %s", dir)
+}
+
+// foldName is a name as any case-insensitive file system compares it: upper
+// case first (as NTFS and APFS compare, which joins I and dotless ı), then
+// full Unicode case folding (as Linux casefold folders compare, which joins ß
+// and ss, and Σ, σ and ς), on the normalized name. A pair this joins that a
+// particular file system keeps apart is refused only where the folder ignores
+// case, which is the safe side.
+func foldName(s string) string {
+	return norm.NFC.String(cases.Fold().String(strings.ToUpper(norm.NFC.String(s))))
+}
+
+// canLink reports whether dest's file system can add a name with a hard link,
+// which a restore without -overwrite needs to never replace anything.
+func canLink(root *os.Root) error {
+	var b [6]byte
+	rand.Read(b[:])
+	a := ".ebs-link-" + hex.EncodeToString(b[:])
+	f, err := root.OpenFile(a, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	f.Close()
+	defer root.Remove(a)
+	if err := root.Link(a, a+"-2"); err != nil {
+		return err
+	}
+	return root.Remove(a + "-2")
 }

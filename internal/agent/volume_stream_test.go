@@ -3,6 +3,7 @@ package agent
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -31,8 +32,9 @@ func tarOf(t *testing.T, entries ...*tar.Header) *bytes.Buffer {
 }
 
 // A volume read through Docker arrives as `docker cp`'s tar stream: every
-// regular file is backed up under volume/<name>/, folders are walked, and a
-// link is counted as skipped, the same as when the folder is read directly.
+// regular file is backed up under volume/<name>/, and folders and links are
+// recorded with their permissions, owners and times, the same as when the
+// folder is read directly.
 func TestEachTarFileBacksUpRegularFilesAndCountsTheRest(t *testing.T) {
 	stream := tarOf(t,
 		&tar.Header{Name: "./", Typeflag: tar.TypeDir, Mode: 0o755},
@@ -42,7 +44,8 @@ func TestEachTarFileBacksUpRegularFilesAndCountsTheRest(t *testing.T) {
 		&tar.Header{Name: "./latest", Typeflag: tar.TypeSymlink, Linkname: "db.bin"},
 	)
 	got := map[string]int{}
-	files, skipped, err := eachTarFile(stream, "volume/data/", func(rel string, r io.Reader, linkTo string) error {
+	rec := &metaRecorder{}
+	files, skipped, err := eachTarFile(stream, "volume/data/", rec, func(rel string, r io.Reader, linkTo string) error {
 		b, err := io.ReadAll(r)
 		got[rel] = len(b)
 		return err
@@ -50,18 +53,29 @@ func TestEachTarFileBacksUpRegularFilesAndCountsTheRest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if files != 2 || skipped != 1 {
-		t.Fatalf("files=%d skipped=%d, want 2 and 1", files, skipped)
+	if files != 2 || skipped != 0 {
+		t.Fatalf("files=%d skipped=%d, want 2 and 0", files, skipped)
 	}
 	if got["volume/data/db.bin"] != 5000 || got["volume/data/conf/app.yml"] != 12 {
 		t.Fatalf("got %v", got)
+	}
+	kinds := map[string]string{}
+	for _, e := range rec.entries {
+		kinds[e.Path] = e.Kind
+	}
+	want := map[string]string{"volume/data": kindDir, "volume/data/conf": kindDir, "volume/data/latest": kindLink,
+		"volume/data/db.bin": kindFile, "volume/data/conf/app.yml": kindFile}
+	for p, k := range want {
+		if kinds[p] != k {
+			t.Errorf("%s recorded as %q, want %q (all: %v)", p, kinds[p], k, kinds)
+		}
 	}
 }
 
 // A name in the stream that climbs out of the volume is refused, not stored.
 func TestEachTarFileRefusesAnUnsafeName(t *testing.T) {
 	stream := tarOf(t, &tar.Header{Name: "../../etc/passwd", Typeflag: tar.TypeReg, Size: 1, Mode: 0o644})
-	_, _, err := eachTarFile(stream, "volume/data/", func(string, io.Reader, string) error {
+	_, _, err := eachTarFile(stream, "volume/data/", nil, func(string, io.Reader, string) error {
 		t.Fatal("an unsafe name must never reach the backup")
 		return nil
 	})
@@ -70,9 +84,9 @@ func TestEachTarFileRefusesAnUnsafeName(t *testing.T) {
 	}
 }
 
-// What a run skips is counted so the agent can say so: a symlink inside the
-// folder used to vanish from the backup without a word.
-func TestCollectSourcesCountsSkippedLinks(t *testing.T) {
+// A symlink inside a backed-up folder is kept as a link with its target, no
+// longer dropped.
+func TestCollectSourcesKeepsLinks(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("creating a symlink needs extra rights on Windows")
 	}
@@ -87,12 +101,18 @@ func TestCollectSourcesCountsSkippedLinks(t *testing.T) {
 	if err := os.Symlink("notes.txt", filepath.Join(src, "link-to-notes")); err != nil {
 		t.Fatal(err)
 	}
-	files, skipped, err := collectSources(resolveSources([]string{src}))
+	rec := &metaRecorder{}
+	files, skipped, err := collectSources(resolveSources([]string{src}), rec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 1 || skipped != 1 {
-		t.Fatalf("files=%d skipped=%d, want 1 and 1", len(files), skipped)
+	if len(files) != 1 || skipped != 0 || rec.links != 1 || rec.dirs != 1 {
+		t.Fatalf("files=%d skipped=%d links=%d dirs=%d, want 1, 0, 1, 1", len(files), skipped, rec.links, rec.dirs)
+	}
+	for _, e := range rec.entries {
+		if e.Kind == kindLink && (e.Path != "src/link-to-notes" || e.Target != "notes.txt") {
+			t.Fatalf("link recorded as %+v", e)
+		}
 	}
 }
 
@@ -105,7 +125,7 @@ func TestEachTarFileHandsOverHardLinks(t *testing.T) {
 		&tar.Header{Name: "./b.db", Typeflag: tar.TypeLink, Linkname: "./a.db"},
 	)
 	links := map[string]string{}
-	files, skipped, err := eachTarFile(stream, "volume/data/", func(rel string, r io.Reader, linkTo string) error {
+	files, skipped, err := eachTarFile(stream, "volume/data/", nil, func(rel string, r io.Reader, linkTo string) error {
 		links[rel] = linkTo
 		return nil
 	})
@@ -117,21 +137,70 @@ func TestEachTarFileHandsOverHardLinks(t *testing.T) {
 	}
 }
 
-// Docker links a hard-linked symlink's second name to its first; the first is
-// skipped, so the second is skipped too instead of failing the whole backup.
-func TestEachTarFileSkipsHardLinksToSkippedEntries(t *testing.T) {
+// Docker links a hard-linked symlink's second name to its first. Both names
+// are kept as symbolic links with the same target; a hard link to a skipped
+// device is skipped too, instead of failing the whole backup.
+func TestEachTarFileKeepsHardLinkedSymlinks(t *testing.T) {
 	stream := tarOf(t,
 		&tar.Header{Name: "./data.bin", Typeflag: tar.TypeReg, Size: 4, Mode: 0o644},
 		&tar.Header{Name: "./current", Typeflag: tar.TypeSymlink, Linkname: "data.bin"},
 		&tar.Header{Name: "./current-too", Typeflag: tar.TypeLink, Linkname: "./current"},
+		&tar.Header{Name: "./pipe", Typeflag: tar.TypeFifo},
+		&tar.Header{Name: "./pipe-too", Typeflag: tar.TypeLink, Linkname: "./pipe"},
 	)
-	files, skipped, err := eachTarFile(stream, "volume/data/", func(rel string, r io.Reader, linkTo string) error {
+	rec := &metaRecorder{}
+	files, skipped, err := eachTarFile(stream, "volume/data/", rec, func(rel string, r io.Reader, linkTo string) error {
 		if linkTo != "" {
 			t.Fatalf("%s reached the backup as a link to %s", rel, linkTo)
 		}
 		return nil
 	})
-	if err != nil || files != 1 || skipped != 2 {
-		t.Fatalf("files=%d skipped=%d err=%v, want 1, 2, nil", files, skipped, err)
+	if err != nil || files != 1 || skipped != 2 || rec.links != 2 {
+		t.Fatalf("files=%d skipped=%d links=%d err=%v, want 1, 2, 2, nil", files, skipped, rec.links, err)
+	}
+	for _, e := range rec.entries {
+		if e.Kind == kindLink && e.Target != "data.bin" {
+			t.Fatalf("%s points at %q, want data.bin", e.Path, e.Target)
+		}
+	}
+}
+
+// A file found by the walk and then swapped for a link to a file outside the
+// folder is skipped, never read through: a backup run as root must not copy a
+// file it was not asked to.
+func TestOpenSourceFileRefusesALinkSwappedIn(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix symlinks")
+	}
+	src := t.TempDir()
+	secret := filepath.Join(t.TempDir(), "shadow")
+	if err := os.WriteFile(secret, []byte("root only"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(src, "notes.txt")
+	if err := os.WriteFile(f, []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	files, _, err := collectSources(resolveSources([]string{src}), nil)
+	if err != nil || len(files) != 1 {
+		t.Fatal(files, err)
+	}
+	os.Remove(f)
+	if err := os.Symlink(secret, f); err != nil {
+		t.Fatal(err)
+	}
+	roots := map[string]*os.Root{}
+	defer func() {
+		for _, r := range roots {
+			r.Close()
+		}
+	}()
+	fh, err := openSourceFile(files[0], passthrough{}, roots)
+	if err == nil {
+		fh.Close()
+		t.Fatal("the backup opened a link swapped in after the walk")
+	}
+	if !errors.Is(err, errNotAFile) {
+		t.Fatalf("err = %v, want errNotAFile", err)
 	}
 }

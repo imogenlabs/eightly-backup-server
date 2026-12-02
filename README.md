@@ -78,10 +78,10 @@ EBS_AGENT_TOKEN="$(cat "$HOME/.ebs-agent.token")" ebs-agent backup -server your-
 
 ```bash
 EBS_AGENT_TOKEN="$(cat "$HOME/.ebs-agent.token")" ebs-agent restore -server your-server -port 8007 \
-  -datastore main -id "$(hostname)" -dest "$HOME/restore"
+  -datastore main -id "$(hostname)" -keyfile recovery-key.txt -dest "$HOME/restore"
 ```
 
-Files come back in a folder named after the one they were backed up from (`~/restore/Documents/...`). Run all three commands as the same user: the agent remembers the server's certificate per user.
+Files come back in a folder named after the one they were backed up from (`~/restore/Documents/...`), with their folders, links, permissions and times. `recovery-key.txt` is the datastore's recovery key, from **Download recovery key** on the datastore's page; without it owners, setuid bits and access lists are left off. A restore never writes over what is already there unless you pass `-overwrite`. Run all three commands as the same user: the agent remembers the server's certificate per user.
 
 ## Install
 

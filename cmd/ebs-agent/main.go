@@ -54,6 +54,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	out := fs.String("out", "", "file to write the issued API token to (enroll mode)")
 	keyfile := fs.String("keyfile", "", "the datastore's recovery key file, or its raw key file (restore: verifies the manifest signature)")
 	snapshot := fs.Bool("snapshot", false, "take a point-in-time snapshot (VSS on Windows)")
+	overwrite := fs.Bool("overwrite", false, "restore: replace files and links already in -dest (folders are never replaced)")
+	ignoreACLs := fs.Bool("ignore-acls", false, "restore: do not restore access lists")
+	ignoreXattrs := fs.Bool("ignore-xattrs", false, "restore: do not restore extended attributes")
+	ignoreOwnership := fs.Bool("ignore-ownership", false, "restore: do not restore owners")
+	ignorePermissions := fs.Bool("ignore-permissions", false, "restore: do not restore permissions")
 	var volumes stringList
 	fs.Var(&volumes, "volume", "docker volume to back up (repeatable)")
 	reordered, err := interspersedArgs(fs, args[1:])
@@ -89,6 +94,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Host: *server, Port: *port, Token: *token, Fingerprint: *fingerprint, AllowPrivate: true,
 		Datastore: *datastore, BackupID: *id, Volumes: volumes, Snapshot: *snapshot,
 		PreHooks: splitHooks(*pre), PostHooks: splitHooks(*post),
+		Overwrite: *overwrite, IgnoreACLs: *ignoreACLs, IgnoreXattrs: *ignoreXattrs,
+		IgnoreOwnership: *ignoreOwnership, IgnorePermissions: *ignorePermissions,
 	}
 	logln := func(s string) { fmt.Fprintln(stderr, s) }
 
@@ -124,7 +131,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "restore failed: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "OK: restored %d files, %d bytes to %s\n", res.Files, res.BytesWritten, *dest)
+		fmt.Fprintf(stdout, "OK: restored %d files, %d links, %d folders, %d bytes to %s\n", res.Files, res.Links, res.Folders, res.BytesWritten, *dest)
 	case "enroll":
 		apiTok, err := agent.Enroll(cfg)
 		if err != nil {
@@ -219,10 +226,13 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, `usage:
   ebs-agent enroll  -server HOST -port 8007 [-fingerprint SHA256] -token TOKEN -out /etc/ebs-agent.token
   ebs-agent backup  -server HOST -port 8007 -token TOKEN -datastore main /etc /home --volume myapp_db
-  ebs-agent restore -server HOST -port 8007 -token TOKEN -datastore main -dest /restore
+  ebs-agent restore -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt -dest /restore
   ebs-agent version
 
 The default port is 443. Use -port 8007 when connecting directly to a backup server.
+A restore never writes over what is already in -dest unless you pass -overwrite.
+Owners, setuid bits and access lists are restored only with -keyfile (the
+datastore's recovery key), which proves the backup is genuine.
 --version also prints the version. Use -- before paths that start with a dash.`)
 }
 

@@ -302,7 +302,8 @@ func TestRestore_AcceptsSignedManifest(t *testing.T) {
 	mfName := "etc__config.didx"
 	payload := []byte("signed-and-safe")
 	didx, chunks := oneChunkDidx(t, payload)
-	m := &chunkfmt.Manifest{Files: []chunkfmt.ManifestFile{{Filename: mfName}}}
+	sum := sha256.Sum256(didx)
+	m := &chunkfmt.Manifest{Files: []chunkfmt.ManifestFile{{Filename: mfName, CSum: hexDigest(sum)}}}
 	key := signedManifest(t, m)
 	s := &restoreServer{
 		manifest: m,
