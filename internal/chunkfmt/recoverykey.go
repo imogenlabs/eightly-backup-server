@@ -77,5 +77,17 @@ func InstallMasterKey(datastorePath string, mk MasterKey) error {
 	case !os.IsNotExist(err):
 		return err
 	}
-	return writeKeyFile(filepath.Join(datastorePath, KeyFile), mk[:])
+	err = writeKeyFile(filepath.Join(datastorePath, KeyFile), mk[:])
+	if errors.Is(err, errKeyExists) {
+		// Made meanwhile: accepted only if it is the same key.
+		have, lerr := LoadMasterKey(datastorePath)
+		if lerr != nil {
+			return lerr
+		}
+		if !EqualKeys(have, mk) {
+			return ErrKeyMismatch
+		}
+		return nil
+	}
+	return err
 }

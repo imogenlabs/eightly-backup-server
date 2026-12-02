@@ -65,7 +65,10 @@ func NewClient(host string, port int, token, pinned string, rateBytesPerSec int6
 		return nil
 	})
 	c.http = &http.Client{
-		Timeout: 2 * time.Hour, // a full sync can be long; per-call context is not threaded here
+		// A remote that redirects is refused rather than followed: a redirect
+		// could send backup contents to another host or over plain HTTP.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout:       2 * time.Hour, // a full sync can be long; per-call context is not threaded here
 		Transport: &http.Transport{
 			TLSClientConfig:       tlsCfg,
 			ResponseHeaderTimeout: 60 * time.Second,
@@ -76,7 +79,8 @@ func NewClient(host string, port int, token, pinned string, rateBytesPerSec int6
 }
 
 // RepairSource adapts the client to backup.RepairSource for self-healing verify:
-// it fetches a chunk's raw bytes from remoteDatastore on the remote.
+// it fetches a chunk's plain contents from remoteDatastore on the remote (the
+// remote checks them against the digest; verify checks them again).
 func (c *Client) RepairSource(remoteDatastore string) bkp.RepairSource {
 	return &repairSource{client: c, ds: remoteDatastore}
 }
@@ -87,7 +91,7 @@ type repairSource struct {
 }
 
 func (r *repairSource) FetchChunk(digest string) ([]byte, error) {
-	return r.client.GetChunkRaw(r.ds, digest)
+	return r.client.GetChunk(r.ds, digest)
 }
 
 // throttle wraps a response body with the run-wide bandwidth limiter when one
@@ -187,7 +191,26 @@ func (c *Client) GetFile(datastore, typ, id, ts, filename string) ([]byte, error
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(c.throttle(resp.Body))
+	return readCapped(c.throttle(resp.Body), maxFileBytes)
+}
+
+// Caps on what a remote may send: the largest index or blob a backup stores,
+// and the largest chunk.
+const (
+	maxFileBytes  = 128 << 20
+	maxChunkBytes = chunkfmt.MaxDecompressedChunkSize
+)
+
+// readCapped reads r to the end, failing if it holds more than limit bytes.
+func readCapped(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("the remote sent more than %d bytes", limit)
+	}
+	return data, nil
 }
 
 // GetChunk downloads a chunk by digest. The reader returns decompressed
@@ -199,7 +222,7 @@ func (c *Client) GetChunk(datastore, digest string) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(c.throttle(resp.Body))
+	return readCapped(c.throttle(resp.Body), maxChunkBytes)
 }
 
 // --- push: upload to a remote via its backup/session API ---
@@ -348,16 +371,4 @@ func (c *Client) CancelSession(sessionID string) error {
 	}
 	resp.Body.Close()
 	return nil
-}
-
-// GetChunkRaw downloads a chunk's on-disk bytes verbatim (raw=1), used to copy
-// encrypted chunks intact since they can't be decompressed.
-func (c *Client) GetChunkRaw(datastore, digest string) ([]byte, error) {
-	p := fmt.Sprintf("/api/reader/%s/chunk/%s?raw=1", url.PathEscape(datastore), url.PathEscape(digest))
-	resp, err := c.get(p)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	return io.ReadAll(c.throttle(resp.Body))
 }

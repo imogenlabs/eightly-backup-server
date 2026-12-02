@@ -130,6 +130,13 @@ func removeSnapshot(datastorePath, dir string) (moved bool, err error) {
 	return false, os.RemoveAll(dir)
 }
 
+// RemoveSnapshot deletes a backup folder in one step, as prune does: it is
+// moved out of the backup tree, then deleted.
+func RemoveSnapshot(datastorePath, dir string) error {
+	_, err := removeSnapshot(datastorePath, dir)
+	return err
+}
+
 // clearRemoving deletes what an earlier prune could not finish deleting, and
 // reports what still cannot be.
 func clearRemoving(datastorePath string) []PruneError {

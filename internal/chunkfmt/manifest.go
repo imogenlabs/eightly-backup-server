@@ -153,13 +153,15 @@ func BuildManifest(snapDir string, backupType, backupID string, backupTime time.
 		if e.IsDir() || e.Name() == "index.json" {
 			continue
 		}
+		// A file that cannot be read fails the manifest: dropping it would
+		// publish a signed, "complete" snapshot that lacks it.
 		info, err := e.Info()
 		if err != nil {
-			continue
+			return nil, err
 		}
 		data, err := os.ReadFile(filepath.Join(snapDir, e.Name()))
 		if err != nil {
-			continue
+			return nil, err
 		}
 		h := sha256.Sum256(data)
 		m.Files = append(m.Files, ManifestFile{

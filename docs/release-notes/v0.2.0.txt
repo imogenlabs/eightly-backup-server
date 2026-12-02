@@ -1,6 +1,8 @@
 - A restore no longer writes over files that are already there. Restore into an empty folder, or pass -overwrite to replace them.
 - Agent backups on Linux and macOS now keep folders, empty ones too, symbolic links, and each file's permissions, owner, modification time, extended attributes and Linux access lists, and a restore puts them back. Hard links come back as separate files; on Windows only folders and times are kept.
-- Pass the datastore's recovery key with -keyfile when you restore to bring back owners, setuid bits and access lists; without it the agent leaves them off and says so.
+- Pass the datastore's recovery key with -keyfile, and restore as root, to bring back owners, setuid bits and access lists; without either, the agent leaves those off and says which is missing.
 - A restore checks every piece it downloads, and never writes or changes anything outside the folder you restore into.
 - New restore options -ignore-acls, -ignore-xattrs, -ignore-ownership and -ignore-permissions leave those out.
+- A server that pulls backups from another server can now read them: before, an encrypted pull kept the other server's encryption, so the copy could not be restored or verified. The next pull replaces a copy made that way, as long as the other server still has that backup unchanged; any other copy is left as it is.
+- Verify now repairs a damaged piece of a backup from another server that uses its own key; before, that repair could not succeed.
 - Update the agent on every machine: an older agent restores new backups as before, with file contents only.

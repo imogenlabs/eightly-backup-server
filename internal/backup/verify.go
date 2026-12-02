@@ -36,9 +36,12 @@ type VerifyResult struct {
 // checking it.
 var beforeSnapshotVerify func(snapPath string)
 
-// RepairSource fetches a chunk's raw on-disk bytes from another copy (a remote
-// EBS or cloud), so verify can self-heal a missing/corrupt chunk instead of
-// letting it poison every backup that references it.
+// RepairSource fetches a chunk's plain contents from another copy (a second
+// Eight.ly Backup Server), so verify can self-heal a missing or corrupt chunk
+// instead of letting it poison every backup that references it. The contents
+// are checked against the digest and sealed with this datastore's own key: the
+// other copy's on-disk bytes are sealed with its key, which this one cannot
+// open (EBS-216).
 type RepairSource interface {
 	FetchChunk(digest string) ([]byte, error)
 }
@@ -112,10 +115,15 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 	if err != nil {
 		return nil, err
 	}
+	// keyed is decided with the load, once: a key created meanwhile by a
+	// backup is not the random one held here, and nothing may be sealed with
+	// that.
+	keyed := false
 	if chunkfmt.MasterKeyExists(datastorePath) {
 		if mk, err = chunkfmt.LoadMasterKey(datastorePath); err != nil {
 			return nil, fmt.Errorf("load datastore key: %w", err)
 		}
+		keyed = true
 	}
 	hmacKey := mk.HMACKey()
 	encStore := NewChunkStore(datastorePath)
@@ -177,7 +185,7 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 			beforeSnapshotVerify(snapPath)
 		}
 		one := &VerifyResult{}
-		verifySnapshot(snapPath, plainStore, encStore, hmacKey, one, verifiedChunks, repair)
+		verifySnapshot(snapPath, plainStore, encStore, keyed, hmacKey, one, verifiedChunks, repair)
 		if _, err := os.Stat(snapPath); errors.Is(err, fs.ErrNotExist) {
 			// Pruned while it was being read (prune removes a whole backup in
 			// one rename): what it reported is about a backup that no longer
@@ -210,7 +218,12 @@ func checkChunk(cs *ChunkStore, digest string, _ bool) error {
 	return cs.VerifyChunk(digest)
 }
 
-func verifySnapshot(snapPath string, plainStore, encStore *ChunkStore, hmacKey [32]byte, result *VerifyResult, verified map[string]bool, repair RepairSource) {
+// A chunk has one file, shared by every snapshot that uses it. With a key on
+// disk its canonical form is sealed with that key, which every reader here
+// uses; an older unencrypted snapshot also accepts that form, so a chunk once
+// re-sealed (by a pull or a repair) never flips back. Repairs always store the
+// canonical form.
+func verifySnapshot(snapPath string, plainStore, encStore *ChunkStore, keyed bool, hmacKey [32]byte, result *VerifyResult, verified map[string]bool, repair RepairSource) {
 	manifest, err := chunkfmt.ReadManifest(snapPath)
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("read manifest %s: %v", snapPath, err))
@@ -268,6 +281,9 @@ func verifySnapshot(snapPath string, plainStore, encStore *ChunkStore, hmacKey [
 			}
 			result.ChunksVerified++
 			cerr := checkChunk(cs, dig, encrypted)
+			if cerr != nil && !encrypted && keyed && checkChunk(encStore, dig, true) == nil {
+				cerr = nil
+			}
 			if cerr == nil {
 				result.ChunksOK++
 				verified[dig] = true
@@ -276,7 +292,11 @@ func verifySnapshot(snapPath string, plainStore, encStore *ChunkStore, hmacKey [
 			missing := os.IsNotExist(cerr)
 
 			// Self-heal: re-fetch the chunk's bytes from the repair source.
-			if repair != nil && tryRepair(cs, dig, encrypted, repair) {
+			repairCS, repairSealed := plainStore, false
+			if keyed {
+				repairCS, repairSealed = encStore, true
+			}
+			if repair != nil && tryRepair(repairCS, dig, repairSealed, repair) {
 				result.ChunksRepaired++
 				result.ChunksOK++
 				verified[dig] = true
@@ -301,17 +321,36 @@ func verifySnapshot(snapPath string, plainStore, encStore *ChunkStore, hmacKey [
 	}
 }
 
-// tryRepair fetches the chunk from the repair source and replaces the local
-// copy, returning true if the chunk is intact afterward. A corrupt local file
-// is removed first so PutChunkRaw actually overwrites it.
+// tryRepair fetches the chunk's plain contents from the repair source, checks
+// them against the digest, and stores them sealed with this datastore's key,
+// returning true if the chunk is intact afterward. The local copy is removed
+// only once good contents are in hand.
 func tryRepair(cs *ChunkStore, digest string, encrypted bool, repair RepairSource) bool {
 	data, err := repair.FetchChunk(digest)
 	if err != nil {
 		log.Printf("[verify] repair fetch %s failed: %v", digest[:12], err)
 		return false
 	}
-	_ = cs.DeleteChunk(digest) // ignore: may not exist (missing chunk)
-	if _, err := cs.PutChunkRaw(digest, data); err != nil {
+	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != digest {
+		log.Printf("[verify] repair source sent the wrong contents for %s", digest[:12])
+		return false
+	}
+	// A verify that began without a key repairs unsealed, and only while the
+	// datastore still has no key: a key made meanwhile means an unsealed copy
+	// is no longer the right form, and none can appear during the write.
+	if !encrypted && cs.encKey == nil {
+		var err error
+		if !chunkfmt.WithoutKey(cs.basePath, func() { err = cs.ReplaceChunk(digest, data) }) {
+			log.Printf("[verify] chunk %s left for the next verify: the datastore was given a key during this one", digest[:12])
+			return false
+		}
+		if err != nil {
+			log.Printf("[verify] repair store %s failed: %v", digest[:12], err)
+			return false
+		}
+		return checkChunk(cs, digest, encrypted) == nil
+	}
+	if err := cs.ReplaceChunk(digest, data); err != nil {
 		log.Printf("[verify] repair store %s failed: %v", digest[:12], err)
 		return false
 	}

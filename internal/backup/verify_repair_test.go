@@ -13,7 +13,7 @@ import (
 )
 
 type fakeRepair struct {
-	chunks map[string][]byte // digest -> raw on-disk (compressed) bytes
+	chunks map[string][]byte // digest -> the chunk's plain contents
 	fail   bool
 }
 
@@ -37,11 +37,8 @@ func setupRepairable(t *testing.T) (string, *ChunkStore, string, *fakeRepair) {
 	if err := cs.Init(); err != nil {
 		t.Fatal(err)
 	}
-	dHex, dRaw := writeChunk(t, cs, []byte("the one good chunk worth healing"))
-	raw, err := cs.GetChunkEncrypted(dHex) // on-disk (compressed) bytes
-	if err != nil {
-		t.Fatal(err)
-	}
+	plain := []byte("the one good chunk worth healing")
+	dHex, dRaw := writeChunk(t, cs, plain)
 
 	// A verifiable snapshot needs both the .fidx and a manifest (index.json)
 	// listing it — verify reads the manifest to know which files to check.
@@ -63,7 +60,7 @@ func setupRepairable(t *testing.T) (string, *ChunkStore, string, *fakeRepair) {
 		t.Fatal(err)
 	}
 	_ = dRaw
-	return ds, cs, dHex, &fakeRepair{chunks: map[string][]byte{dHex: raw}}
+	return ds, cs, dHex, &fakeRepair{chunks: map[string][]byte{dHex: plain}}
 }
 
 func TestVerifyRepairsMissingChunk(t *testing.T) {
@@ -127,5 +124,84 @@ func TestVerifyNoRepairSourceStillReports(t *testing.T) {
 	}
 	if res.ChunksMissing != 1 || res.ChunksRepaired != 0 || res.ChunksUnrepairable != 0 {
 		t.Fatalf("want 1 missing / 0 repaired / 0 unrepairable, got %+v", res)
+	}
+}
+
+// EBS-216: a repair source with its own key sends plain contents, which are
+// sealed with this datastore's key, so the repaired chunk opens here.
+func TestVerifyRepairSealsWithTheLocalKey(t *testing.T) {
+	ds := t.TempDir()
+	mk, err := chunkfmt.LoadOrCreateMasterKey(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewChunkStore(ds)
+	cs.Init()
+	cs.SetEncryptionKey(mk.EncryptionKey())
+	plain := []byte("a chunk the other server keeps under its own key")
+	dHex, _ := writeChunk(t, cs, plain)
+	if err := cs.DeleteChunk(dHex); err != nil {
+		t.Fatal(err)
+	}
+	if !tryRepair(cs, dHex, true, &fakeRepair{chunks: map[string][]byte{dHex: plain}}) {
+		t.Fatal("repair failed")
+	}
+	if got, err := cs.GetChunkVerified(dHex); err != nil || string(got) != string(plain) {
+		t.Fatalf("repaired chunk: %q %v", got, err)
+	}
+	// Wrong contents are refused, and the local copy is left exactly as it was.
+	before, err := cs.GetChunkEncrypted(dHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tryRepair(cs, dHex, true, &fakeRepair{chunks: map[string][]byte{dHex: []byte("not the contents this digest names")}}) {
+		t.Fatal("a repair with the wrong contents succeeded")
+	}
+	after, err := cs.GetChunkEncrypted(dHex)
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("a refused repair changed the local chunk: %v", err)
+	}
+}
+
+// An older unencrypted snapshot accepts a chunk that a pull or repair has
+// re-sealed with the datastore's key, and verify never turns it back into an
+// unsealed copy (which encrypted snapshots sharing it could not read).
+func TestVerifyLegacySnapshotAcceptsAResealedChunk(t *testing.T) {
+	ds, cs, dHex, repair := setupRepairable(t)
+	mk, err := chunkfmt.LoadOrCreateMasterKey(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.DeleteChunk(dHex); err != nil {
+		t.Fatal(err)
+	}
+	sealed := NewChunkStore(ds)
+	sealed.SetEncryptionKey(mk.EncryptionKey())
+	if _, err := sealed.PutChunk(dHex, repair.chunks[dHex]); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := sealed.GetChunkEncrypted(dHex)
+	res, err := RunVerifyWithRepair(ds, repair, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ChunksOK != 1 || res.ChunksRepaired != 0 || len(res.Errors) != 0 {
+		t.Fatalf("res=%+v", res)
+	}
+	if after, _ := sealed.GetChunkEncrypted(dHex); string(after) != string(before) {
+		t.Fatal("verify replaced a sealed chunk")
+	}
+}
+
+// ReplaceChunk refuses contents that do not match the digest and leaves the
+// existing copy as it was.
+func TestReplaceChunkRefusesWrongContents(t *testing.T) {
+	_, cs, dHex, _ := setupRepairable(t)
+	before, _ := cs.GetChunkEncrypted(dHex)
+	if err := cs.ReplaceChunk(dHex, []byte("other")); err == nil {
+		t.Fatal("wrong contents accepted")
+	}
+	if after, _ := cs.GetChunkEncrypted(dHex); string(after) != string(before) {
+		t.Fatal("the existing copy changed")
 	}
 }

@@ -236,8 +236,24 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	}
 	result := &RestoreResult{HasMetadata: meta != nil, Verified: verified}
 	pol := newMetaPolicy(cfg, verified, hdr)
+	// What root and the key can bring back here: access lists and file
+	// capabilities exist only on Linux, and only from a Linux backup.
+	privileged := "owners and setuid and setgid bits"
+	if runtime.GOOS == "linux" && hdr.OS == "linux" {
+		privileged = "owners, setuid and setgid bits, access lists and file capabilities"
+	}
 	if meta != nil && !verified && runtime.GOOS != "windows" {
-		logf("the backup's permissions could not be verified (no -keyfile): owners, setuid and setgid bits, access lists and system attributes are not restored; pass -keyfile with the datastore's recovery key to restore them")
+		how := "pass -keyfile with the datastore's recovery key"
+		if !isRoot() {
+			how += " and run the restore as root"
+		}
+		logf("the backup's permissions could not be verified (no -keyfile): %s are not restored; %s to restore them", privileged, how)
+	}
+	if meta != nil && verified && !isRoot() && !cfg.IgnoreOwnership && runtime.GOOS != "windows" {
+		logf("not running as root: %s are not restored; run the restore as root to restore them", privileged)
+	}
+	if meta != nil && hdr.OS != "" && hdr.OS != runtime.GOOS && runtime.GOOS != "windows" {
+		logf("this backup was made on %s: its access lists and extended attributes only mean something there, so they are not restored here", hdr.OS)
 	}
 
 	plan, err := planRestore(files, meta, runtime.GOOS != "windows")
@@ -354,7 +370,7 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		logf("%d extended attributes could not be restored: this file system or user cannot set them", result.SkippedAttrs)
 	}
 	if result.WithheldAttrs > 0 {
-		logf("%d extended attributes were left off (access lists and system attributes need -keyfile; security labels belong to this system; or an -ignore flag)", result.WithheldAttrs)
+		logf("%d extended attributes were left off (access lists and system attributes need -keyfile and root; security labels belong to this system; or an -ignore flag)", result.WithheldAttrs)
 	}
 	return result, nil
 }

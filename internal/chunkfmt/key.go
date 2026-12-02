@@ -5,10 +5,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // KeyFile is the on-disk name of a datastore's master encryption key, stored
@@ -97,22 +101,81 @@ func LoadOrCreateMasterKey(datastorePath string) (MasterKey, error) {
 		return MasterKey{}, err
 	}
 	if err := writeKeyFile(p, mk[:]); err != nil {
+		if errors.Is(err, errKeyExists) {
+			// Another caller made the key first: use that one, never a second.
+			return LoadMasterKey(datastorePath)
+		}
 		return MasterKey{}, err
 	}
 	return mk, nil
 }
 
+// errKeyExists means a key was already on disk; writeKeyFile never replaces
+// one, because chunks may already be sealed with it.
+var errKeyExists = errors.New("the datastore already has a key")
+
+// keyMu serializes every key creation and install in this process, the only
+// one that creates datastore keys, so "create it only if it is not there"
+// holds whatever the file system offers.
+var keyMu sync.Mutex
+
+// linkKeyFile is os.Link; tests replace it to act as a file system without hard
+// links.
+var linkKeyFile = os.Link
+
+// WithoutKey runs fn while no key can be created, if the datastore has none,
+// and reports whether it ran. A verify that writes unsealed repairs uses it,
+// so a key cannot appear halfway through a repair.
+func WithoutKey(datastorePath string, fn func()) bool {
+	keyMu.Lock()
+	defer keyMu.Unlock()
+	if MasterKeyExists(datastorePath) {
+		return false
+	}
+	fn()
+	return true
+}
+
+// writeKeyFile installs a key only if none is there. It is written whole to a
+// temporary file first, so the key's name never shows a partial key; it is
+// then added with a hard link, which fails if a key is already there, or, on
+// a file system without hard links, renamed into place after checking that
+// none is there (safe under keyMu).
 func writeKeyFile(path string, key []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, key, 0600); err != nil {
+	keyMu.Lock()
+	defer keyMu.Unlock()
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return err
+	}
+	tmp := path + ".tmp." + hex.EncodeToString(b[:])
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
 		return fmt.Errorf("write master key: %w", err)
 	}
-	if err := os.Chmod(tmp, 0600); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("chmod master key: %w", err)
+	defer os.Remove(tmp)
+	if _, err := f.Write(key); err != nil {
+		f.Close()
+		return fmt.Errorf("write master key: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fmt.Errorf("write master key: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("write master key: %w", err)
+	}
+	err = linkKeyFile(tmp, path)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, fs.ErrExist):
+		return errKeyExists
+	}
+	if _, serr := os.Lstat(path); serr == nil {
+		return errKeyExists
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
 		return fmt.Errorf("install master key: %w", err)
 	}
 	return nil

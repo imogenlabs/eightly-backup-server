@@ -187,6 +187,23 @@ func (cs *ChunkStore) PutChunk(hexDigest string, data []byte) (bool, error) {
 	return cs.writeStored(hexDigest, stored)
 }
 
+// ReplaceChunk stores data under hexDigest in this store's form, replacing
+// whatever file is there in one rename: until the new copy is complete on
+// disk, the old one stays readable, so a full disk or a failed write never
+// loses a chunk.
+func (cs *ChunkStore) ReplaceChunk(hexDigest string, data []byte) error {
+	actual := sha256.Sum256(data)
+	if hex.EncodeToString(actual[:]) != hexDigest {
+		return fmt.Errorf("chunk digest mismatch for %s", hexDigest)
+	}
+	stored, err := cs.sealForDisk(data)
+	if err != nil {
+		return err
+	}
+	_, err = cs.writeStored(hexDigest, stored)
+	return err
+}
+
 // writeStored atomically persists already-sealed bytes under hexDigest. Callers
 // MUST have verified the bytes correspond to hexDigest first.
 func (cs *ChunkStore) writeStored(hexDigest string, stored []byte) (bool, error) {
