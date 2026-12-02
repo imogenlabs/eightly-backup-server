@@ -45,6 +45,9 @@ type RestoreResult struct {
 	// -overwrite a second backup name the file system treats as the same as
 	// the first (a case-insensitive folder) is caught instead of replacing it.
 	published map[string]map[string][]publishedItem // folder -> folded name
+	// leftTemps lists temporary names that could not be removed after their
+	// file was put in place.
+	leftTemps []string
 }
 
 type publishedItem struct {
@@ -235,6 +238,12 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		return nil, fmt.Errorf("refusing to restore: the list of folders, links and permissions: %w", err)
 	}
 	result := &RestoreResult{HasMetadata: meta != nil, Verified: verified}
+	// Reported whether the restore finishes or stops part-way.
+	defer func() {
+		if len(result.leftTemps) > 0 {
+			logf("these temporary names could not be removed after their files were restored; each is a second name for the file beside it, safe to delete: %s", strings.Join(result.leftTemps, ", "))
+		}
+	}()
 	pol := newMetaPolicy(cfg, verified, hdr)
 	// What root and the key can bring back here: access lists and file
 	// capabilities exist only on Linux, and only from a Linux backup.
@@ -270,10 +279,12 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	}
 	defer root.Close()
 
-	if err := checkCollisions(root, plan); err != nil {
+	// precheck records what every name holds, folder times included, before
+	// the case probe below writes into any folder.
+	if err := precheck(root, plan, dest, cfg.Overwrite); err != nil {
 		return nil, err
 	}
-	if err := precheck(root, plan, dest, cfg.Overwrite); err != nil {
+	if err := checkCollisions(root, plan); err != nil {
 		return nil, err
 	}
 	// 3: a restore that must never replace anything needs hard links; find
@@ -333,7 +344,7 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		if e, ok := meta[f.rel]; ok && e.Kind == kindFile {
 			me = &e
 		}
-		n, err := writeRestoredFile(root, f.rel, entries, fetch, me, pol, cfg.Overwrite, result)
+		n, err := writeRestoredFileFrom(root, f.rel, plan.before[f.rel], entries, fetch, me, pol, cfg.Overwrite, result)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", f.rel, err)
 		}
@@ -343,7 +354,7 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	}
 
 	for _, p := range plan.links {
-		if err := restoreLink(root, meta[p], pol, cfg.Overwrite, result); err != nil {
+		if err := restoreLink(root, meta[p], plan.before[p], pol, cfg.Overwrite, result); err != nil {
 			return nil, fmt.Errorf("%s: %w", p, err)
 		}
 		result.Links++
@@ -351,6 +362,31 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	finished = true
 	if err := finishFolders(root, created, meta, pol, result); err != nil {
 		return nil, err
+	}
+	// Folders that were already there are left as they were: adding files
+	// changed their modification time, which is put back (deepest first).
+	// That needs the folder's owner (or root), which a user writing into a
+	// shared folder may not be: then it is reported, not a failed restore.
+	var timeless []string
+	for i := len(plan.dirs) - 1; i >= 0; i-- {
+		d := plan.dirs[i]
+		if fi := plan.before[d]; fi != nil && fi.IsDir() {
+			// Only the same folder: one swapped in meanwhile keeps its own time.
+			now, err := root.Lstat(filepath.FromSlash(d))
+			if err != nil {
+				timeless = append(timeless, d)
+				continue
+			}
+			if !now.IsDir() || !os.SameFile(fi, now) {
+				continue
+			}
+			if err := root.Chtimes(filepath.FromSlash(d), time.Time{}, fi.ModTime()); err != nil {
+				timeless = append(timeless, d)
+			}
+		}
+	}
+	if len(timeless) > 0 {
+		logf("could not put back the modification time of %d folder(s) that were already there (they belong to another user, or could not be read): %s", len(timeless), strings.Join(timeless, ", "))
 	}
 	result.Folders = len(created)
 	result.SkippedLinks = plan.skippedLinks + hdr.SkippedLinks
@@ -481,8 +517,8 @@ func aclGroupBits(v []byte) (uint32, bool) {
 // list that is not being put back, its group bits are the list's ceiling, not
 // the owning group's access, so they are lowered to the list's own group entry
 // (none if it cannot be read), so the list's own group gets no more than it
-// had. (Without the key the file also belongs to whoever runs the restore, so
-// its group bits apply to that user's group.)
+// had. The group bits apply to the file's actual group, which without the
+// key may not be the original one.
 func fileMode(e metaEntry, pol metaPolicy, aclApplied bool) os.FileMode {
 	m := *e.Mode
 	if !pol.special {
@@ -578,6 +614,10 @@ func applyCapability(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult
 
 // restorePlan is every path a restore makes, and its kind.
 type restorePlan struct {
+	// before is what each name held when the restore started (precheck),
+	// before anything was downloaded; a name absent then is not in it. Only
+	// those items may be replaced, and only with -overwrite.
+	before       map[string]os.FileInfo
 	kinds        map[string]string
 	dirs         []string // parents first
 	links        []string
@@ -669,7 +709,9 @@ func folderFoldsCase(root *os.Root, dir string) bool {
 	name := filepath.Join(filepath.FromSlash(dir), ".ebs-case-"+hex.EncodeToString(b[:]))
 	f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return false
+		// Unknown: assumed to ignore case, so two names that fold together
+		// are refused rather than risk one replacing the other.
+		return true
 	}
 	f.Close()
 	defer root.Remove(name)
@@ -728,6 +770,10 @@ func precheck(root *os.Root, p *restorePlan, dest string, overwrite bool) error 
 		if err != nil {
 			return fmt.Errorf("refusing to restore %s: %w", name, err)
 		}
+		if p.before == nil {
+			p.before = map[string]os.FileInfo{}
+		}
+		p.before[name] = fi
 		want := p.kinds[name]
 		switch {
 		case want == kindDir && fi.IsDir():
@@ -843,12 +889,17 @@ func wrap(name string, err error) error {
 // Without overwrite the file is published with a hard link, which fails if
 // anything appeared at its name since the check before the restore.
 func writeRestoredFile(root *os.Root, rel string, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error), me *metaEntry, pol metaPolicy, overwrite bool, res *RestoreResult) (int64, error) {
+	before, _ := root.Lstat(filepath.FromSlash(rel))
+	return writeRestoredFileFrom(root, rel, before, entries, fetch, me, pol, overwrite, res)
+}
+
+// writeRestoredFileFrom is writeRestoredFile with what the name held when the
+// restore started (nil if nothing), recorded before any download.
+func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error), me *metaEntry, pol metaPolicy, overwrite bool, res *RestoreResult) (int64, error) {
 	name := filepath.FromSlash(rel)
 	kept := me != nil && me.Mode != nil && pol.perms
-	if overwrite && !kept {
-		if fi, err := root.Lstat(name); err == nil && fi.Mode().IsRegular() {
-			return writeInPlace(root, name, entries, fetch, me, pol, res)
-		}
+	if overwrite && !kept && before != nil && before.Mode().IsRegular() {
+		return writeInPlace(root, name, before, entries, fetch, me, pol, res)
 	}
 	perm := os.FileMode(0o666) // as os.Create: umask and default ACLs apply
 	if kept {
@@ -883,6 +934,15 @@ func writeRestoredFile(root *os.Root, rel string, entries []chunkfmt.DynamicEntr
 			if err := f.Chmod(mode); err != nil {
 				return 0, fmt.Errorf("set the permissions: %w", err)
 			}
+			// Without CAP_FSETID, chmod can quietly drop setgid when the
+			// file's group is not one of this process's groups: check.
+			fi, err := f.Stat()
+			if err != nil {
+				return 0, err
+			}
+			if lost := mode & (os.ModeSetuid | os.ModeSetgid) &^ fi.Mode(); lost != 0 {
+				return 0, fmt.Errorf("the system refused its setuid or setgid bit (this process lacks the right to set it); restore as root, or pass -ignore-ownership to leave it off")
+			}
 		}
 		applyCapability(f, *me, pol, res)
 	}
@@ -900,7 +960,9 @@ func writeRestoredFile(root *os.Root, rel string, entries []chunkfmt.DynamicEntr
 			return 0, fmt.Errorf("set its time: %w", err)
 		}
 	}
-	if err := publish(root, tmp, name, overwrite, res); err != nil {
+	// Only what was there before is replaced: a file that appears at the
+	// name while this one downloads is left as it is, even with -overwrite.
+	if err := publish(root, tmp, name, before, overwrite, res); err != nil {
 		return 0, err
 	}
 	done = true
@@ -910,7 +972,7 @@ func writeRestoredFile(root *os.Root, rel string, entries []chunkfmt.DynamicEntr
 // writeInPlace writes over an existing file the way restores always did: it is
 // opened (never through a link) and truncated, so it keeps its permissions,
 // owner and access list.
-func writeInPlace(root *os.Root, name string, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error), me *metaEntry, pol metaPolicy, res *RestoreResult) (int64, error) {
+func writeInPlace(root *os.Root, name string, before os.FileInfo, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error), me *metaEntry, pol metaPolicy, res *RestoreResult) (int64, error) {
 	if res.clashes(root, name) {
 		return 0, errSameName
 	}
@@ -918,6 +980,11 @@ func writeInPlace(root *os.Root, name string, entries []chunkfmt.DynamicEntry, f
 	f, err := root.OpenFile(name, os.O_WRONLY|noFollow, 0)
 	if err != nil {
 		return 0, err
+	}
+	// Only the file that was there when the restore started is written into.
+	if now, serr := f.Stat(); serr != nil || !sameItem(before, now) {
+		f.Close()
+		return 0, fmt.Errorf("it changed while the restore ran, and was left as it is")
 	}
 	fi, err := f.Stat()
 	if err != nil || !fi.Mode().IsRegular() {
@@ -970,8 +1037,18 @@ var errSameName = errors.New("another name in the backup is the same name in thi
 // publish puts a finished temporary file at name. Without overwrite it never
 // replaces anything: it uses a hard link, and a file system without them is
 // refused rather than risk replacing a file that appears meanwhile.
-func publish(root *os.Root, tmp, name string, overwrite bool, res *RestoreResult) error {
-	if overwrite {
+//
+// before is what was at the name when this file was planned (nil if
+// nothing); with -overwrite (overwrite) exactly that item may be replaced, and
+// if something else is there now it is left as it is. A name that was empty is
+// added without replacing; only a file system without hard links falls back to
+// a rename.
+func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool, res *RestoreResult) error {
+	if overwrite && before != nil {
+		now, err := root.Lstat(name)
+		if err != nil || !sameItem(before, now) {
+			return fmt.Errorf("it changed while the restore ran, and was left as it is")
+		}
 		if res.clashes(root, name) {
 			return errSameName
 		}
@@ -985,9 +1062,23 @@ func publish(root *os.Root, tmp, name string, overwrite bool, res *RestoreResult
 	switch {
 	case err == nil:
 		res.note(root, name)
-		return root.Remove(tmp)
+		// The file is in place; a temporary name left behind is reported
+		// at the end, not a failed restore.
+		if rerr := root.Remove(tmp); rerr != nil {
+			res.leftTemps = append(res.leftTemps, filepath.ToSlash(tmp))
+		}
+		return nil
 	case errors.Is(err, fs.ErrExist):
 		return fmt.Errorf("something appeared at this name while the restore ran, and was left as it is")
+	case overwrite && linkUnsupported(err):
+		if res.clashes(root, name) {
+			return errSameName
+		}
+		if err := root.Rename(tmp, name); err != nil {
+			return err
+		}
+		res.note(root, name)
+		return nil
 	default:
 		return fmt.Errorf("this file system cannot add a file without a chance of replacing one (%v); restore into an empty folder and pass -overwrite", err)
 	}
@@ -996,12 +1087,19 @@ func publish(root *os.Root, tmp, name string, overwrite bool, res *RestoreResult
 // restoreLink makes a symbolic link with the target the backup kept, written
 // as text and never followed. With overwrite, whatever is at its name (never a
 // folder; precheck refuses that) is replaced in one rename.
-func restoreLink(root *os.Root, e metaEntry, pol metaPolicy, overwrite bool, res *RestoreResult) error {
+func restoreLink(root *os.Root, e metaEntry, before os.FileInfo, pol metaPolicy, overwrite bool, res *RestoreResult) error {
 	name := filepath.FromSlash(e.Path)
 	if overwrite && res.clashes(root, name) {
 		return errSameName
 	}
-	if !overwrite {
+	// Only what the name held when the restore started is replaced; a name
+	// that was empty then is added without replacing anything.
+	if overwrite && before != nil {
+		if now, err := root.Lstat(name); err != nil || !sameItem(before, now) {
+			return fmt.Errorf("it changed while the restore ran, and was left as it is")
+		}
+	}
+	if !overwrite || before == nil {
 		if err := root.Symlink(e.Target, name); err != nil {
 			if errors.Is(err, fs.ErrExist) {
 				return fmt.Errorf("something appeared at this name while the restore ran, and was left as it is")
@@ -1096,4 +1194,11 @@ func canLink(root *os.Root) error {
 		return err
 	}
 	return root.Remove(a + "-2")
+}
+
+// sameItem reports whether two Lstat results are the same unchanged item. The
+// inode alone is not enough: a file system can give a new file the number of
+// one just deleted, so its type, time and size must match too.
+func sameItem(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Mode().Type() == b.Mode().Type() && a.ModTime().Equal(b.ModTime()) && a.Size() == b.Size()
 }

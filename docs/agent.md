@@ -62,7 +62,7 @@ EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent backup -server your-serv
   -datastore main -id "$(hostname)-volumes" -volume myapp_db -volume myapp_uploads
 ```
 
-The agent runs on the Docker host and needs `docker` on its path and permission to use it: root, or a member of the `docker` group. As root it reads each volume's folder directly. Otherwise it reads the volume through Docker, with a stopped helper container that mounts it read-only (using an image a container already has for that volume, or busybox), and streams the files straight into the backup, so no extra disk space is needed. Volumes come back under `volume/<name>/`.
+The agent runs on the Docker host and needs `docker` on its path and permission to use it: root, or a member of the `docker` group. As root it reads each volume's folder directly when it can (if the folder cannot be found or read, it reads through Docker instead and says so). Otherwise it reads the volume through Docker, with a stopped helper container that mounts it read-only (using an image a container already has for that volume, or busybox), and streams the files straight into the backup, so no extra disk space is needed. Volumes come back under `volume/<name>/`.
 
 ### Application-consistent backups
 
@@ -97,7 +97,7 @@ It does not keep:
 - hard links: each name comes back as a separate file;
 - sockets and device files (skipped, and counted in the run's output);
 - macOS access lists, and Windows permissions; on Windows only folders and times are kept, and symbolic links are skipped and counted;
-- extended attributes and access lists of a Docker volume read through Docker (when the agent is not root), because Docker does not pass them on; run the agent as root to keep them.
+- extended attributes and access lists of a Docker volume read through Docker (always without root, and as root when the volume's folder cannot be read directly), because Docker does not pass them on. Run the agent as root so it can read the volume directly, and check the backup's output for "read through Docker", which means they were not kept.
 
 A link inside a backed-up folder is stored as a link, never followed. A backup made by an agent before v0.2.0 holds file contents only and restores with default permissions.
 
@@ -120,13 +120,13 @@ To restore on another machine, use the original machine's `-id`.
 
 What it can actually put back still depends on where you restore: owners, setuid bits, file capabilities and access lists need root (access lists name people by number, so they come back only with their owners, and `-ignore-ownership` leaves them off too); access lists and extended attributes come back only on the same kind of system they were backed up on (a Linux backup restored on a Mac leaves them off); and the `-ignore-*` options leave out what they name.
 
-Without it, the agent cannot prove the backup is genuine, so it leaves off what a tampered backup could use to take over the machine: owners, setuid and setgid bits, access lists and system attributes. Files, folders, links, ordinary permissions and times still come back, and the agent says what it left off. Without the key, files belong to the user running the restore, and their group is that user's group (on macOS, and in a folder with the setgid bit, the group of the folder they land in), so their group permissions apply to that group, not the original one. A file whose access list is left off gets no more group access than the list gave its own group. Restore without the key into a folder only you can open, then check what came back.
+Without it, the agent cannot prove the backup is genuine, so it leaves off what a tampered backup could use to take over the machine: owners, setuid and setgid bits, access lists and system attributes. Files, folders, links, ordinary permissions and times still come back, and the agent says what it left off. Without the key, the group permissions a file comes back with apply to its actual group, which may not be the original one: a new file belongs to the user running the restore and to that user's group, or to the folder's group (on macOS, or in a folder with the setgid bit), and a file written over in place with `-overwrite` keeps the owner and group it already had. A file whose access list is left off gets no more group access than the list gave its own group. Restore without the key into a folder only you can open, then check what came back.
 
 ### Nothing is written over unless you ask
 
 A restore never writes over anything already in `-dest`. Before it writes, it checks every path; if any file or link is already there, it stops, names the first few, and writes nothing. Restore into an empty folder, or pass `-overwrite` to replace them. Folders that already exist are used as they are, and keep their own permissions.
 
-With `-overwrite`, each file is downloaded in full first and then put in place in one step, so a restore that stops part-way leaves the old file whole. The exception is a file the backup kept no permissions for (a backup made before v0.2.0, a backup from Windows, or `-ignore-permissions`): it is written into the existing file, as restores always did, so it keeps its own permissions and access list, and a restore that stops part-way can leave it partly written. A folder is never replaced by a file or link, even with `-overwrite`: the restore stops first.
+With `-overwrite`, each file is downloaded in full first and then put in place in one step, so a restore that stops part-way leaves the old file whole. The exception is a file the backup kept no permissions for (a backup made before v0.2.0, a backup from Windows, or `-ignore-permissions`): it is written into the existing file, as restores always did, so it keeps its own permissions and access list, and a restore that stops part-way can leave it partly written. A folder is never replaced by a file or link, even with `-overwrite`: the restore stops first. Only what was there when the restore started is replaced: the agent records every name before it downloads any file, so something that appears at a name later (while that file or an earlier one downloads) is left as it is, except in the instant between the final check and the replacement, which no file system call can close.
 
 Without `-overwrite`, a restore adds each file with a hard link, which never replaces anything. A file system without hard links (FAT and exFAT drives, some network shares) is refused; restore into an empty folder there with `-overwrite`.
 

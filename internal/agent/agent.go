@@ -220,7 +220,7 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 			}
 			result.Skipped += vskipped
 			rec.noAttrs = append(rec.noAttrs, "volume/"+vol)
-			logf("docker volume %s: %d files, read through Docker (Docker does not pass on extended attributes or access lists, so they are not kept for this volume; run the agent as root to keep them)", vol, n)
+			logf("docker volume %s: %d files, read through Docker (Docker does not pass on extended attributes or access lists, so they are not kept for this volume; run the agent as root so it can read the volume directly)", vol, n)
 		}
 	}
 	if result.Skipped > 0 {

@@ -40,4 +40,11 @@ func xattrUnsupported(err error) bool { return errors.Is(err, errors.ErrUnsuppor
 // ordinary error, so nothing is mistaken for a skipped item.
 func isLinkError(error) bool { return false }
 
+// linkUnsupported reports a hard link refused because the volume has none
+// (FAT, exFAT, some network shares).
+func linkUnsupported(err error) bool {
+	const errorNotSupported, errorInvalidFunction = syscall.Errno(50), syscall.Errno(1)
+	return errors.Is(err, errors.ErrUnsupported) || errors.Is(err, errorNotSupported) || errors.Is(err, errorInvalidFunction)
+}
+
 func setLinkTime(*os.Root, string, time.Time) error { return nil }

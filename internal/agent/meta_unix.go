@@ -118,6 +118,13 @@ func xattrUnsupported(err error) bool {
 	return errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP)
 }
 
+// linkUnsupported reports a hard link refused because the file system has
+// none (FAT and exFAT give EPERM; others ENOTSUP or ENOSYS), not because of a
+// failure such as a full disk.
+func linkUnsupported(err error) bool {
+	return errors.Is(err, unix.EPERM) || errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS)
+}
+
 // isLinkError reports an open refused because the path is a symbolic link.
 func isLinkError(err error) bool { return errors.Is(err, syscall.ELOOP) }
 

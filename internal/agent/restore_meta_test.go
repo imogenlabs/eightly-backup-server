@@ -293,7 +293,7 @@ func TestRestoreOfAnOlderBackup(t *testing.T) {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}
 	if runtime.GOOS != "windows" {
-		if got, want := mode(t, filepath.Join(dest, "etc", "app")), refDirMode(t, t.TempDir()); got != want {
+		if got, want := mode(t, filepath.Join(dest, "etc", "app")), refDirMode(t, filepath.Join(dest, "etc")); got != want {
 			t.Fatalf("folder mode %v, want %v (what os.Mkdir 0755 gives here)", got, want)
 		}
 	}
@@ -686,5 +686,27 @@ func TestMetaHeaderRecordsVolumesWithoutAttributes(t *testing.T) {
 	h, _, err := decodeMeta(strings.NewReader(string(parts[0])))
 	if err != nil || len(h.NoAttrs) != 1 || h.NoAttrs[0] != "volume/db" {
 		t.Fatalf("h=%+v err=%v", h, err)
+	}
+}
+
+// A folder that was already there keeps its own modification time, though
+// files were added to it.
+func TestExistingFolderKeepsItsTime(t *testing.T) {
+	b := metaBackup{files: map[string]string{"app/new.txt": "new"}}
+	cfg := newRestoreTest(t, b.server(t))
+	dest := t.TempDir()
+	old := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Mkdir(filepath.Join(dest, "app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(dest, "app"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(cfg, "2026-01-01T00:00:00Z", dest, nil); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(filepath.Join(dest, "app"))
+	if err != nil || !fi.ModTime().Equal(old) {
+		t.Fatalf("folder time %v, want %v (err %v)", fi.ModTime(), old, err)
 	}
 }
