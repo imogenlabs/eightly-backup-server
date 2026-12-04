@@ -155,7 +155,8 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 
 	// Uploads are refused once Finish has started, and Finish waits for any
 	// upload already admitted, so nothing lands after the manifest is built
-	// (EBS-209).
+	// (EBS-209). The chunk check enters the same gate itself, once its request
+	// has been read, so a slow request body never holds a finish up.
 	switch action {
 	case "chunk", "blob", "fixed-index", "dynamic-index":
 		if !session.BeginWrite() {
@@ -504,11 +505,23 @@ func (h *Handler) handleCheckChunks(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 
+	// Marking chunks in use is only right while this upload can still publish
+	// an index for them, so it is admitted like an upload: refused once Finish
+	// has begun or the session is gone. The request is already read, so the
+	// gate is held only for the checks themselves.
+	if !session.BeginWrite() {
+		writeErr(w, http.StatusConflict, "this backup is being finished")
+		return
+	}
+	defer session.EndWrite()
+
 	cs := bkp.NewChunkStore(cfg.Path)
 	var existing, missing []string
 	for _, digest := range req.Digests {
 		d := bkp.NormalizeDigest(digest)
-		if cs.HasChunk(d) {
+		// The client will not send a chunk it is told is here, so the chunk is
+		// marked in use: GC keeps it until this upload's index arrives.
+		if cs.MarkInUse(d, session.CreatedAt) {
 			existing = append(existing, d)
 		} else {
 			missing = append(missing, d)

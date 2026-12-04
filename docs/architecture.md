@@ -82,7 +82,7 @@ sequenceDiagram
   A->>A: run -post hooks
 ```
 
-If anything fails before "finish", the agent cancels the session and the half-written snapshot is removed. A running session also holds a floor under garbage collection, so chunks it just wrote are never swept.
+If anything fails before "finish", the agent cancels the session and the half-written snapshot is removed. A running session also holds a floor under garbage collection, so chunks it just wrote are never swept. The same holds for a chunk the server already had: when a session sends it again, or is told it is already there, the chunk's file time is set to now, and garbage collection never removes a chunk written or marked after the collection began or after the oldest running session started.
 
 ## Restore
 

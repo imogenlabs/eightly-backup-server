@@ -38,6 +38,14 @@ type ActiveSessions interface {
 	OldestActiveStart() (time.Time, bool)
 }
 
+// afterIndexScan lets a test act between GC reading the index files and its
+// sweep, where an upload that has just begun writes its first chunks.
+var afterIndexScan func()
+
+// beforeSweepDelete lets a test act after the sweep has judged a chunk unused
+// and before it deletes it, while the sweep still holds its lock.
+var beforeSweepDelete func()
+
 type GCResult struct {
 	ChunksTotal      int    `json:"chunks_total"`
 	ChunksReferenced int    `json:"chunks_referenced"`
@@ -83,24 +91,25 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 	}
 	report(0, 0, "scanning index files")
 
-	// Sample the active-session liveness floor BEFORE doing any work. Sampling
-	// first means a session that starts while GC is running can only push the
-	// floor earlier on the NEXT run, never expose a chunk this run: this run's
-	// floor is already at least as old as anything it will sweep against.
+	// The floor is sampled BEFORE any work: nothing written or marked in use
+	// at or after it is swept by this run. It is this run's own start, or the
+	// start of the oldest upload in progress when that is earlier. An upload
+	// that begins while this run is under way was not in the sample, and its
+	// chunks are kept because they are newer than this run (EBS-218).
 	var (
 		sessionFloor   time.Time
 		haveFloor      bool
 		activeSnapDirs []string
 	)
 	if active != nil {
-		sessionFloor, haveFloor = active.OldestActiveStart()
-		activeSnapDirs = active.ActiveSnapDirs()
-		if haveFloor {
-			// Subtract a safety margin so a chunk written immediately after a
-			// session started — but recorded with a coarse-granularity mtime that
-			// rounds just below the wall-clock CreatedAt — is still protected.
-			sessionFloor = sessionFloor.Add(-2 * time.Second)
+		sessionFloor, haveFloor = time.Now(), true
+		if oldest, ok := active.OldestActiveStart(); ok && oldest.Before(sessionFloor) {
+			sessionFloor = oldest
 		}
+		activeSnapDirs = active.ActiveSnapDirs()
+		// A margin for file systems that record times coarsely, so a chunk
+		// written just after the floor is not stamped just below it.
+		sessionFloor = sessionFloor.Add(-2 * time.Second)
 	}
 
 	cs := NewChunkStore(datastorePath)
@@ -138,6 +147,9 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 	if err != nil {
 		return nil, fmt.Errorf("scan index files: %w", err)
 	}
+	if afterIndexScan != nil {
+		afterIndexScan()
+	}
 	// Fold in chunks already referenced by index files an active session has
 	// uploaded into its (non-finalized) snapshot directory (EBS-107). collect
 	// above walks the same tree, so these are normally already present — but the
@@ -169,6 +181,7 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 	report(0, len(zero), "sweeping unreferenced chunks")
 	var deleted []string
 	skippedInflight := 0
+	sweep := &sweepLock(datastorePath).sweep
 	for i, digest := range zero {
 		if i%256 == 0 {
 			report(i, len(zero), "sweeping unreferenced chunks")
@@ -177,21 +190,33 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 		if perr != nil {
 			continue
 		}
+		// The time check and the delete happen under one lock, so an upload
+		// cannot be told "already here" for a chunk between the two.
+		sweep.Lock()
 		info, serr := os.Stat(p)
-		if serr == nil && haveFloor && !info.ModTime().Before(sessionFloor) {
-			// A chunk written at or after the oldest active session's start may
-			// belong to an in-flight backup whose index has not landed yet
-			// (EBS-107). Keep both the chunk file AND its index row — dropping
-			// the row would erase the inventory entry for live data, and the
-			// next GC after the session finishes will reconcile it normally.
+		inFlight := serr == nil && haveFloor && !info.ModTime().Before(sessionFloor)
+		var derr error
+		if serr == nil && !inFlight {
+			if beforeSweepDelete != nil {
+				beforeSweepDelete()
+			}
+			derr = cs.DeleteChunk(digest)
+		}
+		sweep.Unlock()
+		if inFlight {
+			// Written, or marked in use, at or after the floor: it may belong to
+			// an upload whose index has not landed yet (EBS-107, EBS-218). Keep
+			// both the chunk file AND its index row: dropping the row would
+			// erase the inventory entry for live data, and the next GC after
+			// the upload finishes reconciles it normally.
 			skippedInflight++
 			continue
 		}
+		if derr != nil {
+			log.Printf("[gc] failed to delete chunk %s: %v", digest[:12], derr)
+			continue
+		}
 		if serr == nil {
-			if derr := cs.DeleteChunk(digest); derr != nil {
-				log.Printf("[gc] failed to delete chunk %s: %v", digest[:12], derr)
-				continue
-			}
 			result.ChunksRemoved++
 			result.BytesFreed += info.Size()
 		}
