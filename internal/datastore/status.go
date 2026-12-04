@@ -18,6 +18,10 @@ type GCStatus struct {
 	// scheduled prune-and-collect pass (EOS-2704).
 	LastGC      *bkp.GCResult      `json:"last_gc,omitempty"`
 	LastCleanup *bkp.CleanupReport `json:"last_cleanup,omitempty"`
+	// CleanupSkippedSince is set when a scheduled cleanup found nothing had
+	// changed since this time and did not run. Held in memory by the server,
+	// never read from the datastore (EBS-189).
+	CleanupSkippedSince *time.Time `json:"cleanup_skipped_since,omitempty"`
 }
 
 type Status struct {
@@ -69,7 +73,7 @@ func GetStatus(datastorePath string) (*Status, error) {
 
 	cleanup, _ := bkp.LoadState(datastorePath)
 
-	return &Status{
+	status := &Status{
 		Total:        total,
 		Used:         used,
 		Available:    available,
@@ -86,7 +90,11 @@ func GetStatus(datastorePath string) (*Status, error) {
 			LastGC:      cleanup.LastGC,
 			LastCleanup: cleanup.LastCleanup,
 		},
-	}, nil
+	}
+	if at, ok := bkp.SkippedSince(datastorePath); ok {
+		status.GC.CleanupSkippedSince = &at
+	}
+	return status, nil
 }
 
 // backupTotals counts the finished backups (snapshots with an index.json)

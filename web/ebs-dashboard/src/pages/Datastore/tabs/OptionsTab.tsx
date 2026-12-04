@@ -15,6 +15,7 @@ interface DatastoreOptions {
   removable: boolean;
   last_seen: string | null;
   mounted: boolean;
+  cleanup_schedule: string;
 }
 
 export default function OptionsTab({ name }: { name: string }) {
@@ -22,38 +23,67 @@ export default function OptionsTab({ name }: { name: string }) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [comment, setComment] = useState('');
-  const [removable, setRemovable] = useState(false);
+  const [removable, setRemovable] = useState({ value: false, edited: false });
+  // edited is true only once the schedule was changed here: nothing else may send it.
+  const [schedule, setSchedule] = useState({ value: 'daily', edited: false });
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
   useEffect(() => {
+    // Nothing typed or loaded for another datastore may be saved to this one.
+    setOptions(null);
+    setComment('');
+    setRemovable({ value: false, edited: false });
+    // A reply that arrives after the datastore has changed is not for this tab.
+    let stale = false;
+    setSchedule({ value: 'daily', edited: false });
     setLoading(true);
     fetch(`/api/datastores/${name}/options`, { credentials: 'include' })
       .then((r) => r.json())
       .then((d) => {
-        if (d.success && d.data) {
+        if (!stale && d.success && d.data) {
           setOptions(d.data);
           setComment(d.data.comment ?? '');
-          setRemovable(!!d.data.removable);
+          setRemovable({ value: !!d.data.removable, edited: false });
+          setSchedule({ value: d.data.cleanup_schedule ?? 'daily', edited: false });
         }
       })
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
+      .catch((e) => {
+        if (!stale) setError(e.message);
+      })
+      .finally(() => {
+        if (!stale) setLoading(false);
+      });
+    return () => {
+      stale = true;
+    };
   }, [name]);
 
   const handleSave = async () => {
     setError('');
     setSuccess('');
     setSaving(true);
+    const sent = schedule;
+    const sentRemovable = removable;
     try {
       const res = await apiFetch(`/api/datastores/${name}/options`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ comment, removable }),
+        body: JSON.stringify({
+          comment,
+          // Sent only when changed here, so one edit never undoes what someone
+          // else has changed since this tab loaded.
+          ...(sentRemovable.edited ? { removable: sentRemovable.value } : {}),
+          ...(sent.edited ? { cleanup_schedule: sent.value } : {}),
+        }),
       });
       const data = await res.json();
       if (!data.success) { setError(data.error); return; }
       setOptions(data.data);
+      // Show what the server now holds, unless the schedule was changed again
+      // while this save was on its way.
+      setRemovable((cur) => (cur === sentRemovable ? { value: !!data.data.removable, edited: false } : cur));
+      setSchedule((cur) => (cur === sent ? { value: data.data.cleanup_schedule ?? 'daily', edited: false } : cur));
       setSuccess('Options saved.');
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Unknown error');
@@ -82,13 +112,31 @@ export default function OptionsTab({ name }: { name: string }) {
           <Label>Comment</Label>
           <Input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Optional description" />
         </div>
+        <div className="space-y-2">
+          <Label htmlFor="cleanup-schedule">Cleanup schedule</Label>
+          <select
+            id="cleanup-schedule"
+            className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm text-foreground"
+            value={schedule.value}
+            onChange={(e) => setSchedule({ value: e.target.value, edited: true })}
+          >
+            <option value="hourly">Hourly</option>
+            <option value="daily">Daily</option>
+            <option value="weekly">Weekly</option>
+            <option value="monthly">Monthly</option>
+          </select>
+          <p className="text-xs text-muted-foreground">
+            How often expired backups are removed and their space freed. A cleanup is skipped when nothing has changed
+            since the last one, so idle drives can stay asleep.
+          </p>
+        </div>
 
         <div className="rounded-md border border-border p-3 space-y-3">
           <label className="flex items-start gap-3 cursor-pointer">
             <input
               type="checkbox"
-              checked={removable}
-              onChange={(e) => setRemovable(e.target.checked)}
+              checked={removable.value}
+              onChange={(e) => setRemovable({ value: e.target.checked, edited: true })}
               className="mt-0.5 h-4 w-4 rounded border-input accent-foreground"
             />
             <span className="space-y-0.5">
@@ -123,7 +171,7 @@ export default function OptionsTab({ name }: { name: string }) {
         {error && <p className="text-sm text-destructive">{error}</p>}
         {success && <p className="text-sm" style={{ color: 'var(--success)' }}>{success}</p>}
         <div className="flex justify-end">
-          <Button onClick={handleSave} disabled={saving}>
+          <Button onClick={handleSave} disabled={saving || !options}>
             {saving ? 'Saving...' : 'Save'}
           </Button>
         </div>

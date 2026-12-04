@@ -118,6 +118,10 @@ type BackupSession struct {
 	BackupTime time.Time `json:"backup_time"`
 	CreatedAt  time.Time `json:"created_at"`
 	SnapDir    string    `json:"snap_dir"`
+	// StorePath is the datastore folder as it was when the session began. The
+	// change counter is keyed by it, not by name, because a datastore removed
+	// and added again under the same name may live somewhere else (EBS-189).
+	StorePath string `json:"-"`
 	// Owner is the user ID that created the session, used for the per-user cap
 	// (EBS-115). Empty for callers that do not attribute an owner.
 	Owner string `json:"owner,omitempty"`
@@ -408,11 +412,16 @@ func (sm *SessionManager) CreateForOwner(storeName, backupType, backupID string,
 		BackupTime: backupTime,
 		CreatedAt:  now,
 		SnapDir:    snapDir,
+		StorePath:  cfg.Path,
 		Owner:      owner,
 		lastAccess: now,
 	}
 	sm.sessions[session.ID] = session
 	sm.mu.Unlock()
+
+	// Counted before the first folder is made, so a start that fails part-way
+	// still tells the next cleanup to look (EBS-189).
+	bkp.MarkChanged(cfg.Path)
 
 	// Filesystem setup happens after the slot is reserved. If it fails, release
 	// the slot so a failed Create does not permanently consume a cap slot.
@@ -484,6 +493,7 @@ func (sm *SessionManager) Finish(sessionID string) (m *chunkfmt.Manifest, err er
 		}
 		return nil, ErrFinishing
 	}
+	bkp.MarkChanged(s.StorePath)
 	// Wait for uploads already admitted, but not forever: one that stalls
 	// reopens the session so the client can retry or cancel.
 	if !s.waitWrites(finishWait) {
@@ -558,6 +568,7 @@ func (sm *SessionManager) Cancel(sessionID string) error {
 	// Remove the folder while the session still holds the snapshot, and only
 	// then let the snapshot go, so a new session cannot take a folder that is
 	// about to disappear.
+	bkp.MarkChanged(s.StorePath)
 	s.removeOwnDir()
 	sm.mu.Lock()
 	delete(sm.sessions, sessionID)
@@ -641,6 +652,7 @@ func (sm *SessionManager) expireIdle(now time.Time) {
 		idle := now.Sub(s.lastAccess)
 		s.mu.Unlock()
 		if idle > sm.timeout && s.claimRemoval() == nil {
+			bkp.MarkChanged(s.StorePath)
 			s.removeOwnDir()
 			delete(sm.sessions, id)
 			log.Printf("[backup] session %s expired (idle %s)", id[:8], idle.Round(time.Minute))

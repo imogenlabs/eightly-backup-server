@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,6 +42,22 @@ type Config struct {
 	CreatedAt time.Time  `json:"created_at"`
 	Removable bool       `json:"removable"`
 	LastSeen  *time.Time `json:"last_seen,omitempty"`
+	// CleanupSchedule is how often the built-in retention and garbage
+	// collection pass runs: one of Schedules. Empty means daily, for datastores
+	// created before the option existed too (EBS-189).
+	CleanupSchedule string `json:"cleanup_schedule,omitempty"`
+}
+
+// DefaultCleanupSchedule is what an unset CleanupSchedule means.
+const DefaultCleanupSchedule = "daily"
+
+// EffectiveCleanupSchedule is the cleanup cadence in force, with the default
+// filled in.
+func (c Config) EffectiveCleanupSchedule() string {
+	if c.CleanupSchedule == "" {
+		return DefaultCleanupSchedule
+	}
+	return c.CleanupSchedule
 }
 
 type Manager struct {
@@ -177,7 +194,10 @@ func (m *Manager) Create(name, path, comment, owner string) (*Config, error) {
 // Prefer this over chaining UpdateComment + SetRemovable, which takes the lock
 // and writes the file twice — if the second write fails, the first is already
 // committed and the datastore is left half-updated.
-func (m *Manager) UpdateOptions(name string, comment *string, removable *bool) (*Config, error) {
+func (m *Manager) UpdateOptions(name string, comment *string, removable *bool, cleanupSchedule *string) (*Config, error) {
+	if cleanupSchedule != nil && !ValidSchedule(*cleanupSchedule) {
+		return nil, fmt.Errorf("invalid cleanup schedule %q: must be one of %s", *cleanupSchedule, strings.Join(Schedules, ", "))
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i := range m.stores {
@@ -190,6 +210,9 @@ func (m *Manager) UpdateOptions(name string, comment *string, removable *bool) (
 		}
 		if removable != nil {
 			m.stores[i].Removable = *removable
+		}
+		if cleanupSchedule != nil {
+			m.stores[i].CleanupSchedule = *cleanupSchedule
 		}
 		if err := m.save(); err != nil {
 			m.stores[i] = old // don't leave memory disagreeing with disk

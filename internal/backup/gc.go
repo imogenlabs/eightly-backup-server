@@ -2,8 +2,10 @@ package backup
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -52,6 +54,14 @@ type GCResult struct {
 	ChunksRemoved    int    `json:"chunks_removed"`
 	BytesFreed       int64  `json:"bytes_freed"`
 	BytesFreedHuman  string `json:"bytes_freed_human"`
+	// SkippedInflight counts unreferenced chunks kept because an upload may
+	// still need them; DeleteFailures counts those that could not be deleted.
+	// Either means this run left work for a later one.
+	SkippedInflight int `json:"skipped_inflight,omitempty"`
+	DeleteFailures  int `json:"delete_failures,omitempty"`
+	// IndexFailures counts chunk-index updates that failed: the rows of
+	// chunks this run removed are still there for a later run to clear.
+	IndexFailures int `json:"index_failures,omitempty"`
 }
 
 // RunGC runs garbage collection with no active-session coordination. Safe only
@@ -212,8 +222,16 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 			skippedInflight++
 			continue
 		}
+		if serr != nil && !errors.Is(serr, fs.ErrNotExist) {
+			// It could not be looked at, which is not the same as gone: its row
+			// stays, and this run has not finished the job.
+			log.Printf("[gc] could not read chunk %s: %v", digest[:12], serr)
+			result.DeleteFailures++
+			continue
+		}
 		if derr != nil {
 			log.Printf("[gc] failed to delete chunk %s: %v", digest[:12], derr)
+			result.DeleteFailures++
 			continue
 		}
 		if serr == nil {
@@ -225,6 +243,7 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 	}
 	if err := idx.Delete(deleted); err != nil {
 		log.Printf("[gc] index row cleanup failed: %v", err)
+		result.IndexFailures++
 	}
 
 	// After the sweep, so chunks just freed are not stat'ed.
@@ -243,6 +262,7 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 	}
 
 	result.BytesFreedHuman = FormatSize(uint64(result.BytesFreed))
+	result.SkippedInflight = skippedInflight
 	if rerr := recordGC(datastorePath, result, time.Now().UTC()); rerr != nil {
 		log.Printf("[gc] could not record the finish time: %v", rerr)
 	}

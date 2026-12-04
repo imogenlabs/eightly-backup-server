@@ -95,6 +95,9 @@ func (w *Watcher) scan(now time.Time) {
 			}
 			delete(w.alerted, store.Name)
 			if mountedNow(known, prev, cur) {
+				// The disk may have been written elsewhere while away, so what
+				// the last cleanup saw is no longer known to hold (EBS-189).
+				bkp.MarkChanged(store.Path)
 				log.Printf("[mountwatch] %s mounted at %s — running pending jobs", store.Name, store.Path)
 				w.runJobs(store)
 			}

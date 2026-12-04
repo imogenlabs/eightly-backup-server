@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -309,20 +310,30 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request, name str
 	case http.MethodGet:
 		writeOK(w, optionsResponse(*c))
 	case http.MethodPut:
-		// Both fields are pointers so an omitted field means "leave it alone".
+		// Every field is a pointer so an omitted field means "leave it alone".
 		// Comment used to be a plain string, so a body of {"removable":true}
 		// decoded it as "" and silently blanked the user's comment (EBS-148).
 		var req struct {
 			Comment   *string `json:"comment"`
 			Removable *bool   `json:"removable"`
+			// CleanupSchedule is how often the built-in cleanup runs (EBS-189).
+			CleanupSchedule *string `json:"cleanup_schedule"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
 			return
 		}
+		if req.CleanupSchedule != nil && !ds.ValidSchedule(*req.CleanupSchedule) {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid cleanup schedule %q: must be one of %s",
+				*req.CleanupSchedule, strings.Join(ds.Schedules, ", ")))
+			return
+		}
+		// Any option can change what the next cleanup would do (a disk now
+		// removable, a different cadence), so the datastore counts as changed.
+		bkp.MarkChanged(c.Path)
 		// One call, one save: chaining two updates could commit the comment and
 		// then fail on removable, leaving the datastore half-updated.
-		updated, err := h.mgr.UpdateOptions(name, req.Comment, req.Removable)
+		updated, err := h.mgr.UpdateOptions(name, req.Comment, req.Removable, req.CleanupSchedule)
 		if err != nil {
 			apierr.WriteError(w, r, http.StatusBadRequest, "could not update datastore options", err)
 			return
@@ -337,13 +348,14 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request, name str
 // UI can show whether a removable disk is currently connected.
 func optionsResponse(c ds.Config) map[string]interface{} {
 	return map[string]interface{}{
-		"name":       c.Name,
-		"path":       c.Path,
-		"comment":    c.Comment,
-		"created_at": c.CreatedAt,
-		"removable":  c.Removable,
-		"last_seen":  c.LastSeen,
-		"mounted":    ds.IsMountpoint(c.Path),
+		"name":             c.Name,
+		"path":             c.Path,
+		"comment":          c.Comment,
+		"created_at":       c.CreatedAt,
+		"removable":        c.Removable,
+		"cleanup_schedule": c.EffectiveCleanupSchedule(),
+		"last_seen":        c.LastSeen,
+		"mounted":          ds.IsMountpoint(c.Path),
 	}
 }
 

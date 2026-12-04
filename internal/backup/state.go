@@ -104,6 +104,8 @@ func loadRetentionsLocked(datastorePath string) (map[string]RetentionPolicy, err
 // can apply it on its own schedule. An all-zero policy forgets the group: it
 // means "keep everything", and nothing may be deleted on its behalf.
 func RememberRetention(datastorePath, backupType, backupID string, p RetentionPolicy) error {
+	// A changed retention changes what the next cleanup removes.
+	MarkChanged(datastorePath)
 	stateMu.Lock()
 	defer stateMu.Unlock()
 	m, err := loadRetentionsLocked(datastorePath)

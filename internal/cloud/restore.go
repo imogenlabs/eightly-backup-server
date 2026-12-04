@@ -329,6 +329,8 @@ func importSnapshot(ctx context.Context, r objectReader, cs *bkp.ChunkStore, t T
 		result.BytesImported += int64(len(data))
 	}
 
+	// Counted before the first change outside the staging folder (EBS-189).
+	bkp.MarkChanged(localPath)
 	if err := os.MkdirAll(filepath.Dir(final), 0700); err != nil {
 		return err
 	}

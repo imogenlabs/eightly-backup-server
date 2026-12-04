@@ -19,6 +19,7 @@ interface DatastoreStatus {
   dedup_ratio: number;
   gc_status: {
     last_gc_time: string | null;
+    cleanup_skipped_since?: string | null;
     dedup_factor: number;
   };
 }
@@ -267,6 +268,11 @@ export default function SummaryTab({ name }: { name: string }) {
               {status?.gc_status?.last_gc_time ? formatDate(status.gc_status.last_gc_time) : 'Never'}
             </span>
           </div>
+          {status?.gc_status?.cleanup_skipped_since && (
+            <p className="text-xs text-muted-foreground">
+              Cleanup skipped: nothing changed since {formatDate(status.gc_status.cleanup_skipped_since)}.
+            </p>
+          )}
           <div className="flex justify-between py-1.5">
             <span className="text-xs text-muted-foreground">Dedup Factor</span>
             <span className="text-xs text-foreground font-mono">{(status?.gc_status?.dedup_factor ?? 1).toFixed(2)}x</span>

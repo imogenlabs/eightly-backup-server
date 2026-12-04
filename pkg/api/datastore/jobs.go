@@ -16,7 +16,8 @@ import (
 )
 
 func (h *Handler) handlePruneGC(w http.ResponseWriter, r *http.Request, dsName, jobName string) {
-	if c := h.authorizedGet(w, r, dsName); c == nil {
+	c := h.authorizedGet(w, r, dsName)
+	if c == nil {
 		return
 	}
 	jm, err := ds.NewJobManager(dsName)
@@ -34,6 +35,8 @@ func (h *Handler) handlePruneGC(w http.ResponseWriter, r *http.Request, dsName, 
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
 			return
 		}
+		// A prune policy changes what the next cleanup could remove.
+		bkp.MarkChanged(c.Path)
 		created, err := jm.PruneGC.Create(job)
 		if err != nil {
 			apierr.WriteError(w, r, http.StatusBadRequest, "could not create prune-gc job", err)
@@ -45,6 +48,7 @@ func (h *Handler) handlePruneGC(w http.ResponseWriter, r *http.Request, dsName, 
 			writeErr(w, http.StatusBadRequest, "job name required")
 			return
 		}
+		bkp.MarkChanged(c.Path)
 		if err := jm.PruneGC.Delete(jobName); err != nil {
 			apierr.WriteError(w, r, http.StatusBadRequest, "could not delete prune-gc job", err)
 			return

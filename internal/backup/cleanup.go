@@ -1,8 +1,11 @@
 package backup
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -49,6 +52,14 @@ func RunCleanupWithPolicy(datastorePath, job string, groups []string, policy Ret
 // pruneAndCollect prunes each group by its policy, collects garbage, reconciles
 // the chunk index and records the report as the last cleanup.
 func pruneAndCollect(datastorePath string, policies map[string]RetentionPolicy, active ActiveSessions, rep *CleanupReport, progress func(cur, total int, stage string)) (*CleanupReport, error) {
+	// Only the built-in pass may find the datastore clean: a job prunes its
+	// own groups by its own policy, which says nothing about the retentions
+	// the boxes sent. The counter is read before any work, so a change made
+	// while the pass runs is never taken for one it has dealt with.
+	builtin := rep.Job == ""
+	gen := ChangeGeneration(datastorePath)
+	settled := !uploading(datastorePath, active)
+
 	groups := make([]string, 0, len(policies))
 	for g := range policies {
 		groups = append(groups, g)
@@ -60,15 +71,31 @@ func pruneAndCollect(datastorePath string, policies map[string]RetentionPolicy, 
 		if !ok {
 			continue
 		}
-		res, perr := RunPruneSafe(datastorePath, backupType, backupID, policies[g], false, active)
+		prune := RunPruneSafe
+		if builtin {
+			prune = pruneGroup
+		}
+		res, perr := prune(datastorePath, backupType, backupID, policies[g], false, active)
 		if res != nil {
+			if res.YoungUnfinished > 0 {
+				settled = false
+			}
 			rep.SnapshotsRemoved += res.Removed
 			if res.Removed > 0 {
 				rep.GroupsPruned++
 			}
 		}
-		if perr != nil {
+		// A group whose folder is gone has nothing to prune; its remembered
+		// retention must not turn every cleanup into a failure.
+		// What an earlier prune left half-deleted is still an error.
+		switch {
+		case perr == nil:
+		case !errors.Is(perr, fs.ErrNotExist):
 			rep.Errors = append(rep.Errors, fmt.Sprintf("%s: %v", g, perr))
+		case res != nil:
+			for _, pe := range res.Errors {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("%s: %s", pe.Snapshot, pe.Reason))
+			}
 		}
 	}
 
@@ -77,6 +104,13 @@ func pruneAndCollect(datastorePath string, policies map[string]RetentionPolicy, 
 		rep.Errors = append(rep.Errors, "garbage collection failed: "+gerr.Error())
 	} else {
 		rep.GC = gc
+		if !builtin && gc.ChunksRemoved > 0 {
+			// A job's sweep is not the built-in pass's own work.
+			MarkChanged(datastorePath)
+		}
+		if gc.SkippedInflight > 0 || gc.DeleteFailures > 0 || gc.IndexFailures > 0 {
+			settled = false
+		}
 	}
 
 	// After collection, so a chunk just swept is not recorded again.
@@ -96,8 +130,33 @@ func pruneAndCollect(datastorePath string, policies map[string]RetentionPolicy, 
 	}); serr != nil {
 		log.Printf("[cleanup] could not record the report: %v", serr)
 	}
+	if builtin {
+		// Clean means another pass would find nothing to do: no error, nothing
+		// held back for an upload, no leftover still too young to remove.
+		// A chunk the index had no row for was invisible to this pass's
+		// sweep; the next pass can collect it, so this one is not the last word.
+		if settled && added == 0 && len(rep.Errors) == 0 {
+			markClean(datastorePath, gen)
+		} else {
+			clearClean(datastorePath)
+		}
+	}
 	if gerr != nil {
 		return rep, gerr
 	}
 	return rep, nil
+}
+
+// uploading reports whether an upload to this datastore is in progress.
+func uploading(datastorePath string, active ActiveSessions) bool {
+	if active == nil {
+		return false
+	}
+	root := changeKey(datastorePath) + string(filepath.Separator)
+	for _, d := range active.ActiveSnapDirs() {
+		if strings.HasPrefix(realPath(d)+string(filepath.Separator), root) {
+			return true
+		}
+	}
+	return false
 }

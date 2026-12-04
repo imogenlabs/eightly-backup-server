@@ -8,6 +8,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -23,11 +25,6 @@ import (
 
 const DefaultInterval = 60 * time.Second
 
-// CleanupInterval is how often every datastore is pruned by its groups' own
-// retention and garbage collected, with or without a configured prune-GC job
-// and whatever the boxes are doing (EOS-2704).
-const CleanupInterval = 6 * time.Hour
-
 type Scheduler struct {
 	dsMgr    *ds.Manager
 	cfgMgr   *cfg.Manager
@@ -37,9 +34,24 @@ type Scheduler struct {
 	mu      sync.Mutex
 	running map[string]bool // overlap guard, keyed by store:kind:job
 
-	// cleanupAttempt is when each store's cleanup last started. It backs the
-	// six-hour interval up if the pass's report cannot be written to disk.
-	cleanupAttempt map[string]time.Time
+	// cleanupLast is when each datastore's built-in cleanup last started or was
+	// skipped, kept in memory so a tick never has to read the datastore's state
+	// file. Keyed by name and path together: a datastore removed and added
+	// again under the same name may live somewhere else.
+	cleanupLast map[string]*time.Time
+
+	// cleanupAway marks a removable datastore that was not there when last
+	// looked for.
+	cleanupAway map[string]bool
+
+	// present reports whether a removable datastore's disk is connected.
+	present func(path string) bool
+
+	// cleanupDisk is the chunk-store folder each removable datastore had when
+	// last looked at, and diskAt reads it: a different folder at the same
+	// path is a different disk.
+	cleanupDisk map[string]os.FileInfo
+	diskAt      func(path string) os.FileInfo
 
 	// The three copy engines, swappable so tests can fail a single snapshot.
 	pushToRemote   func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
@@ -58,7 +70,14 @@ func New(dsMgr *ds.Manager, cfgMgr *cfg.Manager, active bkp.ActiveSessions) *Sch
 		interval: DefaultInterval,
 		running:  map[string]bool{},
 
-		cleanupAttempt: map[string]time.Time{},
+		cleanupLast: map[string]*time.Time{},
+		cleanupAway: map[string]bool{},
+		cleanupDisk: map[string]os.FileInfo{},
+		diskAt: func(path string) os.FileInfo {
+			fi, _ := os.Stat(filepath.Join(path, ".chunks"))
+			return fi
+		},
+		present: func(path string) bool { return bkp.NewChunkStore(path).IsInitialized() },
 
 		pushToRemote: func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error) {
 			return syncengine.RunPush(path, c, remoteDS, progress)
@@ -126,45 +145,112 @@ func (s *Scheduler) tick(now time.Time) {
 	}
 }
 
-// maybeCleanup starts a retention-and-collection pass when the datastore's last
-// one is older than CleanupInterval. The last pass is read from the datastore's
-// own record, so a restart neither skips a due pass nor repeats a recent one.
+// maybeCleanup starts a retention-and-collection pass when one is due by the
+// datastore's cleanup schedule. When nothing has changed since the last pass
+// left the datastore clean, the pass is skipped without opening a file on it,
+// so an idle array's drives stay asleep (EBS-189).
 func (s *Scheduler) maybeCleanup(store ds.Config, now time.Time) {
 	if !s.cleanupDueFor(store, now) {
+		return
+	}
+	if since, clean := bkp.CleanSince(store.Path); clean {
+		s.skipCleanup(store, now, since)
 		return
 	}
 	s.launch(store.Name+":cleanup", "", func() { s.runCleanup(store) }, func(string) error { return nil })
 }
 
-// cleanupDueFor takes the later of the datastore's recorded last pass and this
-// process's last attempt, so a lost report cannot cause a pass every tick.
-func (s *Scheduler) cleanupDueFor(store ds.Config, now time.Time) bool {
-	var last *time.Time
-	if st, _ := bkp.LoadState(store.Path); st != nil {
-		switch {
-		case st.LastBuiltinCleanup != nil:
-			last = st.LastBuiltinCleanup
-		case st.LastCleanup != nil && st.LastCleanup.Job == "":
-			// Recorded before the built-in pass had its own clock.
-			last = &st.LastCleanup.FinishedAt
-		}
-	}
+// skipCleanup counts a skipped pass as this cycle's pass, so it is not due again
+// on the next tick, and reports it from memory only.
+func (s *Scheduler) skipCleanup(store ds.Config, now, since time.Time) {
 	s.mu.Lock()
-	if at, ok := s.cleanupAttempt[store.Name]; ok && (last == nil || at.After(*last)) {
-		last = &at
-	}
+	s.cleanupLast[cleanupKey(store)] = &now
 	s.mu.Unlock()
-	return cleanupDue(last, now)
+	bkp.NoteSkipped(store.Path)
+	t := tasks.Default.Start(store.Name, "cleanup", now)
+	tasks.Default.Finish(t, nil, now)
+	tasks.Default.Progress(t, 0, 0, "Cleanup skipped: nothing changed since "+since.UTC().Format("2006-01-02 15:04 UTC"), now)
+	log.Printf("[scheduler] %s: cleanup skipped, nothing changed since %s", store.Name, since.UTC().Format(time.RFC3339))
 }
 
-func cleanupDue(last *time.Time, now time.Time) bool {
-	return last == nil || now.Sub(*last) >= CleanupInterval
+func cleanupKey(store ds.Config) string { return store.Name + "\x00" + store.Path }
+
+// cleanupDueFor reports whether the datastore's cleanup schedule has come
+// round. The last pass is read from the datastore's own record once, the first
+// time this name and path is seen, so a restart neither skips a due pass nor
+// repeats a recent one; after that it is kept in memory, and set when a pass
+// starts so a lost report cannot cause a pass every tick. A removable disk that
+// is not connected is neither read nor remembered, and is read afresh when it
+// comes back.
+func (s *Scheduler) cleanupDueFor(store ds.Config, now time.Time) bool {
+	key := cleanupKey(store)
+	if store.Removable {
+		// Judged by the datastore itself, not by its path being a mount point:
+		// a removable datastore may be a folder on the disk.
+		if !s.present(store.Path) {
+			s.mu.Lock()
+			s.cleanupAway[key] = true
+			s.mu.Unlock()
+			return false
+		}
+		// A disk swapped for another between two looks was never seen away:
+		// the folder at the path is then a different folder.
+		disk := s.diskAt(store.Path)
+		if disk == nil {
+			// It is there but could not be looked at. What was last seen is
+			// kept, and cleanup waits until it can be told which disk this is.
+			return false
+		}
+		s.mu.Lock()
+		was := s.cleanupDisk[key]
+		swapped := was != nil && !os.SameFile(was, disk)
+		s.cleanupDisk[key] = disk
+		if s.cleanupAway[key] || swapped {
+			// Back after being away, or another disk: its own record says when
+			// it was last cleaned, not what this server remembers, and
+			// whatever was true of the datastore before may not be true now.
+			delete(s.cleanupAway, key)
+			delete(s.cleanupLast, key)
+			bkp.MarkChanged(store.Path)
+		}
+		s.mu.Unlock()
+	}
+	s.mu.Lock()
+	last, seen := s.cleanupLast[key]
+	s.mu.Unlock()
+	if !seen {
+		last = lastBuiltinCleanup(store.Path)
+		s.mu.Lock()
+		s.cleanupLast[key] = last
+		s.mu.Unlock()
+	}
+	return cleanupDue(last, now, scheduleInterval(store.EffectiveCleanupSchedule()))
+}
+
+func lastBuiltinCleanup(path string) *time.Time {
+	st, _ := bkp.LoadState(path)
+	if st == nil {
+		return nil
+	}
+	switch {
+	case st.LastBuiltinCleanup != nil:
+		return st.LastBuiltinCleanup
+	case st.LastCleanup != nil && st.LastCleanup.Job == "":
+		// Recorded before the built-in pass had its own clock.
+		return &st.LastCleanup.FinishedAt
+	}
+	return nil
+}
+
+func cleanupDue(last *time.Time, now time.Time, interval time.Duration) bool {
+	return last == nil || now.Sub(*last) >= interval
 }
 
 func (s *Scheduler) runCleanup(store ds.Config) {
 	defer bkp.LockStore(store.Path)()
+	started := time.Now()
 	s.mu.Lock()
-	s.cleanupAttempt[store.Name] = time.Now()
+	s.cleanupLast[cleanupKey(store)] = &started
 	s.mu.Unlock()
 	t := tasks.Default.Start(store.Name, "cleanup", time.Now())
 	rep, err := bkp.RunCleanup(store.Path, s.active)

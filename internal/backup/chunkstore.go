@@ -4,7 +4,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -259,6 +261,7 @@ func (cs *ChunkStore) PutChunk(hexDigest string, data []byte) (bool, error) {
 // disk, the old one stays readable, so a full disk or a failed write never
 // loses a chunk.
 func (cs *ChunkStore) ReplaceChunk(hexDigest string, data []byte) error {
+	MarkChanged(cs.basePath)
 	actual := sha256.Sum256(data)
 	if hex.EncodeToString(actual[:]) != hexDigest {
 		return fmt.Errorf("chunk digest mismatch for %s", hexDigest)
@@ -278,6 +281,7 @@ func (cs *ChunkStore) writeStored(hexDigest string, stored []byte) (bool, error)
 	if err != nil {
 		return false, err
 	}
+	MarkChanged(cs.basePath)
 	if err := ensureBucket(p); err != nil {
 		return false, fmt.Errorf("create chunk bucket: %w", err)
 	}
@@ -445,8 +449,13 @@ func (cs *ChunkStore) ListAllDigests() ([]string, error) {
 	for i := 0; i < 65536; i++ {
 		dir := filepath.Join(cs.chunksPath, fmt.Sprintf("%04x", i))
 		entries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // buckets are made on first use
+		}
 		if err != nil {
-			continue
+			// A bucket that cannot be listed may hold chunks: saying it is
+			// empty would hide them from whoever asked.
+			return nil, fmt.Errorf("list chunk bucket %04x: %w", i, err)
 		}
 		for _, e := range entries {
 			if e.IsDir() || isTmpName(e.Name()) {

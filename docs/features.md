@@ -33,6 +33,8 @@ A datastore keeps whatever its retention policy says: the last N snapshots, and 
 
 Pruning removes snapshots. **Garbage collection** then removes chunks no snapshot uses any more. They are run together as one job. Garbage collection reads the snapshot indexes to see which chunks are in use, so it does not depend on file access times and mount options like `noatime` make no difference. A backup that is still running is never touched: its chunks are protected until it finishes.
 
+The server also cleans up on its own, whether or not you schedule a job: it removes what each machine's own retention has expired, then collects the freed chunks. This runs once a day by default; an administrator can set **Cleanup schedule** on the datastore's **Options** tab to hourly, daily, weekly or monthly. When nothing has been backed up, removed, pulled or changed since the last cleanup, the next one is skipped without reading the datastore, so the drives of an idle disk array can stay asleep. A skip is never trusted for more than a week: once the last full cleanup is that old, the next scheduled one runs in full whatever has or has not changed. Space from a removed backup comes back at a cleanup that follows it; run garbage collection by hand to get it back sooner. Either one keeps any unused chunk that a backup still uploading might need, so such a chunk may be reclaimed at a later cleanup, once no upload that was running needs it.
+
 ## Verify and repair
 
 A verify job re-reads every chunk, checks its checksum and its encryption tag, and checks that every snapshot's signed manifest is intact. If a chunk is damaged and the datastore has a remote that holds a good copy, the chunk is fetched again and put back.

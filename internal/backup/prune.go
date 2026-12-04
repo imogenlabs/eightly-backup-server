@@ -33,6 +33,9 @@ type PruneResult struct {
 	// session, untouched for abandonedAfter) that prune deleted, so the UI and
 	// log can say "removed N abandoned uploads" (EBS-201).
 	RemovedAbandoned []string `json:"removed_abandoned,omitempty"`
+	// YoungUnfinished counts unfinished upload folders left alone because they
+	// are not yet abandonedAfter old: a later prune still has them to remove.
+	YoungUnfinished int `json:"-"`
 	// Errors lists every snapshot retention marked expired and the server could
 	// not delete. Such a snapshot is neither removed nor "kept": it is a failure
 	// the caller has to hear about (EOS-2704).
@@ -133,6 +136,7 @@ func removeSnapshot(datastorePath, dir string) (moved bool, err error) {
 // RemoveSnapshot deletes a backup folder in one step, as prune does: it is
 // moved out of the backup tree, then deleted.
 func RemoveSnapshot(datastorePath, dir string) error {
+	MarkChanged(datastorePath)
 	_, err := removeSnapshot(datastorePath, dir)
 	return err
 }
@@ -170,6 +174,17 @@ func RunPrune(datastorePath, backupType, backupID string, policy RetentionPolicy
 // destroy the upload in progress. active (may be nil) supplies the set of live
 // snapshot directories to force-keep.
 func RunPruneSafe(datastorePath, backupType, backupID string, policy RetentionPolicy, dryRun bool, active ActiveSessions) (*PruneResult, error) {
+	res, err := pruneGroup(datastorePath, backupType, backupID, policy, dryRun, active)
+	if res != nil && !dryRun && (res.Removed > 0 || len(res.RemovedAbandoned) > 0) {
+		// What it removed left chunks for the next cleanup to collect.
+		MarkChanged(datastorePath)
+	}
+	return res, err
+}
+
+// pruneGroup is RunPruneSafe without the change mark, for the built-in cleanup,
+// which collects what it prunes in the same pass.
+func pruneGroup(datastorePath, backupType, backupID string, policy RetentionPolicy, dryRun bool, active ActiveSessions) (*PruneResult, error) {
 	var leftover []PruneError
 	if !dryRun {
 		leftover = clearRemoving(datastorePath)
@@ -177,7 +192,13 @@ func RunPruneSafe(datastorePath, backupType, backupID string, policy RetentionPo
 	groupPath := filepath.Join(datastorePath, backupType, backupID)
 	entries, err := os.ReadDir(groupPath)
 	if err != nil {
-		return nil, fmt.Errorf("read group dir %s: %w", groupPath, err)
+		err = fmt.Errorf("read group dir %s: %w", groupPath, err)
+		if len(leftover) > 0 {
+			// What an earlier prune could not finish deleting is reported even
+			// when this group cannot be read.
+			return &PruneResult{DryRun: dryRun, Errors: leftover}, err
+		}
+		return nil, err
 	}
 
 	// Build the set of live snapshot directories (absolute, cleaned) so they can
@@ -272,6 +293,7 @@ func RunPruneSafe(datastorePath, backupType, backupID string, policy RetentionPo
 			continue
 		}
 		if pruneNow().Sub(newestMtime(dir)) <= abandonedAfter {
+			result.YoungUnfinished++
 			continue
 		}
 		if !dryRun {

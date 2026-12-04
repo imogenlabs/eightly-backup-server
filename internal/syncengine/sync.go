@@ -305,6 +305,9 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 	// A healed snapshot's old copy is moved aside, the new one put in its
 	// place, and only then the old one deleted: a failure in between never
 	// leaves neither.
+	// Counted before the first rename, so a publish that fails part-way still
+	// tells the next cleanup to look (EBS-189).
+	bkp.MarkChanged(localPath)
 	if heal {
 		// The copy here is the remote's own manifest byte for byte, and every
 		// file just downloaded was checked against that manifest, so each file

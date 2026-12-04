@@ -59,7 +59,7 @@ export default function DatastoreDetail() {
       {activeTab === 'prune-gc' && <PruneGCTab name={name} />}
       {activeTab === 'sync-jobs' && <SyncJobsTab name={name} />}
       {activeTab === 'verify-jobs' && <VerifyJobsTab name={name} />}
-      {activeTab === 'options' && <OptionsTab name={name} />}
+      {activeTab === 'options' && <OptionsTab key={name} name={name} />}
       {activeTab === 'permissions' && <PermissionsTab name={name} />}
     </div>
   );
