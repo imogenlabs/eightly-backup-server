@@ -11,6 +11,7 @@ interface PreflightWarning { level: 'warning' | 'info'; message: string }
 interface Preflight {
   filesystem?: string;
   network: boolean;
+  array: boolean;
   rotational: boolean | null;
   free_gb: number;
   warnings: PreflightWarning[];

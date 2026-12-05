@@ -22,7 +22,7 @@ export default function OptionsTab({ name }: { name: string }) {
   const [options, setOptions] = useState<DatastoreOptions | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [comment, setComment] = useState('');
+  const [comment, setComment] = useState({ value: '', edited: false });
   const [removable, setRemovable] = useState({ value: false, edited: false });
   // edited is true only once the schedule was changed here: nothing else may send it.
   const [schedule, setSchedule] = useState({ value: 'daily', edited: false });
@@ -30,22 +30,19 @@ export default function OptionsTab({ name }: { name: string }) {
   const [success, setSuccess] = useState('');
 
   useEffect(() => {
-    // Nothing typed or loaded for another datastore may be saved to this one.
-    setOptions(null);
-    setComment('');
-    setRemovable({ value: false, edited: false });
-    // A reply that arrives after the datastore has changed is not for this tab.
+    // The tab is mounted afresh for each datastore (keyed by name), so it
+    // starts empty. A reply that arrives after it is gone is not for it.
     let stale = false;
-    setSchedule({ value: 'daily', edited: false });
-    setLoading(true);
     fetch(`/api/datastores/${name}/options`, { credentials: 'include' })
       .then((r) => r.json())
       .then((d) => {
         if (!stale && d.success && d.data) {
           setOptions(d.data);
-          setComment(d.data.comment ?? '');
+          setComment({ value: d.data.comment ?? '', edited: false });
           setRemovable({ value: !!d.data.removable, edited: false });
           setSchedule({ value: d.data.cleanup_schedule ?? 'daily', edited: false });
+        } else if (!stale) {
+          setError(d.error || 'Could not load this datastore\'s options.');
         }
       })
       .catch((e) => {
@@ -65,12 +62,13 @@ export default function OptionsTab({ name }: { name: string }) {
     setSaving(true);
     const sent = schedule;
     const sentRemovable = removable;
+    const sentComment = comment;
     try {
       const res = await apiFetch(`/api/datastores/${name}/options`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          comment,
+          ...(sentComment.edited ? { comment: sentComment.value } : {}),
           // Sent only when changed here, so one edit never undoes what someone
           // else has changed since this tab loaded.
           ...(sentRemovable.edited ? { removable: sentRemovable.value } : {}),
@@ -80,6 +78,8 @@ export default function OptionsTab({ name }: { name: string }) {
       const data = await res.json();
       if (!data.success) { setError(data.error); return; }
       setOptions(data.data);
+      // The box takes what the server kept, unless it was typed in again meanwhile.
+      setComment((cur) => (cur === sentComment ? { value: data.data.comment ?? '', edited: false } : cur));
       // Show what the server now holds, unless the schedule was changed again
       // while this save was on its way.
       setRemovable((cur) => (cur === sentRemovable ? { value: !!data.data.removable, edited: false } : cur));
@@ -110,7 +110,7 @@ export default function OptionsTab({ name }: { name: string }) {
         </div>
         <div className="space-y-2">
           <Label>Comment</Label>
-          <Input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Optional description" />
+          <Input value={comment.value} onChange={(e) => setComment({ value: e.target.value, edited: true })} placeholder="Optional description" />
         </div>
         <div className="space-y-2">
           <Label htmlFor="cleanup-schedule">Cleanup schedule</Label>
@@ -126,8 +126,8 @@ export default function OptionsTab({ name }: { name: string }) {
             <option value="monthly">Monthly</option>
           </select>
           <p className="text-xs text-muted-foreground">
-            How often expired backups are removed and their space freed. A cleanup is skipped when nothing has changed
-            since the last one, so idle drives can stay asleep.
+            How often expired backups are removed and their space freed. A cleanup that finds nothing changed since the
+            last one is skipped without reading the drives. Once the last full cleanup is a week old, the next scheduled one runs in full.
           </p>
         </div>
 
