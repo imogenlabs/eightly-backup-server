@@ -6,6 +6,7 @@ import { formatBytes, formatDate } from '@/lib/utils';
 import { Loader2, Play } from 'lucide-react';
 import { apiFetch } from '../../../services/api';
 import RecoveryCard from './RecoveryCard';
+import PausedNotice, { type CleanupPause } from './PausedNotice';
 
 interface DatastoreStatus {
   total: number;
@@ -20,6 +21,7 @@ interface DatastoreStatus {
   gc_status: {
     last_gc_time: string | null;
     cleanup_skipped_since?: string | null;
+    paused?: CleanupPause | null;
     dedup_factor: number;
   };
 }
@@ -165,6 +167,9 @@ export default function SummaryTab({ name }: { name: string }) {
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      {status?.gc_status.paused && (
+        <PausedNotice key={name} name={name} pause={status.gc_status.paused} onChanged={loadStatus} />
+      )}
       <Card>
         <CardHeader className="pb-2">
           <CardTitle className="text-sm">Usage</CardTitle>

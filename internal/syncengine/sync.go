@@ -335,6 +335,7 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 		// Again now it is in place: a verify that listed the datastore
 		// between the first mark and here did not see this backup.
 		bkp.MarkChanged(localPath)
+		bkp.NoteSnapshotPublished(localPath, finalDir)
 		return nil
 	}
 	if err := os.Rename(tmpDir, finalDir); err != nil {
@@ -342,6 +343,7 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 	}
 	committed = true
 	bkp.MarkChanged(localPath)
+	bkp.NoteSnapshotPublished(localPath, finalDir)
 	return nil
 }
 

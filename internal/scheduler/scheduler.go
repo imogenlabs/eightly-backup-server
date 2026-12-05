@@ -259,9 +259,17 @@ func (s *Scheduler) runCleanup(store ds.Config) {
 	s.mu.Unlock()
 	t := tasks.Default.Start(store.Name, "cleanup", time.Now())
 	rep, err := bkp.RunCleanup(store.Path, s.active)
-	tasks.Default.Finish(t, err, time.Now())
+	if rep != nil && len(rep.Paused) > 0 {
+		tasks.Default.Paused(t, pausedStage(rep), time.Now())
+	} else {
+		tasks.Default.Finish(t, err, time.Now())
+	}
 	if rep == nil {
 		log.Printf("[scheduler] %s: cleanup failed: %v", store.Name, err)
+		return
+	}
+	if len(rep.Paused) > 0 {
+		s.alertPaused(store, rep)
 		return
 	}
 	freed := "no garbage collection result"
@@ -425,18 +433,26 @@ func (s *Scheduler) repairSourceFor(name string) bkp.RepairSource {
 }
 
 // alert sends a notification to every enabled target (best-effort).
-func (s *Scheduler) alert(subject, body string) {
+// alert sends to every enabled notification target. It reports false only
+// when there were targets and none could be reached, so the caller can try
+// again later.
+func (s *Scheduler) alert(subject, body string) bool {
 	if s.cfgMgr == nil {
-		return
+		return true
 	}
+	sent, failed := 0, 0
 	for _, n := range s.cfgMgr.Notifications.List() {
 		if !n.Enabled {
 			continue
 		}
 		if err := notify.Send(n.Type, n.Endpoint, n.AllowPrivate, subject, body); err != nil {
 			log.Printf("[scheduler] alert to %q failed: %v", n.Name, err)
+			failed++
+			continue
 		}
+		sent++
 	}
+	return sent > 0 || failed == 0
 }
 
 func (s *Scheduler) runPruneGC(store ds.Config, job ds.PruneGCJob) {
@@ -457,14 +473,55 @@ func (s *Scheduler) runPruneGC(store ds.Config, job ds.PruneGCJob) {
 	rep, err := bkp.RunCleanupWithPolicy(store.Path, job.Name, groups, policy, s.active, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
-	tasks.Default.Finish(t, err, time.Now())
+	if rep != nil && len(rep.Paused) > 0 {
+		tasks.Default.Paused(t, pausedStage(rep), time.Now())
+	} else {
+		tasks.Default.Finish(t, err, time.Now())
+	}
 	if err != nil {
 		log.Printf("[scheduler] %s: gc failed: %v", store.Name, err)
 	}
 	if rep != nil {
+		s.alertPaused(store, rep)
 		for _, e := range rep.Errors {
 			log.Printf("[scheduler] %s: %s", store.Name, e)
 		}
+	}
+}
+
+// pausedStage is what a paused pass's task says it did.
+func pausedStage(rep *bkp.CleanupReport) string {
+	if rep.SnapshotsRemoved > 0 {
+		return fmt.Sprintf("retention removed %d expired backup(s), no chunk deleted: %s", rep.SnapshotsRemoved, rep.Paused[0])
+	}
+	return "nothing deleted: " + rep.Paused[0]
+}
+
+// alertPaused tells the owner, once per pause, that cleanup deleted nothing
+// because backups have gone that the server did not remove (EBS-220).
+func (s *Scheduler) alertPaused(store ds.Config, rep *bkp.CleanupReport) {
+	if len(rep.Paused) == 0 {
+		return
+	}
+	if rep.SnapshotsRemoved > 0 {
+		log.Printf("[scheduler] %s: cleanup paused after retention removed %d expired backup(s); no chunk deleted: %s", store.Name, rep.SnapshotsRemoved, rep.Paused[0])
+	} else {
+		log.Printf("[scheduler] %s: cleanup paused, nothing deleted: %s", store.Name, rep.Paused[0])
+	}
+	pause, ok := bkp.PauseToAlert(store.Path)
+	if !ok {
+		return
+	}
+	deleted := "Nothing was deleted."
+	if pause.SnapshotsRemoved > 0 {
+		// Retention ran before the collection found the problem; the count is
+		// kept with the pause, so an alert sent on a later try still says so.
+		deleted = fmt.Sprintf("Before cleanup paused, retention removed %d expired backup(s). No backup data (chunks) was deleted.", pause.SnapshotsRemoved)
+	}
+	body := strings.Join(pause.Reasons, "\n") + "\n\n" + deleted + " If a disk is absent, bring it back and the next cleanup carries on by itself. " +
+		"If these backups are really gone, open the datastore's Summary tab and choose \"They are gone, carry on\"."
+	if s.alert("Backup server paused cleanup: "+store.Name, body) {
+		bkp.PauseAlerted(store.Path, pause.Key)
 	}
 }
 

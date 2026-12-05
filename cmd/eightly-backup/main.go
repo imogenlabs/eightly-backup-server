@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/audit"
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	cfgstore "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
@@ -85,6 +86,15 @@ func main() {
 	dsMgr, err := ds.NewManager()
 	if err != nil {
 		log.Fatalf("datastore manager init failed: %v", err)
+	}
+	// Cleanup checks what is on disk against each datastore's list of backups;
+	// that a list exists is kept with the datastore's registration (EBS-220).
+	bkp.InventoryStarted = dsMgr.InventoryStarted
+	bkp.MarkInventoryStarted = dsMgr.MarkInventoryStarted
+	// A server older than the list drops that record when it saves the
+	// registrations; a list that is there puts it back.
+	for _, store := range dsMgr.List() {
+		bkp.NoteExistingInventory(store.Path)
 	}
 
 	nodeHandler := node.NewHandler(dsMgr)

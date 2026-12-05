@@ -345,6 +345,7 @@ func importSnapshot(ctx context.Context, r objectReader, cs *bkp.ChunkStore, t T
 	// Again now it is in place: a verify that listed the datastore between
 	// the first mark and here did not see this backup.
 	bkp.MarkChanged(localPath)
+	bkp.NoteSnapshotPublished(localPath, final)
 	return nil
 }
 

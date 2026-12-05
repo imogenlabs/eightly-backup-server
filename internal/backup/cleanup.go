@@ -60,6 +60,28 @@ func pruneAndCollect(datastorePath string, policies map[string]RetentionPolicy, 
 	gen := ChangeGeneration(datastorePath)
 	settled := !uploading(datastorePath, active)
 
+	// Nothing is pruned or collected while backups are missing that the server
+	// did not remove (EBS-220). The pass is not settled, so the next one looks
+	// again; when the disk is back it carries on by itself.
+	paused := func(p *CollectionPaused) (*CleanupReport, error) {
+		rep.Paused = p.Texts(pauseReasonsShown)
+		NotePausedRemovals(datastorePath, rep.SnapshotsRemoved)
+		if builtin {
+			clearClean(datastorePath)
+		}
+		rep.FinishedAt = time.Now().UTC()
+		if serr := updateState(datastorePath, func(st *State) { st.LastCleanup = rep }); serr != nil {
+			log.Printf("[cleanup] could not record the paused pass: %v", serr)
+		}
+		return rep, nil
+	}
+	if err := CheckBeforeCleanup(datastorePath, active); err != nil {
+		var p *CollectionPaused
+		if errors.As(err, &p) {
+			return paused(p)
+		}
+	}
+
 	groups := make([]string, 0, len(policies))
 	for g := range policies {
 		groups = append(groups, g)
@@ -71,7 +93,7 @@ func pruneAndCollect(datastorePath string, policies map[string]RetentionPolicy, 
 		if !ok {
 			continue
 		}
-		prune := RunPruneSafe
+		prune := pruneAndMark
 		if builtin {
 			prune = pruneGroup
 		}
@@ -100,6 +122,10 @@ func pruneAndCollect(datastorePath string, policies map[string]RetentionPolicy, 
 	}
 
 	gc, gerr := RunGCSafe(datastorePath, active, progress)
+	var gcPaused *CollectionPaused
+	if errors.As(gerr, &gcPaused) {
+		return paused(gcPaused)
+	}
 	if gerr != nil {
 		rep.Errors = append(rep.Errors, "garbage collection failed: "+gerr.Error())
 	} else {

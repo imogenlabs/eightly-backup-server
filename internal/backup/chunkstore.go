@@ -100,6 +100,31 @@ func (cs *ChunkStore) openFromDisk(stored []byte) ([]byte, error) {
 // identical, just deferred.
 func (cs *ChunkStore) Init() error {
 	// Backup data is owner-only (SA-020 / EBS-91): 0700 dirs, 0600 files.
+	// A chunk store made now, in a datastore with no backup folder, is a new
+	// datastore: its list of backups starts here, complete (EBS-220). That the
+	// list exists goes on record first, and a failure to record it stops here,
+	// before the chunk folder is made, so the next try starts over: a list
+	// nobody knows about protects nothing once it is lost.
+	datastorePath := filepath.Dir(cs.chunksPath)
+	_, serr := os.Stat(cs.chunksPath)
+	fresh := errors.Is(serr, fs.ErrNotExist) && freshDatastore(datastorePath)
+	if fresh && !InventoryStarted(datastorePath) {
+		if err := MarkInventoryStarted(datastorePath); err != nil {
+			return fmt.Errorf("record the datastore's list of backups: %w", err)
+		}
+	}
+	if fresh {
+		// Before the chunk folder: a second upload that finds the chunk
+		// folder made must find the list there too.
+		if err := os.MkdirAll(datastorePath, 0700); err != nil {
+			return fmt.Errorf("create datastore folder %s: %w", datastorePath, err)
+		}
+		// A chunk folder without its list would let the first backups go
+		// unlisted, so no list means no chunk folder: the next try starts over.
+		if err := startInventory(datastorePath); err != nil {
+			return fmt.Errorf("start the datastore's list of backups: %w", err)
+		}
+	}
 	if err := os.MkdirAll(cs.chunksPath, 0700); err != nil {
 		return fmt.Errorf("create chunk root %s: %w", cs.chunksPath, err)
 	}

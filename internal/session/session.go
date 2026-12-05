@@ -544,6 +544,9 @@ func (sm *SessionManager) Finish(sessionID string) (m *chunkfmt.Manifest, err er
 		return nil, fmt.Errorf("write manifest: %w", werr)
 	}
 
+	// The server now knows it has this backup: cleanup pauses if it vanishes.
+	bkp.NoteSnapshotPublished(s.StorePath, s.SnapDir)
+
 	log.Printf("[backup] session %s finished: %d chunks, %d files", sessionID[:8], chunks, len(m.Files))
 	return m, nil
 }

@@ -37,6 +37,9 @@ type CleanupReport struct {
 	// Job names the scheduled prune-and-GC job that ran this pass; empty for
 	// the built-in pass that applies each group's remembered retention.
 	Job string `json:"job,omitempty"`
+	// Paused holds the reasons when the pass deleted nothing because backups
+	// have vanished (EBS-220).
+	Paused []string `json:"paused,omitempty"`
 }
 
 // State is the persisted record of cleanup work.
@@ -48,6 +51,9 @@ type State struct {
 	// jobs also fill LastCleanup, so the built-in pass is timed by this alone:
 	// an hourly job must not keep remembered retentions from ever running.
 	LastBuiltinCleanup *time.Time `json:"last_builtin_cleanup,omitempty"`
+	// GCPaused is set while cleanup refuses to delete because backups have
+	// gone that the server did not remove (EBS-220).
+	GCPaused *GCPause `json:"gc_paused,omitempty"`
 }
 
 // LoadState reads the state; a datastore that has never been cleaned returns an
@@ -82,6 +88,7 @@ func recordGC(datastorePath string, res *GCResult, at time.Time) error {
 	return updateState(datastorePath, func(st *State) {
 		st.LastGCTime = &at
 		st.LastGC = res
+		st.GCPaused = nil
 	})
 }
 

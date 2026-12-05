@@ -18,6 +18,9 @@ type GCStatus struct {
 	// scheduled prune-and-collect pass (EOS-2704).
 	LastGC      *bkp.GCResult      `json:"last_gc,omitempty"`
 	LastCleanup *bkp.CleanupReport `json:"last_cleanup,omitempty"`
+	// Paused is set while cleanup deletes nothing because backups have gone
+	// that the server did not remove (EBS-220).
+	Paused *bkp.GCPause `json:"paused,omitempty"`
 	// CleanupSkippedSince is set when a scheduled cleanup found nothing had
 	// changed since this time and did not run. Held in memory by the server,
 	// never read from the datastore (EBS-189).
@@ -89,6 +92,7 @@ func GetStatus(datastorePath string) (*Status, error) {
 			DedupFactor: dedupRatio,
 			LastGC:      cleanup.LastGC,
 			LastCleanup: cleanup.LastCleanup,
+			Paused:      cleanup.GCPaused,
 		},
 	}
 	if at, ok := bkp.SkippedSince(datastorePath); ok {

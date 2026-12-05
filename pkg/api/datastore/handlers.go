@@ -206,6 +206,8 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 		h.handleContent(w, r, name)
 	case "gc":
 		h.handleGC(w, r, name)
+	case "gc-accept":
+		h.handleGCAccept(w, r, name)
 	case "verify":
 		h.handleVerify(w, r, name)
 	case "tasks":

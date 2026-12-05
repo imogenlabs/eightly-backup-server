@@ -24,6 +24,11 @@ func TestEBS189_ImportingASnapshotCountsAsAChange(t *testing.T) {
 	if err := os.Rename(imported, other); err != nil {
 		t.Fatal(err)
 	}
+	// The folder was moved by hand, which cleanup would rightly stop at
+	// (EBS-220); this test is about the change mark, so start the list again.
+	if err := os.Remove(filepath.Join(dir, ".ebs-inventory.json")); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := bkp.RunCleanup(dir, nil); err != nil {
 		t.Fatal(err)
 	}

@@ -137,7 +137,12 @@ func removeSnapshot(datastorePath, dir string) (moved bool, err error) {
 // moved out of the backup tree, then deleted.
 func RemoveSnapshot(datastorePath, dir string) error {
 	MarkChanged(datastorePath)
-	_, err := removeSnapshot(datastorePath, dir)
+	moved, err := removeSnapshot(datastorePath, dir)
+	if moved || err == nil {
+		if ferr := forgetSnapshots(datastorePath, dir); ferr != nil && err == nil {
+			err = ferr
+		}
+	}
 	return err
 }
 
@@ -173,7 +178,28 @@ func RunPrune(datastorePath, backupType, backupID string, policy RetentionPolicy
 // manifest yet, so a retention sweep that runs mid-backup would RemoveAll it and
 // destroy the upload in progress. active (may be nil) supplies the set of live
 // snapshot directories to force-keep.
+//
+// It removes nothing while backups are missing that the server did not remove
+// (EBS-220): it returns *CollectionPaused.
 func RunPruneSafe(datastorePath, backupType, backupID string, policy RetentionPolicy, dryRun bool, active ActiveSessions) (*PruneResult, error) {
+	if !dryRun {
+		if err := CheckBeforeCleanup(datastorePath, active); err != nil {
+			return nil, err
+		}
+	}
+	return pruneAndMark(datastorePath, backupType, backupID, policy, dryRun, active)
+}
+
+// RunPruneAfterCheck is RunPruneSafe for a caller that has just made
+// CheckBeforeCleanup itself, under the store lock, and must act between the
+// check and the prune (the prune button saves the box's retention there).
+func RunPruneAfterCheck(datastorePath, backupType, backupID string, policy RetentionPolicy, dryRun bool, active ActiveSessions) (*PruneResult, error) {
+	return pruneAndMark(datastorePath, backupType, backupID, policy, dryRun, active)
+}
+
+// pruneAndMark is RunPruneSafe without the check for vanished backups, for a
+// caller that has just made it.
+func pruneAndMark(datastorePath, backupType, backupID string, policy RetentionPolicy, dryRun bool, active ActiveSessions) (*PruneResult, error) {
 	res, err := pruneGroup(datastorePath, backupType, backupID, policy, dryRun, active)
 	if res != nil && !dryRun && (res.Removed > 0 || len(res.RemovedAbandoned) > 0) {
 		// What it removed left chunks for the next cleanup to collect.
@@ -259,6 +285,14 @@ func pruneGroup(datastorePath, backupType, backupID string, policy RetentionPoli
 	}
 
 	result := &PruneResult{DryRun: dryRun, Errors: leftover}
+	// Folders this call takes out of the backup tree, to come off the list of
+	// known backups in one write.
+	var removed []string
+	defer func() {
+		if ferr := forgetSnapshots(datastorePath, removed...); ferr != nil {
+			log.Printf("[prune] could not update the list of backups: %v", ferr)
+		}
+	}()
 	for _, s := range snapshots {
 		ts := s.time.UTC().Format("2006-01-02T15:04:05Z")
 		// An active upload's directory is force-kept even if retention would drop
@@ -274,6 +308,13 @@ func pruneGroup(datastorePath, backupType, backupID string, policy RetentionPoli
 			continue
 		}
 		if !dryRun {
+			// Still there? A backup that has gone since the check (its disk
+			// dropped out) is not one this prune removed: it stays on the list
+			// of known backups, and the next cleanup pauses for it.
+			if _, serr := os.Stat(filepath.Join(s.dir, "index.json")); serr != nil {
+				result.Errors = append(result.Errors, PruneError{Snapshot: ts, Reason: "the backup was no longer there when it came to be removed"})
+				continue
+			}
 			moved, err := removeSnapshot(datastorePath, s.dir)
 			if err != nil {
 				log.Printf("[prune] failed to remove %s/%s %s: %v", backupType, backupID, ts, err)
@@ -282,14 +323,25 @@ func pruneGroup(datastorePath, backupType, backupID string, policy RetentionPoli
 					continue
 				}
 			}
+			removed = append(removed, s.dir)
 		}
 		result.Removed++
 		result.RemovedSnapshots = append(result.RemovedSnapshots, ts)
 	}
 
+	// A folder that was once a published backup and has lost its index.json is
+	// not an abandoned upload: its index.json may be on a disk that is absent,
+	// and the index files still here are what keep its chunks (EBS-220).
+	var listed map[string]bool
+	if len(unfinished) > 0 {
+		listed = listedSnapshots(datastorePath)
+	}
 	for _, name := range unfinished {
 		dir := filepath.Join(groupPath, name)
 		if isActive(dir) {
+			continue
+		}
+		if key, ok := snapshotKey(datastorePath, dir); ok && listed[key] {
 			continue
 		}
 		if pruneNow().Sub(newestMtime(dir)) <= abandonedAfter {

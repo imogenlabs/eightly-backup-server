@@ -29,12 +29,73 @@ func (h *Handler) handleGC(w http.ResponseWriter, r *http.Request, name string) 
 	result, err := bkp.RunGCSafe(c.Path, h.active, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
+	var paused *bkp.CollectionPaused
+	if errors.As(err, &paused) {
+		tasks.Default.Paused(t, "nothing deleted: "+paused.Reasons[0].Text, time.Now())
+		writePaused(w, c.Path, err)
+		return
+	}
 	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
 		serverErr(w, http.StatusInternalServerError, "RunGC", err)
 		return
 	}
 	writeOK(w, result)
+}
+
+// writePaused answers 409 when err says cleanup is paused because backups have
+// gone that the server did not remove (EBS-220), and reports whether it did.
+// The body carries the pause as the datastore page shows it.
+func writePaused(w http.ResponseWriter, datastorePath string, err error) bool {
+	var paused *bkp.CollectionPaused
+	if !errors.As(err, &paused) {
+		return false
+	}
+	data := map[string]interface{}{"paused": true, "key": paused.Key(), "reasons": paused.Texts(5000)}
+	if st, lerr := bkp.LoadState(datastorePath); lerr == nil && st.GCPaused != nil {
+		data["since"] = st.GCPaused.Since
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusConflict)
+	msg := "Cleanup is paused and nothing was deleted."
+	if len(paused.Reasons) > 0 {
+		msg = "Cleanup is paused and nothing was deleted: " + paused.Reasons[0].Text
+	}
+	json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": msg, "data": data})
+	return true
+}
+
+// handleGCAccept is the owner saying "they are gone, carry on" to the pause
+// the page showed. It deletes nothing; the next cleanup does.
+func (h *Handler) handleGCAccept(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	c := h.authorizedGet(w, r, name)
+	if c == nil {
+		return
+	}
+	var req struct {
+		Key string `json:"key"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || req.Key == "" {
+		writeErr(w, http.StatusBadRequest, "key is required: it names the pause being accepted")
+		return
+	}
+	defer bkp.LockStore(c.Path)()
+	err := bkp.AcceptVanished(c.Path, req.Key, h.active)
+	switch {
+	case err == nil:
+		log.Printf("[datastore] %s: the owner accepted that the missing backups are gone (pause %s)", name, req.Key)
+		writeOK(w, map[string]interface{}{"accepted": true})
+	case errors.Is(err, bkp.ErrPauseChanged):
+		writeErr(w, http.StatusConflict, "What is missing has changed since this page was loaded. Look at the list again before choosing.")
+	case errors.Is(err, bkp.ErrCannotAccept):
+		writeErr(w, http.StatusConflict, "A backup folder cannot be read right now, so nothing is known to be gone. Cleanup stays paused until it can be read.")
+	default:
+		serverErr(w, http.StatusInternalServerError, "AcceptVanished", err)
+	}
 }
 
 // handleCloudPush pushes the datastore to a configured S3/B2 cloud target with
@@ -178,6 +239,12 @@ func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name strin
 		KeepYearly:  req.KeepYearly,
 	}
 	if !req.DryRun {
+		// A paused cleanup refuses the whole request: the retention is not
+		// taken either, so the box is not told "refused" about a policy the
+		// scheduled pass would then apply anyway (EBS-220).
+		if writePaused(w, c.Path, bkp.CheckBeforeCleanup(c.Path, h.active)) {
+			return
+		}
 		// The box's own retention is what the server applies on its schedule.
 		if err := bkp.RememberRetention(c.Path, req.BackupType, req.BackupID, policy); err != nil {
 			// Not acknowledged: the box would think it changed a policy the
@@ -186,7 +253,9 @@ func (h *Handler) handlePrune(w http.ResponseWriter, r *http.Request, name strin
 			return
 		}
 	}
-	result, err := bkp.RunPruneSafe(c.Path, req.BackupType, req.BackupID, policy, req.DryRun, h.active)
+	// The check was made above, once, before the retention was saved: the
+	// prune itself does not make it again, so it cannot refuse after the save.
+	result, err := bkp.RunPruneAfterCheck(c.Path, req.BackupType, req.BackupID, policy, req.DryRun, h.active)
 	var failed *bkp.PruneFailedError
 	if errors.As(err, &failed) {
 		log.Printf("[datastore] RunPrune: %v", err)

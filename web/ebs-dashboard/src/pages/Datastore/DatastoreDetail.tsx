@@ -54,7 +54,7 @@ export default function DatastoreDetail() {
         ))}
       </div>
 
-      {activeTab === 'summary' && <SummaryTab name={name} />}
+      {activeTab === 'summary' && <SummaryTab key={name} name={name} />}
       {activeTab === 'content' && <ContentTab name={name} />}
       {activeTab === 'prune-gc' && <PruneGCTab name={name} />}
       {activeTab === 'sync-jobs' && <SyncJobsTab name={name} />}
