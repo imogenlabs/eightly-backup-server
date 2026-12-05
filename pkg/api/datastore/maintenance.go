@@ -110,7 +110,7 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request, name stri
 		return
 	}
 	t := tasks.Default.Start(name, "verify", time.Now())
-	result, err := bkp.RunVerifyWithSessions(c.Path, h.repairSourceFor(name), h.active, func(cur, total int, stage string) {
+	result, err := bkp.RunVerifyWithSessions(c.Path, h.repairSourceFor(name), h.active, bkp.VerifyOptions{Full: true}, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
 	tasks.Default.Finish(t, err, time.Now())

@@ -121,7 +121,7 @@ func (s *Scheduler) tick(now time.Time) {
 				continue
 			}
 			s.launch(store.Name+":verify:"+job.Name, job.Schedule,
-				func() { s.runVerify(store) },
+				func() { s.runVerify(store, job) },
 				func(next string) error { job.NextRun = next; _, e := jm.VerifyJobs.Update(job.Name, job); return e })
 		}
 		for _, j := range jm.PruneGC.List() {
@@ -212,6 +212,11 @@ func (s *Scheduler) cleanupDueFor(store ds.Config, now time.Time) bool {
 			delete(s.cleanupAway, key)
 			delete(s.cleanupLast, key)
 			bkp.MarkChanged(store.Path)
+			// And nothing verified on it before it left is taken on trust:
+			// its next verify reads everything, whatever the job says. The
+			// mount watcher does the same for a datastore that is itself a
+			// mount point; this covers one in a folder of its disk.
+			bkp.RequireFullVerify(store.Path)
 		}
 		s.mu.Unlock()
 	}
@@ -355,11 +360,35 @@ func warnUnknownSchedule(schedule string) {
 		schedule, strings.Join(ds.Schedules, ", "))
 }
 
+// warnBadReverifyAge logs a saved re-verify age that cannot be read, once per
+// job and value, so a job that runs every day does not flood the journal.
+var (
+	warnedAgesMu sync.Mutex
+	warnedAges   = map[string]bool{}
+)
+
+func warnBadReverifyAge(store, job, value, using string) {
+	k := store + "\x00" + job + "\x00" + value
+	warnedAgesMu.Lock()
+	defer warnedAgesMu.Unlock()
+	if warnedAges[k] {
+		return
+	}
+	warnedAges[k] = true
+	log.Printf("[scheduler] %s: verify job %q has a re-verify age %q that is not a number of days like 30d; using %s", store, job, value, using)
+}
+
 // --- runners (mirror the manual "Run now" paths) ---
 
-func (s *Scheduler) runVerify(store ds.Config) {
+// runVerify runs one verify job with that job's own re-verify age: backups that
+// passed an earlier verify are left unread until they are that old (EBS-188).
+func (s *Scheduler) runVerify(store ds.Config, job ds.VerifyJob) {
+	age, label, understood := job.ReverifyAge()
+	if !understood {
+		warnBadReverifyAge(store.Name, job.Name, job.OutdatedAfter, label)
+	}
 	t := tasks.Default.Start(store.Name, "verify", time.Now())
-	res, err := bkp.RunVerifyWithSessions(store.Path, s.repairSourceFor(store.Name), s.active, func(cur, total int, stage string) {
+	res, err := bkp.RunVerifyWithSessions(store.Path, s.repairSourceFor(store.Name), s.active, bkp.VerifyOptions{ReverifyAfter: age}, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
 	tasks.Default.Finish(t, err, time.Now())
@@ -367,6 +396,7 @@ func (s *Scheduler) runVerify(store ds.Config) {
 		log.Printf("[scheduler] %s: verify failed: %v", store.Name, err)
 		return
 	}
+	tasks.Default.Progress(t, 0, 0, fmt.Sprintf("%d checked, %d already verified", res.SnapshotsChecked, res.SnapshotsAlreadyVerified), time.Now())
 	if res.ChunksRepaired > 0 {
 		log.Printf("[scheduler] %s: verify self-healed %d chunk(s)", store.Name, res.ChunksRepaired)
 	}

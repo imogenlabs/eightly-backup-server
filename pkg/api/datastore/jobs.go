@@ -210,6 +210,14 @@ func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string)
 	writeOK(w, result)
 }
 
+// verifyJobView is a verify job as the list shows it: the saved job plus the
+// re-verify age it actually runs with.
+type verifyJobView struct {
+	ds.VerifyJob
+	EffectiveOutdatedAfter  string `json:"effective_outdated_after"`
+	OutdatedAfterUnderstood bool   `json:"outdated_after_understood"`
+}
+
 func (h *Handler) handleVerifyJobs(w http.ResponseWriter, r *http.Request, dsName, jobName string) {
 	if c := h.authorizedGet(w, r, dsName); c == nil {
 		return
@@ -222,12 +230,26 @@ func (h *Handler) handleVerifyJobs(w http.ResponseWriter, r *http.Request, dsNam
 
 	switch r.Method {
 	case http.MethodGet:
-		writeOK(w, jm.VerifyJobs.List())
+		jobs := jm.VerifyJobs.List()
+		out := make([]verifyJobView, len(jobs))
+		for i, j := range jobs {
+			_, label, ok := j.ReverifyAge()
+			out[i] = verifyJobView{VerifyJob: j, EffectiveOutdatedAfter: label, OutdatedAfterUnderstood: ok}
+		}
+		writeOK(w, out)
 	case http.MethodPost:
 		var job ds.VerifyJob
 		if err := json.NewDecoder(r.Body).Decode(&job); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
 			return
+		}
+		// Checked here, not in the job store, so the scheduler can still save a
+		// job's next run time when an old file holds a value that does not parse.
+		if job.OutdatedAfter != "" {
+			if _, err := ds.ParseOutdatedAfter(job.OutdatedAfter); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 		created, err := jm.VerifyJobs.Create(job)
 		if err != nil {

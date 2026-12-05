@@ -15,7 +15,6 @@ import { Plus, Trash2 } from 'lucide-react';
 import { apiFetch } from '../../../services/api';
 
 interface PruneJob {
-  id: string;
   name: string;
   schedule: string;
   keep_last: number;
@@ -171,7 +170,7 @@ export default function PruneGCTab({ name }: { name: string }) {
               </thead>
               <tbody>
                 {jobs.map((job) => (
-                  <tr key={job.id} className="border-b border-border/50 hover:bg-accent/30">
+                  <tr key={job.name} className="border-b border-border/50 hover:bg-accent/30">
                     <td className="py-2 px-3 text-foreground font-mono">{job.name}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.schedule}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.keep_last}</td>
@@ -188,7 +187,7 @@ export default function PruneGCTab({ name }: { name: string }) {
                         size="sm"
                         className="h-7 w-7 p-0 text-destructive hover:text-destructive"
                         title="Delete job"
-                        onClick={() => handleDelete(job.id)}
+                        onClick={() => handleDelete(job.name)}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>

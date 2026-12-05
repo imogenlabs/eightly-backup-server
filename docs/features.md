@@ -37,7 +37,15 @@ The server also cleans up on its own, whether or not you schedule a job: it remo
 
 ## Verify and repair
 
-A verify job re-reads every chunk, checks its checksum and its encryption tag, and checks that every snapshot's signed manifest is intact. If a chunk is damaged and the datastore has a remote that holds a good copy, the chunk is fetched again and put back.
+A verify reads every chunk of a backup, checks its checksum and its encryption tag, and checks that the backup's signed manifest is intact. If a chunk is damaged and the datastore has a remote that holds a good copy, the chunk is fetched again and put back.
+
+A scheduled verify job does not read everything every time. A backup that passed is not read again until it is as old as the job's **Re-verify after** (30 days unless you set another, written as a number of days such as `7d`). A backup that arrived since the last run, or that the server itself replaced (a pull, for example, which gives it a new manifest), is read as soon as the next run starts. A file changed behind the server's back, by a failing disk or by hand, is a different matter: nothing tells the server, so it is found when the backup reaches its re-verify age. When nothing has been backed up, removed, pulled or changed since a clean run, and no backup has reached its re-verify age, the next run finishes without opening a single file on the datastore, so on a day with no backup the drives of a disk array are left alone. That shortcut is never trusted for more than a week. Set **Re-verify after** to `0d` to make a job read everything on every run. A removable disk that is seen to leave and come back is read in full by the next verify. One pulled and put back within a minute, between two looks, is not seen to have left, so anything that happened to it meanwhile is found at the backups' re-verify age, not sooner; run **Verify** by hand after handling a disk that way.
+
+The **Verify** button on a datastore's Summary tab always reads every chunk of every backup, and so does a removable disk that has just been plugged back in: a disk that has been away may have been damaged or swapped.
+
+Skipping what has already passed has a cost. A backup that passed is not read again until its re-verify age, so if a chunk goes bad in the meantime, or a chunk or index file goes missing because an array disk failed, you find out at that re-check, not the next day. To catch the most common loss early, a run that skips a backup still looks (without reading it) for each of that backup's index files and reports one that is missing or the wrong size. And any run that finds a missing, corrupt or unrepairable chunk forgets everything it had marked as checked, because chunks are shared between backups, so the next run reads every backup.
+
+What a run has checked is kept in a small file, `.ebs-verified.json`, in the datastore's folder. It is a hint that saves work, never proof: it is ignored when the datastore's key changes, and each entry is tied to the exact contents of the backup's index file. After the server restarts, the first scheduled verify lists the backups and reads each one's index file, and reads the chunks only of backups that are new, changed or due.
 
 ## Immutable cloud copies
 

@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/platform"
 )
@@ -84,17 +86,57 @@ type SyncJob struct {
 func (j SyncJob) getName() string     { return j.Name }
 func (j SyncJob) getSchedule() string { return j.Schedule }
 
+// VerifyJob is a scheduled verify. OutdatedAfter is its re-verify age: a backup
+// that passed is not read again until it is that old. An old jobs file may still
+// carry ignore_verified; it is ignored, and a re-verify age of 0d is how an
+// owner now turns skipping off.
 type VerifyJob struct {
-	Name           string `json:"name"`
-	Schedule       string `json:"schedule"`
-	IgnoreVerified bool   `json:"ignore_verified"`
-	OutdatedAfter  string `json:"outdated_after"`
-	Comment        string `json:"comment"`
-	NextRun        string `json:"next_run"`
+	Name          string `json:"name"`
+	Schedule      string `json:"schedule"`
+	OutdatedAfter string `json:"outdated_after"`
+	Comment       string `json:"comment"`
+	NextRun       string `json:"next_run"`
 }
 
 func (j VerifyJob) getName() string     { return j.Name }
 func (j VerifyJob) getSchedule() string { return j.Schedule }
+
+// DefaultOutdatedAfter is the re-verify age of a job that does not set one.
+const DefaultOutdatedAfter = "30d"
+
+const maxOutdatedAfterDays = 3650
+
+var outdatedAfterRe = regexp.MustCompile(`^(0|[1-9][0-9]{0,3})d$`)
+
+// ParseOutdatedAfter reads a re-verify age: a whole number of days, 0 to 3650,
+// followed by "d". Nothing else is accepted, so "30days" or "+30d" is an error
+// instead of a guess.
+func ParseOutdatedAfter(s string) (time.Duration, error) {
+	if m := outdatedAfterRe.FindStringSubmatch(s); m != nil {
+		if days, _ := strconv.Atoi(m[1]); days <= maxOutdatedAfterDays {
+			return time.Duration(days) * 24 * time.Hour, nil
+		}
+	}
+	return 0, fmt.Errorf("invalid re-verify age %q: use a whole number of days followed by d, from 0d to %dd, for example 30d (0d reads everything every run)",
+		s, maxOutdatedAfterDays)
+}
+
+// ReverifyAge is the re-verify age the job runs with. An empty value means 30
+// days. A saved value that cannot be read (the API refuses these now, but an
+// old file may hold one) also runs as 30 days; understood is false then, so the
+// scheduler and the job list can say so instead of hiding the correction.
+func (j VerifyJob) ReverifyAge() (age time.Duration, label string, understood bool) {
+	if j.OutdatedAfter == "" {
+		d, _ := ParseOutdatedAfter(DefaultOutdatedAfter)
+		return d, DefaultOutdatedAfter, true
+	}
+	d, err := ParseOutdatedAfter(j.OutdatedAfter)
+	if err != nil {
+		d, _ = ParseOutdatedAfter(DefaultOutdatedAfter)
+		return d, DefaultOutdatedAfter, false
+	}
+	return d, j.OutdatedAfter, true
+}
 
 type named interface {
 	getName() string

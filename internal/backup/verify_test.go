@@ -401,7 +401,7 @@ func TestRunVerifySkipsALongUploadInProgress(t *testing.T) {
 	}
 	long := time.Now().Add(-48 * time.Hour)
 	os.Chtimes(snap, long, long)
-	result, err := RunVerifyWithSessions(dir, nil, fakeSessions{snap}, nil)
+	result, err := RunVerifyWithSessions(dir, nil, fakeSessions{snap}, VerifyOptions{Full: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

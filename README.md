@@ -103,7 +103,7 @@ Upgrade the server before the agents. A newer agent refuses to back up to an old
 | **Any machine** | The agent backs up Linux, macOS and Windows hosts and Docker volumes, and runs your own commands before and after (a database dump, say). |
 | **Eight.ly OS** | VMs, containers, Docker stacks and NAS configuration back up straight from Eight.ly OS. |
 | **Keep what you choose** | Retention by last, hourly, daily, weekly, monthly and yearly, with a preview of what a prune would remove before it runs. |
-| **Verify and heal** | Re-reads every chunk and checks it. Corrupt chunks can be fetched again from a remote server and repaired. |
+| **Verify and heal** | Checks every chunk, and a scheduled verify reads only backups it has not checked yet. Corrupt chunks can be fetched again from a remote server and repaired. |
 | **Alerts and jobs** | Scheduled verify, prune and sync jobs, a second server to replicate to, and a warning when a machine has not backed up lately. |
 | **Immutable cloud copy** | Pushes a datastore to S3, Backblaze B2 or Cloudflare R2 with Object Lock, so ransomware cannot rewrite it. A new server can be restored from that copy with a saved recovery key. |
 

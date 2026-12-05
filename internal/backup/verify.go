@@ -28,9 +28,16 @@ type VerifyResult struct {
 	// uploading or were removed (by prune) while verify ran. Verify runs
 	// alongside prune, GC and cloud copies, instead of holding them
 	// up for hours on a big datastore.
-	SnapshotsSkipped int      `json:"snapshots_skipped,omitempty"`
-	Errors           []string `json:"errors"`
+	SnapshotsSkipped int `json:"snapshots_skipped,omitempty"`
+	// SnapshotsAlreadyVerified counts backups a run left unread because they
+	// passed an earlier verify, have not changed since and are not yet due to
+	// be checked again (EBS-188).
+	SnapshotsAlreadyVerified int      `json:"snapshots_already_verified"`
+	Errors                   []string `json:"errors"`
 }
+
+// chunkChecked lets a test see every chunk verify reads.
+var chunkChecked func(digest string)
 
 // beforeSnapshotVerify lets a test act between verify listing a backup and
 // checking it.
@@ -46,6 +53,8 @@ type RepairSource interface {
 	FetchChunk(digest string) ([]byte, error)
 }
 
+// RunVerify and the two wrappers after it read everything, as a verify by hand
+// does. A scheduled verify calls RunVerifyWithSessions with its own options.
 func RunVerify(datastorePath string) (*VerifyResult, error) {
 	return RunVerifyWithProgress(datastorePath, nil)
 }
@@ -58,13 +67,15 @@ func RunVerifyWithProgress(datastorePath string, onProgress func(cur, total int,
 // RunVerifyWithRepair verifies every snapshot and, when a repair source is
 // given, auto re-fetches any missing/corrupt chunk from it (self-healing).
 func RunVerifyWithRepair(datastorePath string, repair RepairSource, onProgress func(cur, total int, stage string)) (*VerifyResult, error) {
-	return RunVerifyWithSessions(datastorePath, repair, nil, onProgress)
+	return RunVerifyWithSessions(datastorePath, repair, nil, VerifyOptions{Full: true}, onProgress)
 }
 
 // RunVerifyWithSessions is RunVerifyWithRepair that also knows the uploads in
 // progress, so a long upload whose folder has no index.json yet is never
-// reported as a damaged backup, as prune already does (RunPruneSafe).
-func RunVerifyWithSessions(datastorePath string, repair RepairSource, active ActiveSessions, onProgress func(cur, total int, stage string)) (*VerifyResult, error) {
+// reported as a damaged backup, as prune already does (RunPruneSafe). Unless
+// opts.Full is set, backups that passed an earlier verify and have not changed
+// are not read again before opts.ReverifyAfter has passed.
+func RunVerifyWithSessions(datastorePath string, repair RepairSource, active ActiveSessions, opts VerifyOptions, onProgress func(cur, total int, stage string)) (*VerifyResult, error) {
 	// One verify per datastore at a time: two could otherwise both repair the
 	// same chunk, one deleting the copy the other has just put back. This is a
 	// lock of its own, so verify still never holds up GC, prune or a cloud copy.
@@ -94,6 +105,29 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 			onProgress(cur, total, stage)
 		}
 	}
+
+	// Read before anything is listed: a backup that finishes while this run
+	// is going moves the counter, so the run is not taken as covering it.
+	gen := ChangeGeneration(datastorePath)
+	strict := chunkfmt.RequireSignedManifests()
+	vs := verifiedFor(datastorePath)
+	// A removable disk that has come back may have been damaged or swapped
+	// while it was away: the first run after it returns reads everything.
+	fullRequest := fullVerifyOwed(datastorePath)
+	if fullRequest != 0 {
+		opts.Full = true
+	}
+	if !opts.Full {
+		if n, ok := vs.wholeRunSkip(verifyNow(), opts.ReverifyAfter, gen, strict); ok {
+			report(0, 0, "nothing new to verify")
+			log.Printf("[verify] skipped: nothing changed since the last clean run, %d backups already verified", n)
+			return &VerifyResult{SnapshotsAlreadyVerified: n}, nil
+		}
+	}
+	// From here the run is a real one. Until it finishes clean, the last
+	// clean result no longer stands: a run that stops early with an error
+	// must not be followed by one that skips the datastore unread.
+	vs.unfinished()
 	report(0, 0, "scanning snapshots")
 
 	plainStore := NewChunkStore(datastorePath)
@@ -126,42 +160,36 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 		keyed = true
 	}
 	hmacKey := mk.HMACKey()
+	vs.open(datastorePath, manifestKeyID(hmacKey, keyed), strict, verifyNow(), opts.Full)
 	encStore := NewChunkStore(datastorePath)
 	encStore.SetEncryptionKey(mk.EncryptionKey())
 
 	result := &VerifyResult{}
 	verifiedChunks := make(map[string]bool)
 
-	var snapPaths []string
-	for _, typeName := range []string{"vm", "ct", "host"} {
-		typePath := filepath.Join(datastorePath, typeName)
-		idEntries, err := os.ReadDir(typePath)
-		if err != nil {
-			continue
-		}
-		for _, idEntry := range idEntries {
-			if !idEntry.IsDir() {
-				continue
-			}
-			groupPath := filepath.Join(typePath, idEntry.Name())
-			snapEntries, err := os.ReadDir(groupPath)
-			if err != nil {
-				continue
-			}
-			for _, snapEntry := range snapEntries {
-				if snapEntry.IsDir() {
-					snapPaths = append(snapPaths, filepath.Join(groupPath, snapEntry.Name()))
-				}
-			}
-		}
+	snapPaths, listedAll := listSnapshots(datastorePath)
+	listed := make([]string, len(snapPaths))
+	listedSet := make(map[string]bool, len(snapPaths))
+	for i, p := range snapPaths {
+		listed[i] = snapKey(datastorePath, p)
+		listedSet[listed[i]] = true
+	}
+	gone := func(p string) bool {
+		_, err := os.Stat(p)
+		return errors.Is(err, fs.ErrNotExist)
 	}
 
+	// damagedInRemoved is set when a backup removed while it was being read
+	// had already shown a damaged chunk.
+	damagedInRemoved := false
 	total := len(snapPaths)
 	report(0, total, "verifying snapshots")
 	for i, snapPath := range snapPaths {
 		report(i, total, "verifying snapshots")
+		key := listed[i]
 		manifestPath := filepath.Join(snapPath, "index.json")
 		if _, err := os.Stat(manifestPath); errors.Is(err, fs.ErrNotExist) {
+			vs.remove(key)
 			// A folder with no index.json that is gone, or was touched within the
 			// time an upload may take (prune's abandonedAfter), is an upload in
 			// progress or a backup just pruned: skipped. One older than that is a
@@ -177,6 +205,7 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 			continue
 		} else if err != nil {
 			// A backup that exists but cannot be read is reported, never skipped.
+			vs.remove(key)
 			result.SnapshotsChecked++
 			result.Errors = append(result.Errors, fmt.Sprintf("read manifest %s: %v", snapPath, err))
 			continue
@@ -184,13 +213,51 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 		if beforeSnapshotVerify != nil {
 			beforeSnapshotVerify(snapPath)
 		}
+		// The manifest is read once: the hash that ties a record to this exact
+		// backup and the check of it are of the same bytes.
+		manifestData, rerr := os.ReadFile(manifestPath)
+		if rerr != nil {
+			vs.remove(key)
+			if gone(snapPath) {
+				result.SnapshotsSkipped++ // pruned while verify was on its way to it
+				continue
+			}
+			result.SnapshotsChecked++
+			result.Errors = append(result.Errors, fmt.Sprintf("read manifest %s: %v", snapPath, rerr))
+			continue
+		}
+		sum := sha256.Sum256(manifestData)
+		manifestHash := hex.EncodeToString(sum[:])
+		if !opts.Full && opts.ReverifyAfter > 0 {
+			rec, ok := vs.get(key)
+			if ok && rec.ManifestSHA256 == manifestHash && verifyNow().Sub(rec.VerifiedAt) < opts.ReverifyAfter {
+				if problem, readable := indexFilesProblem(snapPath, manifestData); readable {
+					if problem != "" {
+						vs.remove(key)
+						result.SnapshotsChecked++
+						result.Errors = append(result.Errors, problem)
+						continue
+					}
+					result.SnapshotsAlreadyVerified++
+					continue
+				}
+			}
+		}
 		one := &VerifyResult{}
-		verifySnapshot(snapPath, plainStore, encStore, keyed, hmacKey, one, verifiedChunks, repair)
-		if _, err := os.Stat(snapPath); errors.Is(err, fs.ErrNotExist) {
+		verifySnapshot(snapPath, manifestData, plainStore, encStore, keyed, hmacKey, one, verifiedChunks, repair)
+		if gone(snapPath) {
 			// Pruned while it was being read (prune removes a whole backup in
 			// one rename): what it reported is about a backup that no longer
 			// exists, not damage. A backup that is still there but lost its
 			// index.json is reported below like any other damage.
+			// One thing it found does outlive it: a chunk whose bytes on disk
+			// were wrong (or had to be fetched again) is shared with other
+			// backups. A chunk merely missing may have been collected with
+			// the backup, so that is not counted.
+			if one.ChunksCorrupt > 0 || one.ChunksRepaired > 0 {
+				damagedInRemoved = true
+			}
+			vs.remove(key)
 			result.SnapshotsSkipped++
 			continue
 		}
@@ -202,12 +269,35 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 		result.ChunksRepaired += one.ChunksRepaired
 		result.ChunksUnrepairable += one.ChunksUnrepairable
 		result.Errors = append(result.Errors, one.Errors...)
+		if len(one.Errors) == 0 {
+			vs.set(key, verifiedRecord{VerifiedAt: verifyNow(), ManifestSHA256: manifestHash})
+		} else {
+			vs.remove(key)
+		}
 	}
 	report(total, total, "verifying snapshots")
 
-	log.Printf("[verify] complete: %d snapshots, %d verified (%d ok, %d missing, %d corrupt, %d repaired, %d unrepairable, %d errors), %d skipped (uploading or removed while verifying)",
+	// Chunks are shared between backups, so one that is missing, corrupt or
+	// beyond repair puts every other backup that uses it in doubt: no record
+	// stays, and the next run reads everything.
+	// A chunk that had to be repaired was damaged on disk all the same: the
+	// disk is not to be trusted with what it has not just been asked for.
+	damaged := damagedInRemoved || result.ChunksMissing > 0 || result.ChunksCorrupt > 0 || result.ChunksUnrepairable > 0 || result.ChunksRepaired > 0
+	if damaged {
+		vs.clearAll()
+	} else {
+		vs.forgetGone(datastorePath, listedSet)
+	}
+	vs.finishRun(listedAll && !damaged && len(result.Errors) == 0 && result.SnapshotsSkipped == 0, gen, verifyNow(), listed)
+	if opts.Full && listedAll {
+		fullVerifyDone(datastorePath, fullRequest)
+	}
+	vs.save(datastorePath)
+
+	log.Printf("[verify] complete: %d snapshots, %d verified (%d ok, %d missing, %d corrupt, %d repaired, %d unrepairable, %d errors), %d already verified, %d skipped (uploading or removed while verifying)",
 		result.SnapshotsChecked, result.ChunksVerified, result.ChunksOK, result.ChunksMissing,
-		result.ChunksCorrupt, result.ChunksRepaired, result.ChunksUnrepairable, len(result.Errors), result.SnapshotsSkipped)
+		result.ChunksCorrupt, result.ChunksRepaired, result.ChunksUnrepairable, len(result.Errors),
+		result.SnapshotsAlreadyVerified, result.SnapshotsSkipped)
 	return result, nil
 }
 
@@ -215,6 +305,9 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 // and hash-verifies the chunk against its digest; the GCM tag also fails on any
 // ciphertext tampering. The `encrypted` flag no longer downgrades the check.
 func checkChunk(cs *ChunkStore, digest string, _ bool) error {
+	if chunkChecked != nil {
+		chunkChecked(digest)
+	}
 	return cs.VerifyChunk(digest)
 }
 
@@ -223,8 +316,8 @@ func checkChunk(cs *ChunkStore, digest string, _ bool) error {
 // uses; an older unencrypted snapshot also accepts that form, so a chunk once
 // re-sealed (by a pull or a repair) never flips back. Repairs always store the
 // canonical form.
-func verifySnapshot(snapPath string, plainStore, encStore *ChunkStore, keyed bool, hmacKey [32]byte, result *VerifyResult, verified map[string]bool, repair RepairSource) {
-	manifest, err := chunkfmt.ReadManifest(snapPath)
+func verifySnapshot(snapPath string, manifestData []byte, plainStore, encStore *ChunkStore, keyed bool, hmacKey [32]byte, result *VerifyResult, verified map[string]bool, repair RepairSource) {
+	manifest, err := chunkfmt.ParseManifest(manifestData)
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("read manifest %s: %v", snapPath, err))
 		return

@@ -113,7 +113,8 @@ export default function SummaryTab({ name }: { name: string }) {
         const v = data.data;
         const repaired = (v.chunks_repaired ?? 0) > 0 ? `, ${v.chunks_repaired} repaired` : '';
         const unrep = (v.chunks_unrepairable ?? 0) > 0 ? `, ${v.chunks_unrepairable} unrepairable` : '';
-        setResult(`Checked ${v.snapshots_checked} snapshot${v.snapshots_checked === 1 ? '' : 's'}, ${v.chunks_ok} chunks OK, ${v.chunks_missing} missing, ${v.chunks_corrupt} corrupt${repaired}${unrep}.`);
+        const already = (v.snapshots_already_verified ?? 0) > 0 ? `, ${v.snapshots_already_verified} already verified` : '';
+        setResult(`Checked ${v.snapshots_checked} snapshot${v.snapshots_checked === 1 ? '' : 's'}${already}, ${v.chunks_ok} chunks OK, ${v.chunks_missing} missing, ${v.chunks_corrupt} corrupt${repaired}${unrep}.`);
       }
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : `${type} failed`);

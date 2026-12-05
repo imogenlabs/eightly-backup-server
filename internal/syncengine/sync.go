@@ -332,12 +332,16 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 		}
 		committed = true
 		os.Remove(tmpDir)
+		// Again now it is in place: a verify that listed the datastore
+		// between the first mark and here did not see this backup.
+		bkp.MarkChanged(localPath)
 		return nil
 	}
 	if err := os.Rename(tmpDir, finalDir); err != nil {
 		return fmt.Errorf("publish snapshot: %w", err)
 	}
 	committed = true
+	bkp.MarkChanged(localPath)
 	return nil
 }
 

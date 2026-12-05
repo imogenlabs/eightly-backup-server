@@ -342,6 +342,9 @@ func importSnapshot(ctx context.Context, r objectReader, cs *bkp.ChunkStore, t T
 	if err := os.Rename(stage, final); err != nil {
 		return fmt.Errorf("move snapshot into place: %w", err)
 	}
+	// Again now it is in place: a verify that listed the datastore between
+	// the first mark and here did not see this backup.
+	bkp.MarkChanged(localPath)
 	return nil
 }
 

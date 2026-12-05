@@ -98,10 +98,21 @@ func (w *Watcher) scan(now time.Time) {
 				// The disk may have been written elsewhere while away, so what
 				// the last cleanup saw is no longer known to hold (EBS-189).
 				bkp.MarkChanged(store.Path)
+				// Whichever verify runs first, this watcher's or a scheduled
+				// one, reads everything: nothing verified before the disk left
+				// is taken on trust, and the request stands until a full read
+				// has completed.
+				bkp.RequireFullVerify(store.Path)
 				log.Printf("[mountwatch] %s mounted at %s — running pending jobs", store.Name, store.Path)
 				w.runJobs(store)
 			}
 			continue
+		}
+
+		if known && prev {
+			// Just unplugged: it may be damaged or swapped before it returns,
+			// so nothing said about it is kept.
+			bkp.DropVerified(store.Path)
 		}
 
 		// Absent: alert once when it has been gone longer than the threshold.
@@ -166,7 +177,9 @@ func (w *Watcher) defaultRunJobs(store ds.Config) {
 
 	if len(jm.VerifyJobs.List()) > 0 {
 		t := tasks.Default.Start(store.Name, "verify", time.Now())
-		_, err := bkp.RunVerifyWithSessions(store.Path, nil, w.active, func(cur, total int, stage string) {
+		// A disk that has been away may have been damaged or swapped, so it is
+		// read in full when it comes back.
+		_, err := bkp.RunVerifyWithSessions(store.Path, nil, w.active, bkp.VerifyOptions{Full: true}, func(cur, total int, stage string) {
 			tasks.Default.Progress(t, cur, total, stage, time.Now())
 		})
 		tasks.Default.Finish(t, err, time.Now())
