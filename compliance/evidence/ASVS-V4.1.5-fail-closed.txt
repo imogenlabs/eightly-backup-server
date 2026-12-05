@@ -1,4 +1,4 @@
-# SA-001 — default-DENY authorization (fail closed)
+# ASVS V4.1.5 — default-DENY authorization (fail closed)
 # timestamp=2026-06-18T17:35:10Z git=f1d93f18fae5c24199fdd1d2286e87a35ada6257
 
 pkg/api/auth/policy.go:14:	// accessUnknown means no rule matched. Treated as default-DENY for /api/

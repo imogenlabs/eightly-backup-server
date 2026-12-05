@@ -2,11 +2,15 @@ package agent
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,21 +28,44 @@ type client struct {
 	token       string
 	http        *http.Client
 	Fingerprint string
+	initErr     error
 }
 
 func newClient(host string, port int, token, pinned string, allowPrivate bool) *client {
-	base := "https://" + host
-	if port != 0 && port != 443 {
-		base = fmt.Sprintf("https://%s:%d", host, port)
+	host = strings.Trim(host, "[]")
+	if port == 0 {
+		port = 443
 	}
-	c := &client{baseURL: strings.TrimRight(base, "/"), token: token}
-	// Genuine TOFU pinning: enforce a configured pin (mismatch fatal), validate
-	// against the trust store when unpinned, or capture-and-pin a self-signed
-	// cert on first contact and enforce it thereafter.
-	tlsCfg, _ := tlspin.New(pinned, host, func(fp string) error {
+	base := "https://" + net.JoinHostPort(host, strconv.Itoa(port))
+	c := &client{baseURL: base, token: token}
+	path, err := pinPath(host, port)
+	if err != nil {
+		c.initErr = err
+	} else {
+		saved, err := readPin(path)
+		if err != nil {
+			c.initErr = pinError(path, err)
+		}
+		if saved != "" {
+			if pinned != "" && tlspin.Normalize(pinned) != saved {
+				c.initErr = pinError(path, fmt.Errorf("TLS fingerprint mismatch between -fingerprint and saved pin"))
+			}
+			pinned = saved
+		}
+	}
+	tlsCfg, _ := tlspin.New(pinned, host, nil)
+	verify := tlsCfg.VerifyConnection
+	tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if err := verify(cs); err != nil {
+			return pinError(path, err)
+		}
+		fp := tlspin.Fingerprint(cs.PeerCertificates[0].Raw)
+		if err := storePin(path, fp); err != nil {
+			return pinError(path, err)
+		}
 		c.Fingerprint = fp
 		return nil
-	})
+	}
 	c.http = &http.Client{Timeout: 2 * time.Hour, Transport: &http.Transport{
 		TLSClientConfig:       tlsCfg,
 		ResponseHeaderTimeout: 60 * time.Second,
@@ -48,11 +75,20 @@ func newClient(host string, port int, token, pinned string, allowPrivate bool) *
 }
 
 func (c *client) do(req *http.Request) (*http.Response, error) {
+	if c.initErr != nil {
+		return nil, c.initErr
+	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if errors.Is(err, http.ErrSchemeMismatch) {
+			return nil, fmt.Errorf("connect to %s: this port answers plain HTTP; enable HTTPS on the backup server and try -port 8007 when connecting directly: %w", c.baseURL, err)
+		}
+		if _, ok := errors.AsType[*net.OpError](err); ok {
+			return nil, fmt.Errorf("connect to %s: check the server address and HTTPS listener; try -port 8007 when connecting directly: %w", c.baseURL, err)
+		}
 		return nil, fmt.Errorf("connect to %s: %w", c.baseURL, err)
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
@@ -117,16 +153,25 @@ func (c *client) postJSON(path string, body, out interface{}) error {
 	return json.Unmarshal(env.Data, out)
 }
 
-func (c *client) CreateSession(datastore, typ, id, backupTime string) (string, error) {
+// CreateSession opens a backup session. pathFormat is declared so the server
+// stamps it on the manifest; a server too old to know it does not echo it back,
+// and the run stops rather than write a backup that would restore to the wrong
+// paths.
+func (c *client) CreateSession(datastore, typ, id, backupTime string, pathFormat int) (string, error) {
 	var out struct {
-		ID string `json:"id"`
+		ID         string `json:"id"`
+		PathFormat int    `json:"path_format"`
 	}
-	body := map[string]string{"store": datastore, "backup_type": typ, "backup_id": id, "backup_time": backupTime}
+	body := map[string]interface{}{"store": datastore, "backup_type": typ, "backup_id": id, "backup_time": backupTime, "path_format": pathFormat}
 	if err := c.postJSON("/api/backup", body, &out); err != nil {
 		return "", err
 	}
 	if out.ID == "" {
 		return "", fmt.Errorf("server returned empty session id")
+	}
+	if out.PathFormat != pathFormat {
+		_ = c.CancelSession(out.ID)
+		return "", fmt.Errorf("this server is too old to keep file paths exactly; upgrade it before backing up")
 	}
 	return out.ID, nil
 }

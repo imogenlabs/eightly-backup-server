@@ -32,13 +32,24 @@ permissions:
 jobs:
   build:
     name: Build Artifacts
-    runs-on: [self-hosted, linux, x64]
+    if: github.repository == 'imogenlabs/eightly-backup-server'
+    # A public repository uses GitHub-hosted runners; ours serve private repos only.
+    runs-on: ${{ github.event.repository.private == false && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
+      # A release tag deploys production only if it has customer notes, the
+      # same check that holds its downloads and image (release.yml). Without
+      # it, production could run a version nobody can download. A hand-started
+      # deploy (the rollback to an older tag) is not checked: older tags have
+      # no notes file.
+      - name: The release tag has customer notes
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: python3 scripts/check-release-notes.py --tag "$GITHUB_REF_NAME" > /dev/null
+
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
-          cache: false  # EOS-2461: persistent self-hosted runners keep the Go cache on disk
+          cache: false  # persistent self-hosted runners keep the Go cache on disk
           go-version-file: 'go.mod'
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
@@ -58,7 +69,7 @@ jobs:
           npm ci
           npm run build
 
-      # EOS-2457: nothing is uploaded. Handing the build to the deploy jobs
+      # nothing is uploaded. Handing the build to the deploy jobs
       # through GitHub artifact storage failed the whole deploy once the org's
       # free-plan storage cap was hit; each deploy job now builds on its own
       # self-hosted runner, and this job stays as the compile check.
@@ -66,8 +77,9 @@ jobs:
   deploy-dev:
     name: Deploy to Dev
     needs: build
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/dev') || (github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'dev')
-    runs-on: [self-hosted, linux, x64]
+    if: github.repository == 'imogenlabs/eightly-backup-server' && ((github.event_name == 'push' && github.ref == 'refs/heads/dev') || (github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'dev'))
+    # A public repository uses GitHub-hosted runners; ours serve private repos only.
+    runs-on: ${{ github.event.repository.private == false && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     environment: dev
     concurrency:
       group: deploy-dev
@@ -77,7 +89,7 @@ jobs:
 
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
-          cache: false  # EOS-2461: persistent self-hosted runners keep the Go cache on disk
+          cache: false  # persistent self-hosted runners keep the Go cache on disk
           go-version-file: 'go.mod'
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
@@ -110,33 +122,40 @@ jobs:
           fi
 
       - name: Setup SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
         run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          # Pin the deploy target's host key(s) instead of blindly trusting on
-          # first connect. DEPLOY_KNOWN_HOSTS holds the known_hosts line(s) for
+          # The key lives in this job's own temp folder, never in the runner
+          # account's home, and the job's last step removes it.
+          ssh_dir="$RUNNER_TEMP/ssh"
+          mkdir -p "$ssh_dir"
+          chmod 700 "$ssh_dir"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/deploy_key"
+          chmod 600 "$ssh_dir/deploy_key"
+          # Pin the deploy target's host key(s) instead of trusting on first
+          # connect. DEPLOY_KNOWN_HOSTS holds the known_hosts line(s) for
           # ssh-backup-dev.eight.ly (generate with: ssh-keyscan ssh-backup-dev.eight.ly).
-          echo "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
-          chmod 644 ~/.ssh/known_hosts
-          cat >> ~/.ssh/config << 'EOF'
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          cat > "$ssh_dir/config" << EOF
           Host ebs-dev
             HostName ssh-backup-dev.eight.ly
-            User ${{ secrets.DEPLOY_USER }}
-            IdentityFile ~/.ssh/deploy_key
-            UserKnownHostsFile ~/.ssh/known_hosts
+            User $DEPLOY_USER
+            IdentityFile $ssh_dir/deploy_key
+            UserKnownHostsFile $ssh_dir/known_hosts
             StrictHostKeyChecking yes
             ProxyCommand cloudflared access ssh --hostname %h
           EOF
+          echo "SSH_CONFIG=$ssh_dir/config" >> "$GITHUB_ENV"
 
       - name: Deploy
         run: |
           chmod +x eightly-backup
-          ssh -F ~/.ssh/config ebs-dev "rm -rf /tmp/ebs-static && mkdir -p /tmp/ebs-static"
-          scp -F ~/.ssh/config eightly-backup ebs-dev:/tmp/eightly-backup-new
-          scp -F ~/.ssh/config -r web/static/* ebs-dev:/tmp/ebs-static/
-          ssh -F ~/.ssh/config ebs-dev "sudo systemctl stop eightly-backup && \
+          ssh -F "$SSH_CONFIG" ebs-dev "rm -rf /tmp/ebs-static && mkdir -p /tmp/ebs-static"
+          scp -F "$SSH_CONFIG" eightly-backup ebs-dev:/tmp/eightly-backup-new
+          scp -F "$SSH_CONFIG" -r web/static/* ebs-dev:/tmp/ebs-static/
+          ssh -F "$SSH_CONFIG" ebs-dev "sudo systemctl stop eightly-backup && \
             { sudo cp -f /usr/bin/eightly-backup /usr/bin/eightly-backup.bak-rollback 2>/dev/null || true; } && \
             sudo cp /tmp/eightly-backup-new /usr/bin/eightly-backup && \
             sudo chmod +x /usr/bin/eightly-backup && \
@@ -147,7 +166,11 @@ jobs:
       - name: Health check
         run: |
           sleep 3
-          ssh -F ~/.ssh/config ebs-dev "curl -sf http://localhost:8007/api/health"
+          ssh -F "$SSH_CONFIG" ebs-dev "curl -sf http://localhost:8007/api/health"
+
+      - name: Remove the deploy key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/ssh/deploy_key" "$RUNNER_TEMP/ssh/known_hosts" "$RUNNER_TEMP/ssh/config"
 
   deploy-prod:
     name: Deploy to Prod
@@ -156,8 +179,9 @@ jobs:
     # The tag clause is scoped to push events so a workflow_dispatch launched
     # from a tag ref is still governed purely by the target input (never an
     # accidental prod deploy). A branch push can NEVER reach this job.
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'prod')
-    runs-on: [self-hosted, linux, x64]
+    if: github.repository == 'imogenlabs/eightly-backup-server' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'prod'))
+    # A public repository uses GitHub-hosted runners; ours serve private repos only.
+    runs-on: ${{ github.event.repository.private == false && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     environment: production
     concurrency:
       group: deploy-prod
@@ -167,7 +191,7 @@ jobs:
 
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
-          cache: false  # EOS-2461: persistent self-hosted runners keep the Go cache on disk
+          cache: false  # persistent self-hosted runners keep the Go cache on disk
           go-version-file: 'go.mod'
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
@@ -200,35 +224,42 @@ jobs:
           fi
 
       - name: Setup SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
         run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          # Pin the deploy target's host key(s) instead of blindly trusting on
-          # first connect. DEPLOY_KNOWN_HOSTS holds the known_hosts line(s) for
+          # The key lives in this job's own temp folder, never in the runner
+          # account's home, and the job's last step removes it.
+          ssh_dir="$RUNNER_TEMP/ssh"
+          mkdir -p "$ssh_dir"
+          chmod 700 "$ssh_dir"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/deploy_key"
+          chmod 600 "$ssh_dir/deploy_key"
+          # Pin the deploy target's host key(s) instead of trusting on first
+          # connect. DEPLOY_KNOWN_HOSTS holds the known_hosts line(s) for
           # ssh-backup.eight.ly (generate with: ssh-keyscan ssh-backup.eight.ly).
-          echo "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
-          chmod 644 ~/.ssh/known_hosts
-          cat >> ~/.ssh/config << 'EOF'
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          cat > "$ssh_dir/config" << EOF
           Host ebs-prod
             HostName ssh-backup.eight.ly
-            User ${{ secrets.DEPLOY_USER }}
-            IdentityFile ~/.ssh/deploy_key
-            UserKnownHostsFile ~/.ssh/known_hosts
+            User $DEPLOY_USER
+            IdentityFile $ssh_dir/deploy_key
+            UserKnownHostsFile $ssh_dir/known_hosts
             StrictHostKeyChecking yes
             ProxyCommand cloudflared access ssh --hostname %h
           EOF
+          echo "SSH_CONFIG=$ssh_dir/config" >> "$GITHUB_ENV"
 
       - name: Deploy
         run: |
           chmod +x eightly-backup
-          ssh -F ~/.ssh/config ebs-prod "sudo mkdir -p /usr/share/eightly-backup/web/static /etc/eightly-backup /var/lib/eightly-backup"
-          ssh -F ~/.ssh/config ebs-prod "rm -rf /tmp/ebs-static && mkdir -p /tmp/ebs-static"
-          scp -F ~/.ssh/config eightly-backup ebs-prod:/tmp/eightly-backup-new
-          scp -F ~/.ssh/config -r web/static/* ebs-prod:/tmp/ebs-static/
-          scp -F ~/.ssh/config deploy/eightly-backup.service ebs-prod:/tmp/eightly-backup.service
-          ssh -F ~/.ssh/config ebs-prod "sudo systemctl stop eightly-backup || true && \
+          ssh -F "$SSH_CONFIG" ebs-prod "sudo mkdir -p /usr/share/eightly-backup/web/static /etc/eightly-backup /var/lib/eightly-backup"
+          ssh -F "$SSH_CONFIG" ebs-prod "rm -rf /tmp/ebs-static && mkdir -p /tmp/ebs-static"
+          scp -F "$SSH_CONFIG" eightly-backup ebs-prod:/tmp/eightly-backup-new
+          scp -F "$SSH_CONFIG" -r web/static/* ebs-prod:/tmp/ebs-static/
+          scp -F "$SSH_CONFIG" deploy/eightly-backup.service ebs-prod:/tmp/eightly-backup.service
+          ssh -F "$SSH_CONFIG" ebs-prod "sudo systemctl stop eightly-backup || true && \
             { sudo cp -f /usr/bin/eightly-backup /usr/bin/eightly-backup.bak-rollback 2>/dev/null || true; } && \
             sudo cp /tmp/eightly-backup-new /usr/bin/eightly-backup && \
             sudo chmod +x /usr/bin/eightly-backup && \
@@ -242,4 +273,8 @@ jobs:
       - name: Health check
         run: |
           sleep 3
-          ssh -F ~/.ssh/config ebs-prod "curl -sf http://localhost:8007/api/health"
+          ssh -F "$SSH_CONFIG" ebs-prod "curl -sf http://localhost:8007/api/health"
+
+      - name: Remove the deploy key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/ssh/deploy_key" "$RUNNER_TEMP/ssh/known_hosts" "$RUNNER_TEMP/ssh/config"

@@ -1,6 +1,7 @@
 package datastore
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -15,7 +16,8 @@ import (
 )
 
 func (h *Handler) handlePruneGC(w http.ResponseWriter, r *http.Request, dsName, jobName string) {
-	if c := h.authorizedGet(w, r, dsName); c == nil {
+	c := h.authorizedGet(w, r, dsName)
+	if c == nil {
 		return
 	}
 	jm, err := ds.NewJobManager(dsName)
@@ -33,6 +35,8 @@ func (h *Handler) handlePruneGC(w http.ResponseWriter, r *http.Request, dsName, 
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
 			return
 		}
+		// A prune policy changes what the next cleanup could remove.
+		bkp.MarkChanged(c.Path)
 		created, err := jm.PruneGC.Create(job)
 		if err != nil {
 			apierr.WriteError(w, r, http.StatusBadRequest, "could not create prune-gc job", err)
@@ -44,6 +48,7 @@ func (h *Handler) handlePruneGC(w http.ResponseWriter, r *http.Request, dsName, 
 			writeErr(w, http.StatusBadRequest, "job name required")
 			return
 		}
+		bkp.MarkChanged(c.Path)
 		if err := jm.PruneGC.Delete(jobName); err != nil {
 			apierr.WriteError(w, r, http.StatusBadRequest, "could not delete prune-gc job", err)
 			return
@@ -144,6 +149,15 @@ func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string)
 		writeErr(w, http.StatusNotFound, "sync job not found")
 		return
 	}
+	switch job.Direction {
+	case "cloud":
+		h.runCloudPush(w, context.Background(), c, job.Target)
+		return
+	case "", "pull", "push":
+	default:
+		writeErr(w, http.StatusBadRequest, "sync job has unknown direction '"+job.Direction+"'")
+		return
+	}
 	remote := h.cfgMgr.Remotes.Get(job.Remote)
 	if remote == nil {
 		writeErr(w, http.StatusBadRequest, "sync job references remote '"+job.Remote+"', which is not configured")
@@ -162,14 +176,20 @@ func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string)
 	progress := func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	}
-	var result interface{}
+	var result *syncengine.SyncResult
 	if job.Direction == "push" {
-		result, err = syncengine.RunPush(c.Path, client, job.RemoteDatastore, progress)
+		result, err = h.pushToRemote(c.Path, client, job.RemoteDatastore, progress)
 	} else {
-		result, err = syncengine.RunSync(c.Path, client, job.RemoteDatastore, progress)
+		result, err = h.pullFromRemote(c.Path, client, job.RemoteDatastore, progress)
+	}
+	engineRan := err == nil
+	var failed error
+	if engineRan {
+		failed = syncengine.FailedSnapshots(result.Errors)
+		err = failed
 	}
 	tasks.Default.Finish(t, err, time.Now())
-	if err != nil {
+	if !engineRan {
 		serverErr(w, http.StatusBadGateway, "runSyncJob", err)
 		return
 	}
@@ -182,7 +202,20 @@ func (h *Handler) runSyncJob(w http.ResponseWriter, c ds.Config, jobName string)
 			log.Printf("[sync] failed to record fingerprint for remote %s: %v", remote.Name, uerr)
 		}
 	}
+	if failed != nil {
+		log.Printf("[sync] %s/%s: %v", c.Name, jobName, failed)
+		writeErr(w, http.StatusBadGateway, failed.Error())
+		return
+	}
 	writeOK(w, result)
+}
+
+// verifyJobView is a verify job as the list shows it: the saved job plus the
+// re-verify age it actually runs with.
+type verifyJobView struct {
+	ds.VerifyJob
+	EffectiveOutdatedAfter  string `json:"effective_outdated_after"`
+	OutdatedAfterUnderstood bool   `json:"outdated_after_understood"`
 }
 
 func (h *Handler) handleVerifyJobs(w http.ResponseWriter, r *http.Request, dsName, jobName string) {
@@ -197,12 +230,26 @@ func (h *Handler) handleVerifyJobs(w http.ResponseWriter, r *http.Request, dsNam
 
 	switch r.Method {
 	case http.MethodGet:
-		writeOK(w, jm.VerifyJobs.List())
+		jobs := jm.VerifyJobs.List()
+		out := make([]verifyJobView, len(jobs))
+		for i, j := range jobs {
+			_, label, ok := j.ReverifyAge()
+			out[i] = verifyJobView{VerifyJob: j, EffectiveOutdatedAfter: label, OutdatedAfterUnderstood: ok}
+		}
+		writeOK(w, out)
 	case http.MethodPost:
 		var job ds.VerifyJob
 		if err := json.NewDecoder(r.Body).Decode(&job); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
 			return
+		}
+		// Checked here, not in the job store, so the scheduler can still save a
+		// job's next run time when an old file holds a value that does not parse.
+		if job.OutdatedAfter != "" {
+			if _, err := ds.ParseOutdatedAfter(job.OutdatedAfter); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 		created, err := jm.VerifyJobs.Create(job)
 		if err != nil {

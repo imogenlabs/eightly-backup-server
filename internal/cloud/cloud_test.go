@@ -2,6 +2,7 @@ package cloud
 
 import (
 	"testing"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 )
@@ -27,12 +28,12 @@ func TestKeyJoinsPrefix(t *testing.T) {
 
 func TestPutOptsObjectLock(t *testing.T) {
 	// No lock when ObjectLockDays==0.
-	o := Target{}.putOpts("application/octet-stream")
+	o := Target{}.putOpts("application/octet-stream", time.Now())
 	if o.Mode != "" || !o.RetainUntilDate.IsZero() {
 		t.Errorf("no object lock expected when days=0, got mode=%q until=%v", o.Mode, o.RetainUntilDate)
 	}
 	// Compliance retention when configured.
-	o = Target{ObjectLockDays: 7}.putOpts("application/octet-stream")
+	o = Target{ObjectLockDays: 7}.putOpts("application/octet-stream", time.Now())
 	if o.Mode != minio.Compliance {
 		t.Errorf("expected Compliance retention mode, got %q", o.Mode)
 	}

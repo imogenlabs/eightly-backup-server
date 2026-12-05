@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 )
 
 type ctxKey string
@@ -31,6 +32,9 @@ type Service struct {
 
 	// loginLimiter throttles failed logins per IP and per username (SA-017).
 	loginLimiter *loginLimiter
+
+	// setupMu keeps the first-account check and creation together.
+	setupMu sync.Mutex
 }
 
 func NewService(usersPath, secretPath string) (*Service, error) {

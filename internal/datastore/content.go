@@ -4,11 +4,13 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 )
 
 type BackupGroup struct {
-	BackupType string    `json:"backup_type"`
-	BackupID   string    `json:"backup_id"`
+	BackupType string `json:"backup_type"`
+	BackupID   string `json:"backup_id"`
 	// LastBackup is omitted from JSON when the group has no completed backup
 	// (zero time) so clients render an honest "Never" instead of a formatted
 	// epoch-zero date.
@@ -16,8 +18,15 @@ type BackupGroup struct {
 	Size       int64     `json:"size"`
 	Count      int       `json:"count"`
 	Owner      string    `json:"owner"`
+	// Overdue is set by the API when the newest finished backup is older than
+	// the stale-backup alert's threshold, so the page and the alert agree.
+	Overdue bool `json:"overdue"`
 }
 
+// ListContent lists the backup groups in a datastore. A group's size is the
+// data its newest finished backup holds, its count is its finished backups,
+// A snapshot still uploading (no index.json yet) is not a backup. Owner is
+// left for the API to fill in from the datastore's owner.
 func ListContent(datastorePath string) ([]BackupGroup, error) {
 	var groups []BackupGroup
 
@@ -45,16 +54,13 @@ func ListContent(datastorePath string) ([]BackupGroup, error) {
 			if !idEntry.IsDir() {
 				continue
 			}
-			groupPath := filepath.Join(idPath, idEntry.Name())
-			size, count, lastMod := scanGroupDir(groupPath)
-
+			size, count, last := scanGroupDir(filepath.Join(idPath, idEntry.Name()))
 			groups = append(groups, BackupGroup{
 				BackupType: typeName,
 				BackupID:   idEntry.Name(),
-				LastBackup: lastMod,
+				LastBackup: last,
 				Size:       size,
 				Count:      count,
-				Owner:      "root",
 			})
 		}
 	}
@@ -62,41 +68,22 @@ func ListContent(datastorePath string) ([]BackupGroup, error) {
 	return groups, nil
 }
 
-func scanGroupDir(groupPath string) (totalSize int64, snapCount int, lastMod time.Time) {
-	entries, err := os.ReadDir(groupPath)
-	if err != nil {
-		return 0, 0, time.Time{}
-	}
-
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		snapCount++
-		snapPath := filepath.Join(groupPath, entry.Name())
-		dirSize, dirMod := walkDirStats(snapPath)
-		totalSize += dirSize
-		if dirMod.After(lastMod) {
-			lastMod = dirMod
-		}
-	}
-	return
-}
-
-func walkDirStats(dir string) (totalSize int64, latestMod time.Time) {
-	filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		info, err := d.Info()
+// scanGroupDir counts a group's finished backups and returns the newest one's
+// finish time (its index.json) and data size.
+func scanGroupDir(groupPath string) (size int64, count int, last time.Time) {
+	var newest string
+	forEachFinishedSnapshotOf(groupPath, func(snapDir string) {
+		count++
+		info, err := os.Stat(filepath.Join(snapDir, "index.json"))
 		if err != nil {
-			return nil
+			return
 		}
-		totalSize += info.Size()
-		if info.ModTime().After(latestMod) {
-			latestMod = info.ModTime()
+		if newest == "" || info.ModTime().After(last) {
+			newest, last = snapDir, info.ModTime()
 		}
-		return nil
 	})
-	return
+	if newest != "" {
+		size = bkp.SnapshotDataSize(newest)
+	}
+	return size, count, last
 }

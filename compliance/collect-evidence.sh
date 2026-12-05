@@ -20,9 +20,9 @@ OUT="${OUT:-compliance/evidence}"
 mkdir -p "$OUT"
 TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 HEAD=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
-HOST="${EVIDENCE_HOST:-}"   # e.g. https://backup-dev.eight.ly — empty = skip live probes
+HOST="${EVIDENCE_HOST:-}"   # e.g. https://your-server.example — empty = skip live probes
 
-# EOS-2470: no machine-specific defaults; GOCACHE falls back to Go's own.
+# no machine-specific defaults; GOCACHE falls back to Go's own.
 export TMPDIR="${TMPDIR:-${RUNNER_TEMP:-/tmp}}"
 mkdir -p "$GOCACHE" "$TMPDIR" 2>/dev/null || true
 
@@ -59,47 +59,47 @@ echo "Collecting EBS compliance evidence at $TS (git $HEAD) -> $OUT/"
     deploy/eightly-backup.service || echo "(unit not found)"
 } > "$OUT/CIS-5.x-systemd-hardening.txt"
 
-# --- SA-001 — fail-closed RBAC / default-DENY policy ---
-{ hdr "SA-001 — default-DENY authorization (fail closed)"
+# --- fail-closed RBAC / default-DENY policy ---
+{ hdr "ASVS V4.1.5 — default-DENY authorization (fail closed)"
   grep -n 'default-DENY\|fails closed\|no access policy for this route\|accessUnknown' pkg/api/auth/policy.go pkg/api/auth/middleware.go
 } > "$OUT/ASVS-V4.1.5-fail-closed.txt"
 
-# --- SA-018 — session revocation + 8h TTL ---
+# --- session revocation + 8h TTL ---
 { hdr "ASVS V3 — session revocation + bounded TTL"
   grep -n 'DefaultTTL\|TokenVersion\|session revoked\|BumpTokenVersion' pkg/api/auth/session.go pkg/api/auth/store.go pkg/api/auth/middleware.go | head -20
 } > "$OUT/ASVS-V3-session.txt"
 
-# --- SA-011 — CSRF double-submit ---
+# --- CSRF double-submit ---
 { hdr "ASVS V4.2.2 — CSRF double-submit"
   grep -n 'csrfValid\|CSRFCookieName\|CSRFHeader\|ConstantTimeCompare' pkg/api/auth/csrf.go
 } > "$OUT/ASVS-V4.2.2-csrf.txt"
 
-# --- SA-021 — crypto at rest (AES-256-GCM, PBKDF2 600k, HMAC manifest) ---
+# --- crypto at rest (AES-256-GCM, PBKDF2 600k, HMAC manifest) ---
 { hdr "ASVS V6 — crypto at rest"
   grep -n 'aes.NewCipher\|NewGCM\|pbkdf2Iterations\|600_000\|SignManifest\|hmac.Equal' internal/chunkfmt/crypto.go
 } > "$OUT/ASVS-V6-crypto-at-rest.txt"
 
-# --- SA-024 — password hashing (bcrypt cost 12, length bounds) ---
+# --- password hashing (bcrypt cost 12, length bounds) ---
 { hdr "ASVS V2 — password hashing"
   grep -n 'bcryptCost\|GenerateFromPassword\|maxPasswordLen\|minPasswordLen\|dummyHash' pkg/api/auth/store.go
 } > "$OUT/ASVS-V2-password.txt"
 
-# --- SA-017 — login throttle / brute-force lockout ---
+# --- login throttle / brute-force lockout ---
 { hdr "ASVS V2.2.1 — login throttle"
   grep -n 'lockoutThreshold\|maxLockout\|recordFailure\|brute-force suspected\|Retry-After\|RetryAfter' pkg/api/auth/loginlimit.go pkg/api/auth/handlers.go | head -20
 } > "$OUT/ASVS-V2.2.1-throttle.txt"
 
-# --- SA-005 — SSRF egress guard (netguard) ---
+# --- SSRF egress guard (netguard) ---
 { hdr "ASVS V5.2.6 — SSRF egress guard (netguard)"
   grep -n '169.254\|RFC1918\|ValidateURL\|ValidateHost\|Dialer\|DNS-rebind\|ipBlocked' internal/netguard/netguard.go | head -20
 } > "$OUT/ASVS-V5.2.6-ssrf.txt"
 
-# --- SA-010 — security response headers ---
+# --- security response headers ---
 { hdr "ASVS V14.4 — security response headers"
   grep -n 'X-Frame-Options\|X-Content-Type-Options\|Content-Security-Policy\|Strict-Transport-Security\|Referrer-Policy' cmd/eightly-backup/main.go
 } > "$OUT/ASVS-V14.4-headers.txt"
 
-# --- EBS-110 — HTTP server timeouts (slowloris) ---
+# --- HTTP server timeouts (slowloris) ---
 { hdr "ASVS V13 — HTTP server timeouts"
   grep -n 'ReadHeaderTimeout\|ReadTimeout\|WriteTimeout\|IdleTimeout' cmd/eightly-backup/main.go
 } > "$OUT/ASVS-V13-timeouts.txt"
@@ -202,7 +202,7 @@ if [ -n "$HOST" ]; then
     done
   } > "$OUT/LIVE-route-gating.txt"
 else
-  { hdr "LIVE probes"; echo "(EVIDENCE_HOST not set — live-host evidence skipped; set EVIDENCE_HOST=https://backup-dev.eight.ly to capture)"; } > "$OUT/LIVE-skipped.txt"
+  { hdr "LIVE probes"; echo "(EVIDENCE_HOST not set — live-host evidence skipped; set EVIDENCE_HOST=https://your-server.example to capture)"; } > "$OUT/LIVE-skipped.txt"
 fi
 
 echo "Evidence collected to $OUT/ ($(ls "$OUT" | wc -l | tr -d ' ') files) at $TS ($HEAD)"

@@ -2,6 +2,9 @@ package reader
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -247,6 +250,10 @@ func (h *Handler) handleDownloadFile(w http.ResponseWriter, r *http.Request, sna
 }
 
 func (h *Handler) handleDownloadChunk(w http.ResponseWriter, r *http.Request, datastorePath, digest string) {
+	if !bkp.ValidDigest(digest) {
+		writeErr(w, http.StatusBadRequest, "not a chunk digest")
+		return
+	}
 	// raw=1 serves the on-disk bytes verbatim (sealed: compressed+encrypted) for
 	// datastore-to-datastore sync, which copies opaque bytes intact. The default
 	// path opens the chunk: decrypt with the datastore key, then decompress.
@@ -268,10 +275,20 @@ func (h *Handler) handleDownloadChunk(w http.ResponseWriter, r *http.Request, da
 	if raw {
 		data, err = cs.GetChunkEncrypted(digest)
 	} else {
-		data, err = cs.GetChunk(digest)
+		// Checked against its digest: a chunk file holding another chunk's
+		// valid bytes opens cleanly but is the wrong data.
+		data, err = cs.GetChunkVerified(digest)
 	}
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "chunk not found")
+		// Only a chunk that is not there is "not found". One that is there but
+		// fails to decrypt or decompress is damaged, and saying so sends the
+		// owner to Verify, which can repair it from a remote copy.
+		if errors.Is(err, fs.ErrNotExist) {
+			writeErr(w, http.StatusNotFound, "chunk not found")
+			return
+		}
+		log.Printf("[reader] chunk %s in %s is damaged: %v", digest, filepath.Base(datastorePath), err)
+		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("chunk %.12s is damaged; run Verify on the datastore to repair it from a remote copy or list what it affects", digest))
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")

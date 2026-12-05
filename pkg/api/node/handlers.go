@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	nodeinfo "github.com/imogenlabs/eightly-backup-server/internal/node"
 )
@@ -147,7 +148,11 @@ func (h *Handler) handleChunkStats(w http.ResponseWriter, r *http.Request) {
 		totalChunks += st.ChunkCount
 		totalChunkBytes += st.ChunkBytes
 		if st.DedupRatio > 0 && st.ChunkBytes > 0 {
-			totalManifestBytes += int64(st.DedupRatio * float64(st.ChunkBytes))
+			logical := st.DedupRatio * float64(st.ChunkBytes)
+			if logical > float64(1<<62) {
+				logical = float64(1 << 62)
+			}
+			totalManifestBytes = bkp.AddSizes(totalManifestBytes, int64(logical))
 		}
 	}
 

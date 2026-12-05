@@ -28,12 +28,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const refresh = async () => {
     try {
-      const me = await authApi.me();
-      if (me.configured === false) {
+      const server = await authApi.status();
+      if (server.configured === false) {
         setStatus('unconfigured');
         setUser(null);
         return;
       }
+      const me = await authApi.me();
       if (me.data) {
         setUser(me.data);
         setStatus(me.data.id === 'bypass' ? 'disabled' : 'authenticated');

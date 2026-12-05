@@ -11,6 +11,7 @@ import { SetupPage } from './components/auth/SetupPage';
 
 const Dashboard = lazy(() => import('./pages/Dashboard/Dashboard'));
 const Notes = lazy(() => import('./pages/Notes/Notes'));
+const Agents = lazy(() => import('./pages/Security/Agents'));
 const AccessControl = lazy(() => import('./pages/Configuration/AccessControl'));
 const Remotes = lazy(() => import('./pages/Configuration/Remotes'));
 const CloudTargets = lazy(() => import('./pages/Configuration/CloudTargets'));
@@ -69,6 +70,7 @@ export default function App() {
                 <Route index element={<Navigate to="/dashboard" replace />} />
                 <Route path="dashboard" element={<Dashboard />} />
                 <Route path="notes" element={<Notes />} />
+                <Route path="security/agents" element={<Agents />} />
                 <Route path="configuration/access-control" element={<AccessControl />} />
                 <Route path="configuration/remotes" element={<Remotes />} />
                 <Route path="configuration/cloud-targets" element={<CloudTargets />} />

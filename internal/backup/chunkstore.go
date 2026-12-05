@@ -4,12 +4,16 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
@@ -96,6 +100,31 @@ func (cs *ChunkStore) openFromDisk(stored []byte) ([]byte, error) {
 // identical, just deferred.
 func (cs *ChunkStore) Init() error {
 	// Backup data is owner-only (SA-020 / EBS-91): 0700 dirs, 0600 files.
+	// A chunk store made now, in a datastore with no backup folder, is a new
+	// datastore: its list of backups starts here, complete (EBS-220). That the
+	// list exists goes on record first, and a failure to record it stops here,
+	// before the chunk folder is made, so the next try starts over: a list
+	// nobody knows about protects nothing once it is lost.
+	datastorePath := filepath.Dir(cs.chunksPath)
+	_, serr := os.Stat(cs.chunksPath)
+	fresh := errors.Is(serr, fs.ErrNotExist) && freshDatastore(datastorePath)
+	if fresh && !InventoryStarted(datastorePath) {
+		if err := MarkInventoryStarted(datastorePath); err != nil {
+			return fmt.Errorf("record the datastore's list of backups: %w", err)
+		}
+	}
+	if fresh {
+		// Before the chunk folder: a second upload that finds the chunk
+		// folder made must find the list there too.
+		if err := os.MkdirAll(datastorePath, 0700); err != nil {
+			return fmt.Errorf("create datastore folder %s: %w", datastorePath, err)
+		}
+		// A chunk folder without its list would let the first backups go
+		// unlisted, so no list means no chunk folder: the next try starts over.
+		if err := startInventory(datastorePath); err != nil {
+			return fmt.Errorf("start the datastore's list of backups: %w", err)
+		}
+	}
 	if err := os.MkdirAll(cs.chunksPath, 0700); err != nil {
 		return fmt.Errorf("create chunk root %s: %w", cs.chunksPath, err)
 	}
@@ -144,6 +173,71 @@ func (cs *ChunkStore) HasChunk(hexDigest string) bool {
 	return err == nil
 }
 
+// MarkInUse reports whether the chunk is on disk and, when its file is older
+// than since, sets the file's time to now. An upload that is told "already
+// here" relies on the chunk before its index, the only thing that tells GC the
+// chunk is in use, has arrived; GC never sweeps a file as new as the oldest
+// upload in progress, so the fresh time keeps it (EBS-218). It reports false
+// when the chunk is gone or cannot be marked, so the caller stores it again.
+func (cs *ChunkStore) MarkInUse(hexDigest string, since time.Time) bool {
+	p, err := cs.chunkPath(hexDigest)
+	if err != nil {
+		return false
+	}
+	// Held against GC's sweep, which checks a chunk's time and deletes it
+	// under the same lock: a chunk marked here is never deleted by a sweep
+	// that looked at it a moment earlier.
+	l := sweepLock(cs.basePath)
+	l.sweep.RLock()
+	defer l.sweep.RUnlock()
+	info, err := os.Stat(p)
+	if err != nil {
+		return false
+	}
+	if info.ModTime().Before(since) {
+		// One mark at a time reads the clock and writes the time, so a mark
+		// that stalls can never put an older time over a newer one.
+		l.mark.Lock()
+		defer l.mark.Unlock()
+		now := time.Now()
+		if err := os.Chtimes(p, now, now); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// reused is MarkInUse for a chunk sent again: whoever sent it is relying on
+// it from now on.
+func (cs *ChunkStore) reused(hexDigest string) bool {
+	return cs.MarkInUse(hexDigest, time.Now())
+}
+
+// chunkTimeLocks keeps GC's sweep and the marks of reused chunks apart on one
+// datastore: sweep is held for reading by a mark and for writing by the sweep
+// around each check-and-delete; mark orders the marks among themselves.
+type chunkTimeLocks struct {
+	sweep sync.RWMutex
+	mark  sync.Mutex
+}
+
+var (
+	sweepLocksMu sync.Mutex
+	sweepLocks   = map[string]*chunkTimeLocks{}
+)
+
+func sweepLock(datastorePath string) *chunkTimeLocks {
+	key := filepath.Clean(datastorePath)
+	sweepLocksMu.Lock()
+	defer sweepLocksMu.Unlock()
+	l := sweepLocks[key]
+	if l == nil {
+		l = &chunkTimeLocks{}
+		sweepLocks[key] = l
+	}
+	return l
+}
+
 // writeChunkFile writes data to a fresh file at path, fsyncs it to durable
 // storage, and closes it, returning the first error from write, fsync, or close.
 // The Close() error is checked deliberately: a discarded close can hide a failed
@@ -168,7 +262,7 @@ func writeChunkFile(path string, data []byte) (retErr error) {
 }
 
 func (cs *ChunkStore) PutChunk(hexDigest string, data []byte) (bool, error) {
-	if cs.HasChunk(hexDigest) {
+	if cs.reused(hexDigest) {
 		return true, nil
 	}
 
@@ -187,6 +281,24 @@ func (cs *ChunkStore) PutChunk(hexDigest string, data []byte) (bool, error) {
 	return cs.writeStored(hexDigest, stored)
 }
 
+// ReplaceChunk stores data under hexDigest in this store's form, replacing
+// whatever file is there in one rename: until the new copy is complete on
+// disk, the old one stays readable, so a full disk or a failed write never
+// loses a chunk.
+func (cs *ChunkStore) ReplaceChunk(hexDigest string, data []byte) error {
+	MarkChanged(cs.basePath)
+	actual := sha256.Sum256(data)
+	if hex.EncodeToString(actual[:]) != hexDigest {
+		return fmt.Errorf("chunk digest mismatch for %s", hexDigest)
+	}
+	stored, err := cs.sealForDisk(data)
+	if err != nil {
+		return err
+	}
+	_, err = cs.writeStored(hexDigest, stored)
+	return err
+}
+
 // writeStored atomically persists already-sealed bytes under hexDigest. Callers
 // MUST have verified the bytes correspond to hexDigest first.
 func (cs *ChunkStore) writeStored(hexDigest string, stored []byte) (bool, error) {
@@ -194,6 +306,7 @@ func (cs *ChunkStore) writeStored(hexDigest string, stored []byte) (bool, error)
 	if err != nil {
 		return false, err
 	}
+	MarkChanged(cs.basePath)
 	if err := ensureBucket(p); err != nil {
 		return false, fmt.Errorf("create chunk bucket: %w", err)
 	}
@@ -210,7 +323,7 @@ func (cs *ChunkStore) writeStored(hexDigest string, stored []byte) (bool, error)
 	if err := os.Rename(tmp, p); err != nil {
 		// Another writer may have placed it between HasChunk and now
 		os.Remove(tmp)
-		if cs.HasChunk(hexDigest) {
+		if cs.reused(hexDigest) {
 			return true, nil
 		}
 		return false, fmt.Errorf("rename chunk: %w", err)
@@ -229,8 +342,21 @@ func (cs *ChunkStore) writeStored(hexDigest string, stored []byte) (bool, error)
 // upload modes (plain/compressed) all hash-verify before storing (SA-005). Do
 // not wire PutChunkRaw to any client-supplied digest.
 func (cs *ChunkStore) PutChunkRaw(hexDigest string, storedData []byte) (bool, error) {
-	if cs.HasChunk(hexDigest) {
+	if cs.reused(hexDigest) {
 		return true, nil
+	}
+	return cs.writeStored(hexDigest, storedData)
+}
+
+// PutChunkStoredVerified stores sealed bytes fetched from somewhere untrusted,
+// such as a cloud bucket, only after opening them with this store's key and
+// confirming they hash to hexDigest (EBS-212).
+func (cs *ChunkStore) PutChunkStoredVerified(hexDigest string, storedData []byte) (bool, error) {
+	if cs.reused(hexDigest) {
+		return true, nil
+	}
+	if err := cs.verifyStored(hexDigest, storedData); err != nil {
+		return false, err
 	}
 	return cs.writeStored(hexDigest, storedData)
 }
@@ -258,7 +384,7 @@ func (cs *ChunkStore) verifyStored(hexDigest string, storedData []byte) error {
 // keyed, encrypted), so it is never persisted as plaintext. Rejects both corrupt
 // compression and digest mismatch.
 func (cs *ChunkStore) PutChunkVerified(hexDigest string, compressedData []byte) (bool, error) {
-	if cs.HasChunk(hexDigest) {
+	if cs.reused(hexDigest) {
 		return true, nil
 	}
 	plain, err := chunkfmt.DecompressChunk(compressedData)
@@ -348,8 +474,13 @@ func (cs *ChunkStore) ListAllDigests() ([]string, error) {
 	for i := 0; i < 65536; i++ {
 		dir := filepath.Join(cs.chunksPath, fmt.Sprintf("%04x", i))
 		entries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // buckets are made on first use
+		}
 		if err != nil {
-			continue
+			// A bucket that cannot be listed may hold chunks: saying it is
+			// empty would hide them from whoever asked.
+			return nil, fmt.Errorf("list chunk bucket %04x: %w", i, err)
 		}
 		for _, e := range entries {
 			if e.IsDir() || isTmpName(e.Name()) {
@@ -392,6 +523,9 @@ func (cs *ChunkStore) CleanupTmpFiles() int {
 func isTmpName(name string) bool {
 	return strings.Contains(name, ".tmp")
 }
+
+// ValidDigest reports whether s is a chunk digest: 64 lower-case hex digits.
+func ValidDigest(s string) bool { return validDigest(s) }
 
 func validDigest(hexDigest string) bool {
 	if len(hexDigest) != 64 {

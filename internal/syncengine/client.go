@@ -65,7 +65,10 @@ func NewClient(host string, port int, token, pinned string, rateBytesPerSec int6
 		return nil
 	})
 	c.http = &http.Client{
-		Timeout: 2 * time.Hour, // a full sync can be long; per-call context is not threaded here
+		// A remote that redirects is refused rather than followed: a redirect
+		// could send backup contents to another host or over plain HTTP.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout:       2 * time.Hour, // a full sync can be long; per-call context is not threaded here
 		Transport: &http.Transport{
 			TLSClientConfig:       tlsCfg,
 			ResponseHeaderTimeout: 60 * time.Second,
@@ -76,7 +79,8 @@ func NewClient(host string, port int, token, pinned string, rateBytesPerSec int6
 }
 
 // RepairSource adapts the client to backup.RepairSource for self-healing verify:
-// it fetches a chunk's raw bytes from remoteDatastore on the remote.
+// it fetches a chunk's plain contents from remoteDatastore on the remote (the
+// remote checks them against the digest; verify checks them again).
 func (c *Client) RepairSource(remoteDatastore string) bkp.RepairSource {
 	return &repairSource{client: c, ds: remoteDatastore}
 }
@@ -87,7 +91,7 @@ type repairSource struct {
 }
 
 func (r *repairSource) FetchChunk(digest string) ([]byte, error) {
-	return r.client.GetChunkRaw(r.ds, digest)
+	return r.client.GetChunk(r.ds, digest)
 }
 
 // throttle wraps a response body with the run-wide bandwidth limiter when one
@@ -187,7 +191,26 @@ func (c *Client) GetFile(datastore, typ, id, ts, filename string) ([]byte, error
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(c.throttle(resp.Body))
+	return readCapped(c.throttle(resp.Body), maxFileBytes)
+}
+
+// Caps on what a remote may send: the largest index or blob a backup stores,
+// and the largest chunk.
+const (
+	maxFileBytes  = 128 << 20
+	maxChunkBytes = chunkfmt.MaxDecompressedChunkSize
+)
+
+// readCapped reads r to the end, failing if it holds more than limit bytes.
+func readCapped(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("the remote sent more than %d bytes", limit)
+	}
+	return data, nil
 }
 
 // GetChunk downloads a chunk by digest. The reader returns decompressed
@@ -199,7 +222,7 @@ func (c *Client) GetChunk(datastore, digest string) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(c.throttle(resp.Body))
+	return readCapped(c.throttle(resp.Body), maxChunkBytes)
 }
 
 // --- push: upload to a remote via its backup/session API ---
@@ -262,16 +285,28 @@ func (c *Client) postJSON(path string, reqBody, out interface{}) error {
 }
 
 // CreateSession opens a backup session on the remote and returns its ID.
-func (c *Client) CreateSession(datastore, typ, id, backupTime string) (string, error) {
+// pathFormat is how the snapshot's index names encode file paths (0 = the
+// original scheme, sent as nothing). A remote that does not echo a non-zero
+// format back would write a manifest that restores to the wrong names, so the
+// session is cancelled and the snapshot fails instead.
+func (c *Client) CreateSession(datastore, typ, id, backupTime string, pathFormat int) (string, error) {
 	var out struct {
-		ID string `json:"id"`
+		ID         string `json:"id"`
+		PathFormat int    `json:"path_format"`
 	}
-	body := map[string]string{"store": datastore, "backup_type": typ, "backup_id": id, "backup_time": backupTime}
+	body := map[string]interface{}{"store": datastore, "backup_type": typ, "backup_id": id, "backup_time": backupTime}
+	if pathFormat != 0 {
+		body["path_format"] = pathFormat
+	}
 	if err := c.postJSON("/api/backup", body, &out); err != nil {
 		return "", err
 	}
 	if out.ID == "" {
 		return "", fmt.Errorf("remote returned an empty session id")
+	}
+	if pathFormat != 0 && out.PathFormat != pathFormat {
+		_ = c.CancelSession(out.ID)
+		return "", fmt.Errorf("the receiving server is too old to keep this backup's file names; upgrade it first")
 	}
 	return out.ID, nil
 }
@@ -287,11 +322,12 @@ func (c *Client) CheckChunks(sessionID string, digests []string) ([]string, erro
 	return out.Missing, nil
 }
 
-// UploadChunk uploads a chunk's raw on-disk bytes under its digest.
+// UploadChunk uploads zstd-compressed chunk plaintext under its digest. The
+// remote decompresses it and checks the digest before storing.
 func (c *Client) UploadChunk(sessionID, digest string, data []byte) error {
 	resp, err := c.post("/api/backup/"+url.PathEscape(sessionID)+"/chunk",
 		c.throttle(bytes.NewReader(data)), "application/octet-stream",
-		map[string]string{"X-Chunk-Digest": digest, "X-Chunk-Mode": "raw"})
+		map[string]string{"X-Chunk-Digest": digest, "X-Chunk-Mode": "compressed"})
 	if err != nil {
 		return err
 	}
@@ -335,16 +371,4 @@ func (c *Client) CancelSession(sessionID string) error {
 	}
 	resp.Body.Close()
 	return nil
-}
-
-// GetChunkRaw downloads a chunk's on-disk bytes verbatim (raw=1), used to copy
-// encrypted chunks intact since they can't be decompressed.
-func (c *Client) GetChunkRaw(datastore, digest string) ([]byte, error) {
-	p := fmt.Sprintf("/api/reader/%s/chunk/%s?raw=1", url.PathEscape(datastore), url.PathEscape(digest))
-	resp, err := c.get(p)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	return io.ReadAll(c.throttle(resp.Body))
 }

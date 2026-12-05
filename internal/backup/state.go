@@ -34,6 +34,12 @@ type CleanupReport struct {
 	GC               *GCResult `json:"gc,omitempty"`
 	// IndexRowsAdded is how many on-disk chunks the chunk index had no row for.
 	IndexRowsAdded int `json:"index_rows_added,omitempty"`
+	// Job names the scheduled prune-and-GC job that ran this pass; empty for
+	// the built-in pass that applies each group's remembered retention.
+	Job string `json:"job,omitempty"`
+	// Paused holds the reasons when the pass deleted nothing because backups
+	// have vanished (EBS-220).
+	Paused []string `json:"paused,omitempty"`
 }
 
 // State is the persisted record of cleanup work.
@@ -41,6 +47,13 @@ type State struct {
 	LastGCTime  *time.Time     `json:"last_gc_time,omitempty"`
 	LastGC      *GCResult      `json:"last_gc,omitempty"`
 	LastCleanup *CleanupReport `json:"last_cleanup,omitempty"`
+	// LastBuiltinCleanup is when the built-in pass last finished. Scheduled
+	// jobs also fill LastCleanup, so the built-in pass is timed by this alone:
+	// an hourly job must not keep remembered retentions from ever running.
+	LastBuiltinCleanup *time.Time `json:"last_builtin_cleanup,omitempty"`
+	// GCPaused is set while cleanup refuses to delete because backups have
+	// gone that the server did not remove (EBS-220).
+	GCPaused *GCPause `json:"gc_paused,omitempty"`
 }
 
 // LoadState reads the state; a datastore that has never been cleaned returns an
@@ -75,6 +88,7 @@ func recordGC(datastorePath string, res *GCResult, at time.Time) error {
 	return updateState(datastorePath, func(st *State) {
 		st.LastGCTime = &at
 		st.LastGC = res
+		st.GCPaused = nil
 	})
 }
 
@@ -97,6 +111,8 @@ func loadRetentionsLocked(datastorePath string) (map[string]RetentionPolicy, err
 // can apply it on its own schedule. An all-zero policy forgets the group: it
 // means "keep everything", and nothing may be deleted on its behalf.
 func RememberRetention(datastorePath, backupType, backupID string, p RetentionPolicy) error {
+	// A changed retention changes what the next cleanup removes.
+	MarkChanged(datastorePath)
 	stateMu.Lock()
 	defer stateMu.Unlock()
 	m, err := loadRetentionsLocked(datastorePath)

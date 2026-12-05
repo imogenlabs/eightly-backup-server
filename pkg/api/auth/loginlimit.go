@@ -110,13 +110,13 @@ func (l *loginLimiter) bump(m map[string]*attemptState, key string, now time.Tim
 	// first of a fresh streak always, then rate-limited to one per failLogInterval
 	// so a rapid spray doesn't flood the journal (the loud burst line covers that).
 	if s.failures == 1 || now.Sub(s.lastFailLog) >= failLogInterval {
-		log.Printf("[auth][SECURITY] auth.login_failed severity=low %s=%q failures=%d reason=%q (EBS-123)",
+		log.Printf("[auth][SECURITY] auth.login_failed severity=low %s=%q failures=%d reason=%q",
 			kind, key, s.failures, "failed login below lockout threshold")
 		s.lastFailLog = now
 	}
 
 	if s.failures >= burstAlertThreshold && s.failures != s.alerted {
-		log.Printf("[auth][SECURITY] login brute-force suspected: %d consecutive failures for %s %q (SA-017)",
+		log.Printf("[auth][SECURITY] login brute-force suspected: %d consecutive failures for %s %q",
 			s.failures, kind, key)
 		s.alerted = s.failures
 	}
@@ -129,7 +129,7 @@ func (l *loginLimiter) bump(m map[string]*attemptState, key string, now time.Tim
 		}
 		s.lockUntil = now.Add(d)
 		s.failures = 0 // reset the streak; lockoutNum keeps the backoff growing
-		log.Printf("[auth][SECURITY] locked out %s %q for %s after repeated failures (SA-017)",
+		log.Printf("[auth][SECURITY] locked out %s %q for %s after repeated failures",
 			kind, key, d)
 	}
 }

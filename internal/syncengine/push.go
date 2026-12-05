@@ -15,7 +15,7 @@ import (
 // *Client satisfies it; tests use a fake.
 type RemotePusher interface {
 	ListSnapshots(datastore, typ, id string) ([]string, error) // to skip snapshots the remote already has
-	CreateSession(datastore, typ, id, backupTime string) (string, error)
+	CreateSession(datastore, typ, id, backupTime string, pathFormat int) (string, error)
 	CheckChunks(sessionID string, digests []string) ([]string, error)
 	UploadChunk(sessionID, digest string, data []byte) error
 	UploadFile(sessionID, action, filename string, data []byte) error
@@ -35,7 +35,10 @@ func RunPush(localPath string, pusher RemotePusher, remoteDatastore string, onPr
 	}
 	report(0, 0, "scanning local snapshots")
 
-	cs := bkp.NewChunkStore(localPath)
+	cs, err := bkp.NewEncryptedChunkStore(localPath)
+	if err != nil {
+		return nil, fmt.Errorf("open local chunk store: %w", err)
+	}
 	if !cs.IsInitialized() {
 		return nil, fmt.Errorf("local chunk store not initialized at %s", localPath)
 	}
@@ -90,11 +93,15 @@ func pushSnapshot(localPath string, cs *bkp.ChunkStore, pusher RemotePusher, rem
 	snapDir := filepath.Join(localPath, typ, id, ts)
 	manifest, mErr := chunkfmt.ReadManifest(snapDir)
 	backupTime := ts
-	if mErr == nil && !manifest.BackupTime.IsZero() {
-		backupTime = manifest.BackupTime.UTC().Format("2006-01-02T15:04:05Z07:00")
+	pathFormat := 0
+	if mErr == nil {
+		if !manifest.BackupTime.IsZero() {
+			backupTime = manifest.BackupTime.UTC().Format("2006-01-02T15:04:05Z07:00")
+		}
+		pathFormat = manifest.PathFormat
 	}
 
-	sessionID, err := pusher.CreateSession(remoteDatastore, typ, id, backupTime)
+	sessionID, err := pusher.CreateSession(remoteDatastore, typ, id, backupTime, pathFormat)
 	if err != nil {
 		return fmt.Errorf("create remote session: %w", err)
 	}
@@ -137,7 +144,7 @@ func pushSnapshot(localPath string, cs *bkp.ChunkStore, pusher RemotePusher, rem
 		}
 	}
 
-	// Upload only the chunks the remote is missing (raw on-disk bytes).
+	// Upload only the chunks the remote is missing.
 	digests, dErr := digestsFromDir(snapDir)
 	if dErr != nil {
 		return dErr
@@ -155,9 +162,16 @@ func pushSnapshot(localPath string, cs *bkp.ChunkStore, pusher RemotePusher, rem
 			result.ChunksSkipped++
 			continue
 		}
-		data, cErr := cs.GetChunkEncrypted(dig) // raw on-disk bytes
+		// The on-disk bytes are sealed with this datastore's key, which the
+		// remote does not have. Send zstd(plaintext) and let the remote verify
+		// the digest and seal it with its own key.
+		plain, cErr := cs.GetChunkVerified(dig)
 		if cErr != nil {
 			return fmt.Errorf("read local chunk %s: %w", dig[:12], cErr)
+		}
+		data, cErr := chunkfmt.CompressChunk(plain)
+		if cErr != nil {
+			return fmt.Errorf("compress chunk %s: %w", dig[:12], cErr)
 		}
 		if err = pusher.UploadChunk(sessionID, dig, data); err != nil {
 			return fmt.Errorf("upload chunk %s: %w", dig[:12], err)

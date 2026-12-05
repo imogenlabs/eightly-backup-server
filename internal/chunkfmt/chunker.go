@@ -189,3 +189,56 @@ func (c *Chunker) ScanReader(r io.Reader) ([]ChunkInfo, [][]byte, error) {
 
 	return infos, chunks, nil
 }
+
+// ScanStream chunks r without holding it in memory: it calls fn once per chunk,
+// in order, with the chunk's bytes. The slice is only valid until fn returns.
+// Memory is one chunk (at most the max chunk size) plus a small read buffer, and
+// the boundaries and digests are identical to Scan's for the same bytes.
+func (c *Chunker) ScanStream(r io.Reader, fn func(ChunkInfo, []byte) error) error {
+	c.reset()
+	chunk := make([]byte, 0, c.maxSize)
+	buf := make([]byte, 64*1024)
+	var offset int64
+
+	emit := func() error {
+		info := ChunkInfo{Offset: offset, Length: int64(len(chunk)), Digest: sha256.Sum256(chunk)}
+		offset += info.Length
+		err := fn(info, chunk)
+		chunk = chunk[:0]
+		c.reset()
+		return err
+	}
+
+	for {
+		n, rerr := r.Read(buf)
+		for _, b := range buf[:n] {
+			chunk = append(chunk, b)
+			if c.windowSize < chunkerWindowSize {
+				c.window[c.windowSize] = b
+				c.h = bits.RotateLeft32(c.h, 1) ^ ebsHashTable[b]
+				c.windowSize++
+				c.chunkSize++
+				continue
+			}
+			idx := int(c.chunkSize & 0x3f)
+			c.h = bits.RotateLeft32(c.h, 1) ^ ebsHashTable[c.window[idx]] ^ ebsHashTable[b]
+			c.chunkSize++
+			c.window[idx] = b
+			if c.shallBreak() {
+				if err := emit(); err != nil {
+					return err
+				}
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+	if len(chunk) > 0 {
+		return emit()
+	}
+	return nil
+}

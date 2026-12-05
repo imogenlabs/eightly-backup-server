@@ -104,10 +104,11 @@ func TestRunGCSafe_SweepsTrueOrphan(t *testing.T) {
 	orphan := putTestChunk(t, cs, "true-orphan")
 	writeIndexFile(t, dir, "vm/100/2026-05-01T12:00:00Z/disk0.fidx", []string{keep})
 
-	// Floor is in the future relative to the chunks we just wrote? No — we want
-	// the orphan to be older than the floor. Set the floor to now; the chunk was
-	// written a moment ago, so push the floor forward past it.
-	active := &fakeActiveSessions{floor: time.Now().Add(10 * time.Second), haveFloor: true}
+	// The orphan is older than this run and than the upload in progress; a
+	// chunk written in the last moments before a run is kept for the next one
+	// (EBS-218).
+	backdate(t, cs, orphan)
+	active := &fakeActiveSessions{floor: time.Now().Add(-time.Minute), haveFloor: true}
 
 	result, err := RunGCSafe(dir, active, nil)
 	if err != nil {

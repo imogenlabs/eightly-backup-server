@@ -18,6 +18,8 @@ func setupPruneDir(t *testing.T, backupType, backupID string, timestamps []strin
 		}
 		// write a marker file so we can verify deletion
 		os.WriteFile(filepath.Join(snapDir, "marker.txt"), []byte(ts), 0644)
+		// A finished backup carries a manifest; retention ignores folders without one.
+		os.WriteFile(filepath.Join(snapDir, "index.json"), []byte("{}"), 0644)
 	}
 	return dir
 }
@@ -216,6 +218,7 @@ func TestRunPrune_IgnoresNonTimestampDirs(t *testing.T) {
 	dir := t.TempDir()
 	groupPath := filepath.Join(dir, "vm", "100")
 	os.MkdirAll(filepath.Join(groupPath, "2026-05-01T10:00:00Z"), 0755)
+	os.WriteFile(filepath.Join(groupPath, "2026-05-01T10:00:00Z", "index.json"), []byte("{}"), 0644)
 	os.MkdirAll(filepath.Join(groupPath, "not-a-timestamp"), 0755)
 	os.MkdirAll(filepath.Join(groupPath, "random-dir"), 0755)
 	// also create a regular file

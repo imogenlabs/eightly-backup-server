@@ -1,0 +1,164 @@
+# The agent
+
+`ebs-agent` runs on the machine you want to back up. It cuts files into chunks, asks the server which chunks it is missing, sends only those, and later brings files back. It works on Linux, macOS and Windows. [Install it](installation.md#the-agent) first.
+
+Three commands do the work:
+
+| Command | What it does |
+|:--|:--|
+| `ebs-agent enroll` | Trades a one-time enrollment token for a long-lived token for this machine |
+| `ebs-agent backup` | Backs up files and Docker volumes |
+| `ebs-agent restore` | Brings a backup back |
+| `ebs-agent version` | Prints the version |
+
+## Connect a machine
+
+The server needs a datastore to receive backups. Create one first under **Datastore, Add Datastore**.
+
+1. In the dashboard open **Security, Agents** and choose **Add agent**.
+2. Give the machine a name and choose **Create token**. The server shows one command.
+3. Run that command on the machine, as the user that will run the backups (usually root; the token file and the saved certificate are both per user). It looks like this:
+
+```bash
+ebs-agent enroll -server your-server -port 8007 -fingerprint SERVER_FINGERPRINT \
+  -token ENROLLMENT_TOKEN -out /etc/ebs-agent.token
+```
+
+The enrollment token works once and expires after an hour. The command writes a long-lived token for this machine to the file named by `-out`, readable only by its owner. Keep it private: anyone holding it can back up to and restore from your datastores.
+
+An enrolled agent acts as an ordinary (non-admin) user on behalf of the admin who created its token. Delete an enrollment token from the same page to withdraw it.
+
+If a reverse proxy sits in front of the server, the dashboard shows the proxy's address and port instead. A machine on the same network can still connect straight to the server on port 8007 with `-fingerprint`.
+
+## Back up
+
+```bash
+EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent backup -server your-server -port 8007 \
+  -datastore main -id "$(hostname)" /etc /home
+```
+
+Every run is a new snapshot, but only chunks the server does not already hold are sent. A second run of unchanged data sends almost nothing.
+
+A snapshot holds only the paths named in that run. Back up all of a machine's folders in one command, or give each separate job its own `-id`: runs that share an `-id` share one list, a restore brings back the newest run, and retention counts every run in the list together, so a frequent job could push out the only copies of a folder backed up by another.
+
+Put flags before the paths. Flags written after the paths also work, and `--` ends the flags if a path starts with a dash.
+
+| Flag | Meaning |
+|:--|:--|
+| `-server` | Server host name or address. Required |
+| `-port` | Server port. The default is 443, which suits a reverse proxy. Use `8007` to connect straight to the server |
+| `-token` | The machine's token. Prefer the `EBS_AGENT_TOKEN` environment variable: a token on the command line shows up in the process list and shell history. Only `enroll` takes the one-time enrollment token as `-token` |
+| `-datastore` | The datastore to write to. Required |
+| `-id` | The name of this machine's backup group. The default is the host name. Use the same `-id` for the same set of sources every time, and a different `-id` for each source you back up in a separate run. An `-id` is not tied to a machine: two machines that use the same one in a datastore share a group, so keep the machine's name in it, as the examples below do |
+| `-fingerprint` | The server certificate's SHA-256 fingerprint. See below |
+| `-volume` | A Docker volume to back up. Repeat it for more than one |
+| `-pre`, `-post` | Commands to run before and after the backup, separated by commas |
+| `-snapshot` | Windows only: take a point-in-time snapshot first |
+
+### Docker volumes
+
+```bash
+EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent backup -server your-server -port 8007 \
+  -datastore main -id "$(hostname)-volumes" -volume myapp_db -volume myapp_uploads
+```
+
+The agent runs on the Docker host and needs `docker` on its path and permission to use it: root, or a member of the `docker` group. As root it reads each volume's folder directly when it can (if the folder cannot be found or read, it reads through Docker instead and says so). Otherwise it reads the volume through Docker, with a stopped helper container that mounts it read-only (using an image a container already has for that volume, or busybox), and streams the files straight into the backup, so no extra disk space is needed. Volumes come back under `volume/<name>/`.
+
+### Application-consistent backups
+
+Run a dump before the backup and clean up after it:
+
+```bash
+EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent backup -server your-server -port 8007 \
+  -datastore main -id "$(hostname)-mydb" -pre "pg_dump mydb -f /var/backups/mydb.sql" /var/backups
+```
+
+Hooks are run by the local shell with the permissions of the agent. They come only from the command line you type, never from the server. If a `-pre` hook fails, nothing is backed up.
+
+### Windows snapshots
+
+On Windows, `-snapshot` takes a Volume Shadow Copy snapshot first, so open and changing files are read consistently. It is off unless you ask for it, and it needs an administrator prompt.
+
+```powershell
+$env:EBS_AGENT_TOKEN = Get-Content C:\ProgramData\ebs-agent\token
+ebs-agent.exe backup -server your-server -port 8007 -datastore main -snapshot C:\Users
+```
+
+On Windows, enroll with `-out C:\ProgramData\ebs-agent\token` (create that folder first). The examples here read the token from that file.
+
+On Linux and macOS `-snapshot` is refused. Use `-pre` and `-post` hooks there.
+
+### What is and is not backed up
+
+A backup keeps each file's contents and, beside them, the folder tree as it was: every folder (empty ones too), every symbolic link and its target, and each item's permissions (setuid, setgid and sticky included), owner, modification time and extended attributes, which on Linux include POSIX access lists (ACLs).
+
+It does not keep:
+
+- hard links: each name comes back as a separate file;
+- sockets and device files (skipped, and counted in the run's output);
+- macOS access lists, and Windows permissions; on Windows only folders and times are kept, and symbolic links are skipped and counted;
+- extended attributes and access lists of a Docker volume read through Docker (always without root, and as root when the volume's folder cannot be read directly), because Docker does not pass them on. Run the agent as root so it can read the volume directly, and check the backup's output for "read through Docker", which means they were not kept.
+
+A link inside a backed-up folder is stored as a link, never followed. A backup made by an agent before v0.2.0 holds file contents only and restores with default permissions.
+
+## Restore
+
+```bash
+EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent restore -server your-server -port 8007 \
+  -datastore main -id "$(hostname)" -keyfile recovery-key.txt -dest /restore
+```
+
+This brings back the latest snapshot. Add `-ts` with a snapshot time to pick an older one; the times are listed in the dashboard under the datastore's **Content** tab.
+
+Files come back under the name of the folder they were backed up from. Backing up `/etc` and `/home/me/data` restores to `/restore/etc/...` and `/restore/data/...`, with every file name exactly as it was. If two sources share a folder name and both hold a file at the same path, the backup is refused before anything is sent. If you back up sources in separate runs, give each its own `-id` and restore each `-id` on its own: a restore without `-ts` returns only the newest snapshot of one `-id`, so separate runs under one `-id` would leave the earlier source out of the default restore.
+
+To restore on another machine, use the original machine's `-id`.
+
+### Pass the recovery key
+
+`-keyfile` takes the datastore's recovery key: download it from the datastore's **Summary** page (**Download recovery key**) and keep a copy away from the server. With it, the agent checks the backup's signature before it writes anything, and is allowed to put back everything the backup kept. A recovery key proves the backup came from your datastore, not who made it: everyone who can write backups to that datastore (every agent token for it) can put files there. Restore as root with the key only from datastores whose writers you trust; `-ignore-ownership` leaves owners, setuid and setgid bits, access lists and file capabilities off.
+
+What it can actually put back still depends on where you restore: owners, setuid bits, file capabilities and access lists need root (access lists name people by number, so they come back only with their owners, and `-ignore-ownership` leaves them off too); access lists and extended attributes come back only on the same kind of system they were backed up on (a Linux backup restored on a Mac leaves them off); and the `-ignore-*` options leave out what they name.
+
+Without it, the agent cannot prove the backup is genuine, so it leaves off what a tampered backup could use to take over the machine: owners, setuid and setgid bits, access lists and system attributes. Files, folders, links, ordinary permissions and times still come back, and the agent says what it left off. Without the key, the group permissions a file comes back with apply to its actual group, which may not be the original one: a new file belongs to the user running the restore and to that user's group, or to the folder's group (on macOS, or in a folder with the setgid bit), and a file written over in place with `-overwrite` keeps the owner and group it already had. A file whose access list is left off gets no more group access than the list gave its own group. Restore without the key into a folder only you can open, then check what came back.
+
+### Nothing is written over unless you ask
+
+A restore never writes over anything already in `-dest`. Before it writes, it checks every path; if any file or link is already there, it stops, names the first few, and writes nothing. Restore into an empty folder, or pass `-overwrite` to replace them. Folders that already exist are used as they are, and keep their own permissions.
+
+With `-overwrite`, each file is downloaded in full first and then put in place in one step, so a restore that stops part-way leaves the old file whole. The exception is a file the backup kept no permissions for (a backup made before v0.2.0, a backup from Windows, or `-ignore-permissions`): it is written into the existing file, as restores always did, so it keeps its own permissions and access list, and a restore that stops part-way can leave it partly written. A folder is never replaced by a file or link, even with `-overwrite`: the restore stops first. Only what was there when the restore started is replaced: the agent records every name before it downloads any file, so something that appears at a name later (while that file or an earlier one downloads) is left as it is, except in the instant between the final check and the replacement, which no file system call can close.
+
+Without `-overwrite`, a restore adds each file with a hard link, which never replaces anything. A file system without hard links (FAT and exFAT drives, some network shares) is refused; restore into an empty folder there with `-overwrite`.
+
+A restore never writes or changes anything outside `-dest`, even if a backup were tampered with or a link inside `-dest` points elsewhere.
+
+| Option | What it does |
+|--------|--------------|
+| `-overwrite` | Replace files and links already in `-dest` |
+| `-ignore-acls` | Do not put back access lists |
+| `-ignore-xattrs` | Do not put back extended attributes |
+| `-ignore-ownership` | Do not put back owners |
+| `-ignore-permissions` | Do not put back permissions |
+
+If the access list of a file cannot be set (a file system without them, such as some network shares), the restore stops at that file and names `-ignore-acls`.
+
+## How the agent trusts the server
+
+The agent always connects over HTTPS and checks the server's certificate against a fingerprint it remembers.
+
+- If you pass `-fingerprint`, the certificate must match it. The dashboard shows the right value in the command it gives you, and the server writes it to its log at start.
+- If you do not, the agent trusts the certificate it sees the first time and remembers it.
+- The fingerprint is saved per server and port in the agent's configuration folder under `ebs-agent/pins` (set `EBS_AGENT_CONFIG_DIR` to move it). A later connection to a different certificate is refused.
+
+If the server's certificate changes on purpose, check the new fingerprint under **Security, Agents**, then delete the saved pin file named in the error.
+
+Because the pin is kept per user, run enrolling, backing up and restoring as the same user.
+
+## Environment
+
+| Variable | Meaning |
+|:--|:--|
+| `EBS_AGENT_TOKEN` | The machine's token. Used when `-token` is not given |
+| `EBS_AGENT_CONFIG_DIR` | Where the agent keeps saved certificate pins |
+
+Schedule backups with whatever you already use, such as cron, a systemd timer or Windows Task Scheduler. The server watches for machines that stop backing up and can send an alert.

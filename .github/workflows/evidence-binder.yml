@@ -15,7 +15,7 @@ name: Evidence binder
 
 on:
   # The evidence binder is a RELEASE artifact, not a per-push gate — rebuild it
-  # on a v* release tag (and on demand), not on every push to main (EBS-137).
+  # on a v* release tag (and on demand), not on every push to main.
   push:
     tags:
       - 'v*'
@@ -36,7 +36,8 @@ concurrency:
 
 jobs:
   rebuild:
-    runs-on: [self-hosted, linux, x64]
+    # A public repository uses GitHub-hosted runners; ours serve private repos only.
+    runs-on: ${{ github.event.repository.private == false && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     # Loop guard: the auto-PR/commit carries this marker in its message, so a
     # merge of the regenerated binder won't re-trigger this workflow forever.
     if: "!contains(github.event.head_commit.message, 'regenerate evidence binder')"
@@ -83,7 +84,7 @@ jobs:
 
       - name: Upload binder artifact
         if: steps.binder.outputs.present == 'true'
-        # EOS-2457: a convenience copy; the binder itself is committed through
+        # a convenience copy; the binder itself is committed through
         # the PR below. A full org artifact quota must not fail a release tag.
         continue-on-error: true
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
@@ -112,7 +113,7 @@ jobs:
             stops this workflow from re-triggering on its own merge.
           branch: chore/regenerate-evidence-binder
           # A release tag checks out a detached commit, and this action will not
-          # open a PR without a base branch (EOS-2729). Releases are cut from the
+          # open a PR without a base branch. Releases are cut from the
           # default branch. A manual run is on a branch already, so it is left empty
           # and the action targets the branch that was checked out.
           base: ${{ startsWith(github.ref, 'refs/tags/') && github.event.repository.default_branch || '' }}

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# gosec-check.sh (EBS-133) — run gosec with a reviewed exclusion set + baseline,
-# fail CI only on net-new meaningful findings. Mirrors the eightly EOS-374 gate.
+# gosec-check.sh — run gosec with a reviewed exclusion set + baseline,
+# fail CI only on net-new meaningful findings. Mirrors the gate used in the Eight.ly OS repository.
 #
 # gosec has no native "baseline diff", so we run it to JSON, drop the documented
 # noisy/experimental rules via the gate below, then subtract the accepted findings
@@ -87,8 +87,8 @@ def relfile(fpath):
     if "eightly-backup-server/" in rel:
         rel = rel.rsplit("eightly-backup-server/", 1)[-1]
     # Fallback for any other absolute layout (e.g. a worktree dir not named
-    # after the module, like ebs-EBS-130): strip the repo root prefix so a local
-    # /.../ebs-EBS-130/internal/x.go reduces to internal/x.go.
+    # after the module, like ebs-review): strip the repo root prefix so a local
+    # /.../ebs-review/internal/x.go reduces to internal/x.go.
     root = repo_root.rstrip("/") + "/"
     if rel.startswith(root):
         rel = rel[len(root):]

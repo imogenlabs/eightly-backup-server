@@ -15,12 +15,18 @@ import { Plus, Trash2 } from 'lucide-react';
 import { apiFetch } from '../../../services/api';
 
 interface VerifyJob {
-  id: string;
   name: string;
   schedule: string;
   outdated_after: string;
+  effective_outdated_after: string;
+  outdated_after_understood: boolean;
   next_run: string;
   comment: string;
+}
+
+function formatAge(job: VerifyJob): string {
+  const age = job.effective_outdated_after || '30d';
+  return job.outdated_after_understood === false ? `${age} (the saved value was not understood)` : age;
 }
 
 function formatNextRun(s: string): string {
@@ -99,7 +105,7 @@ export default function VerifyJobsTab({ name }: { name: string }) {
                 <tr className="border-b border-border text-left">
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Name</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Schedule</th>
-                  <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Outdated After</th>
+                  <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Re-verify after</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Next Run</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground">Comment</th>
                   <th className="py-2 px-3 text-xs font-medium text-muted-foreground w-20">Actions</th>
@@ -107,10 +113,10 @@ export default function VerifyJobsTab({ name }: { name: string }) {
               </thead>
               <tbody>
                 {jobs.map((job) => (
-                  <tr key={job.id} className="border-b border-border/50 hover:bg-accent/30">
+                  <tr key={job.name} className="border-b border-border/50 hover:bg-accent/30">
                     <td className="py-2 px-3 text-foreground font-mono">{job.name}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.schedule}</td>
-                    <td className="py-2 px-3 text-xs text-muted-foreground">{job.outdated_after}</td>
+                    <td className="py-2 px-3 text-xs text-muted-foreground">{formatAge(job)}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{formatNextRun(job.next_run)}</td>
                     <td className="py-2 px-3 text-xs text-muted-foreground">{job.comment || '--'}</td>
                     <td className="py-2 px-3">
@@ -119,7 +125,7 @@ export default function VerifyJobsTab({ name }: { name: string }) {
                         size="sm"
                         className="h-7 w-7 p-0 text-destructive hover:text-destructive"
                         title="Delete job"
-                        onClick={() => handleDelete(job.id)}
+                        onClick={() => handleDelete(job.name)}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
@@ -164,8 +170,9 @@ export default function VerifyJobsTab({ name }: { name: string }) {
               </select>
             </div>
             <div className="space-y-2">
-              <Label>Outdated After</Label>
+              <Label>Re-verify after</Label>
               <Input value={form.outdated_after} onChange={(e) => setForm({ ...form, outdated_after: e.target.value })} placeholder="e.g. 30d" />
+              <p className="text-xs text-muted-foreground">days, for example 30d; 0d reads everything every time</p>
             </div>
             <div className="space-y-2">
               <Label>Comment</Label>

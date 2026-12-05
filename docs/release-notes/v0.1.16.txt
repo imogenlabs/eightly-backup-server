@@ -1,0 +1,7 @@
+# Customer notes for v0.1.16
+- A backup that is still being written can no longer be removed by cleanup or retention before it is complete.
+- Every file of a cloud copy stays locked for the same length of time, so no part of a copy can be deleted early.
+- A cloud copy that was interrupted is finished on the next run instead of being left incomplete.
+- Save a recovery key and rebuild a new server from its cloud copy if the original is lost.
+- Folders given through a link, such as /etc on a Mac, are backed up with all their files.
+- Security updates for the dashboard.

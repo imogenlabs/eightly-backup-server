@@ -69,6 +69,32 @@ func TestEnrollFlow(t *testing.T) {
 	}
 }
 
+// Real hostnames carry dots and other characters token names reject. Found on
+// a Mac ("Example-Dev-iMac.local"): the enrollment token was spent and the
+// agent got a 500, then a 401 on retry.
+func TestEnrollAcceptsRealHostnames(t *testing.T) {
+	mgr := cfg.NewTestManager(t.TempDir())
+	h := NewHandler(mgr)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+	for i, host := range []string{"Example-iMac.local", "db1.example.com", "My Mac", "srv_01"} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/agents/enroll-tokens",
+			bytes.NewReader([]byte(`{"name":"host-`+string(rune('a'+i))+`","ttl_minutes":60}`))))
+		enrollTok, _ := decodeData(t, w.Body)["token"].(string)
+		body, _ := json.Marshal(map[string]string{"token": enrollTok, "agent": host})
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/agents/enroll", bytes.NewReader(body)))
+		if rr.Code != 200 {
+			t.Fatalf("%q: want 200 got %d: %s", host, rr.Code, rr.Body.String())
+		}
+		apiTok, _ := decodeData(t, rr.Body)["token"].(string)
+		if _, _, ok := mgr.VerifyAPIToken(apiTok, time.Now()); !ok {
+			t.Fatalf("%q: issued API token does not verify", host)
+		}
+	}
+}
+
 func TestEnrollRateLimited(t *testing.T) {
 	mgr := cfg.NewTestManager(t.TempDir())
 	h := NewHandler(mgr)

@@ -24,6 +24,7 @@ type PreflightResult struct {
 	Filesystem string             `json:"filesystem,omitempty"`
 	Device     string             `json:"device,omitempty"`
 	Network    bool               `json:"network"`
+	Array      bool               `json:"array"`      // a disk array: local disks behind one mount
 	Rotational *bool              `json:"rotational"` // true=HDD, false=SSD, nil=unknown
 	FreeGB     float64            `json:"free_gb"`
 	Warnings   []PreflightWarning `json:"warnings"`
@@ -33,6 +34,18 @@ var networkFS = map[string]bool{
 	"nfs": true, "nfs4": true, "cifs": true, "smb3": true, "smbfs": true,
 	"9p": true, "ceph": true, "glusterfs": true, "fuse.glusterfs": true,
 	"fuse.sshfs": true, "fuse.s3fs": true, "fuse.rclone": true,
+}
+
+// arrayFS are the mounts a disk array shows up as: mergerfs (Eight.ly's own
+// array, and any mergerfs pool) and Unraid's array share. They are FUSE
+// mounts over local disks, not network shares.
+var arrayFS = map[string]bool{"fuse.mergerfs": true, "fuse.shfs": true}
+
+// classify says whether a file system type is a disk array or a network
+// share. Any FUSE mount that is not a known array is taken as a network share.
+func classify(fstype string) (array, network bool) {
+	array = arrayFS[fstype]
+	return array, networkFS[fstype] || (strings.HasPrefix(fstype, "fuse") && !array)
 }
 
 // Probe inspects the filesystem that backs path (or the nearest existing
@@ -54,6 +67,7 @@ func Probe(path string) PreflightResult {
 	}
 
 	dev, fstype, _ := mountForPath(probePath)
+	fstype = strings.ToLower(fstype)
 	res.Device, res.Filesystem = dev, fstype
 
 	var st syscall.Statfs_t
@@ -61,15 +75,18 @@ func Probe(path string) PreflightResult {
 		res.FreeGB = round1(float64(st.Bavail) * float64(st.Bsize) / 1e9)
 	}
 
-	res.Network = networkFS[strings.ToLower(fstype)] || strings.HasPrefix(fstype, "fuse")
+	res.Array, res.Network = classify(fstype)
 	res.Rotational = rotational(dev)
-	res.Warnings = buildWarnings(fstype, res.Network, res.Rotational, res.FreeGB)
+	res.Warnings = buildWarnings(fstype, res.Network, res.Array, res.Rotational, res.FreeGB)
 	return res
 }
 
 // buildWarnings is the pure, testable core of the pre-flight guard.
-func buildWarnings(fstype string, network bool, rot *bool, freeGB float64) []PreflightWarning {
+func buildWarnings(fstype string, network, array bool, rot *bool, freeGB float64) []PreflightWarning {
 	w := []PreflightWarning{}
+	if array {
+		w = append(w, PreflightWarning{Level: "info", Message: arrayMessage(fstype)})
+	}
 	if network {
 		w = append(w, PreflightWarning{
 			Level:   "warning",
@@ -89,6 +106,18 @@ func buildWarnings(fstype string, network bool, rot *bool, freeGB float64) []Pre
 		})
 	}
 	return w
+}
+
+// arrayMessage is the one line shown for a datastore on a disk array. Only
+// mergerfs has been proven on a box; an Unraid share is named and no more.
+// The line does not promise that backups are safe on an array: a cleanup that
+// runs while one of the array's disks is absent removes chunks that backups on
+// the absent disk still need (proven on a box, 5 Dec 2026; EBS-220).
+func arrayMessage(fstype string) string {
+	if fstype == "fuse.shfs" {
+		return "This path is on an Unraid array share."
+	}
+	return "This path is on a disk array (mergerfs). A cleanup or scheduled check that finds nothing changed since the last one finishes without reading the drives. They still read the drives after a backup, after a restart, once the last full pass is a week old, and when a backup reaches its re-check age."
 }
 
 // IsMountpoint reports whether path is itself a mount point in /proc/mounts.

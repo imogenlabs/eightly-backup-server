@@ -46,7 +46,7 @@ compose/orchestrator healthcheck. **Compensating control:** the health endpoint
 exists and is documented; deliberately not hard-coded into the image so the probe
 URL/interval stays deployment-agnostic, and the minimal Alpine runtime ships no
 `curl`/`wget` to invoke from a `HEALTHCHECK CMD` without bloating the image. The
-EBS-121..129 detection/authz work does not change this infra-shape trade-off, so
+detection and authorization work does not change this infra-shape trade-off, so
 it is recorded as an accepted residual (see `compliance/posture.md`), not a fix.
 Evidence: `evidence/CIS-4.6-healthcheck.txt`
 
@@ -101,7 +101,7 @@ can open either way.
 
 ### 5.10 Ensure memory usage is limited — [Partial — accepted]
 No `MemoryMax=` in the unit. **Compensating control:** the chunk-store/`.fidx`
-reader enforces *application*-level memory bounds (the EBS-108 fuzz gate runs the
+reader enforces *application*-level memory bounds (the `.fidx` fuzz gate runs the
 reader under `GOMEMLIMIT=1GiB` in CI), so a crafted index cannot drive an
 unbounded allocation regardless of the cgroup cap. A hard `MemoryMax=` directive
 is left unset by default because it OOM-kills legitimate large restores on
@@ -141,5 +141,5 @@ shell). Evidence: `evidence/ASVS-V5.3.8-exec.txt`.
 | 5.1 AppArmor/seccomp | Operator | systemd `ProtectSystem`/`RestrictNamespaces` cover most of the surface; operators on a Docker host should add a seccomp/AppArmor profile |
 
 Both Partial rows are **accepted appliance trade-offs** (infra-shape choices the
-EBS-121..129 detection/authz remediation does not bear on), with the compensating
+detection and authorization work does not bear on), with the compensating
 controls noted above and registered in `compliance/posture.md`.

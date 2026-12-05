@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,6 +43,26 @@ type Config struct {
 	CreatedAt time.Time  `json:"created_at"`
 	Removable bool       `json:"removable"`
 	LastSeen  *time.Time `json:"last_seen,omitempty"`
+	// CleanupSchedule is how often the built-in retention and garbage
+	// collection pass runs: one of Schedules. Empty means daily, for datastores
+	// created before the option existed too (EBS-189).
+	CleanupSchedule string `json:"cleanup_schedule,omitempty"`
+	// Inventoried is set once the server has written this datastore's list of
+	// backups (<path>/.ebs-inventory.json). The list can itself be on an array
+	// disk that is absent, so that it exists is kept here too (EBS-220).
+	Inventoried bool `json:"inventoried,omitempty"`
+}
+
+// DefaultCleanupSchedule is what an unset CleanupSchedule means.
+const DefaultCleanupSchedule = "daily"
+
+// EffectiveCleanupSchedule is the cleanup cadence in force, with the default
+// filled in.
+func (c Config) EffectiveCleanupSchedule() string {
+	if c.CleanupSchedule == "" {
+		return DefaultCleanupSchedule
+	}
+	return c.CleanupSchedule
 }
 
 type Manager struct {
@@ -177,7 +199,10 @@ func (m *Manager) Create(name, path, comment, owner string) (*Config, error) {
 // Prefer this over chaining UpdateComment + SetRemovable, which takes the lock
 // and writes the file twice — if the second write fails, the first is already
 // committed and the datastore is left half-updated.
-func (m *Manager) UpdateOptions(name string, comment *string, removable *bool) (*Config, error) {
+func (m *Manager) UpdateOptions(name string, comment *string, removable *bool, cleanupSchedule *string) (*Config, error) {
+	if cleanupSchedule != nil && !ValidSchedule(*cleanupSchedule) {
+		return nil, fmt.Errorf("invalid cleanup schedule %q: must be one of %s", *cleanupSchedule, strings.Join(Schedules, ", "))
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i := range m.stores {
@@ -190,6 +215,9 @@ func (m *Manager) UpdateOptions(name string, comment *string, removable *bool) (
 		}
 		if removable != nil {
 			m.stores[i].Removable = *removable
+		}
+		if cleanupSchedule != nil {
+			m.stores[i].CleanupSchedule = *cleanupSchedule
 		}
 		if err := m.save(); err != nil {
 			m.stores[i] = old // don't leave memory disagreeing with disk
@@ -247,6 +275,42 @@ func (m *Manager) MarkSeen(name string, t time.Time) error {
 		}
 	}
 	return fmt.Errorf("datastore '%s' not found", name)
+}
+
+// InventoryStarted reports whether the datastore at path has a list of backups
+// on record.
+func (m *Manager) InventoryStarted(path string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for i := range m.stores {
+		if filepath.Clean(m.stores[i].Path) == filepath.Clean(path) {
+			return m.stores[i].Inventoried
+		}
+	}
+	return false
+}
+
+// MarkInventoryStarted records that the datastore at path has a list of
+// backups. A path that is not a registered datastore is not an error: tools
+// and tests collect folders the manager does not know.
+func (m *Manager) MarkInventoryStarted(path string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.stores {
+		if filepath.Clean(m.stores[i].Path) == filepath.Clean(path) {
+			if m.stores[i].Inventoried {
+				return nil
+			}
+			m.stores[i].Inventoried = true
+			if err := m.save(); err != nil {
+				// Not on disk, so not true: a later pass tries again.
+				m.stores[i].Inventoried = false
+				return err
+			}
+			return nil
+		}
+	}
+	return nil
 }
 
 func (m *Manager) Delete(name string) error {

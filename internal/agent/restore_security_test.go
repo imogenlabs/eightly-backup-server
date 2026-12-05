@@ -43,7 +43,7 @@ func (s *restoreServer) handler() http.Handler {
 		// /api/reader/{ds}/{type}/{id}/{ts} -> manifest (JSON envelope)
 		if len(parts) == 4 {
 			body, _ := json.Marshal(struct {
-				Success bool              `json:"success"`
+				Success bool               `json:"success"`
 				Data    *chunkfmt.Manifest `json:"data"`
 			}{Success: true, Data: s.manifest})
 			w.Header().Set("Content-Type", "application/json")
@@ -302,7 +302,8 @@ func TestRestore_AcceptsSignedManifest(t *testing.T) {
 	mfName := "etc__config.didx"
 	payload := []byte("signed-and-safe")
 	didx, chunks := oneChunkDidx(t, payload)
-	m := &chunkfmt.Manifest{Files: []chunkfmt.ManifestFile{{Filename: mfName}}}
+	sum := sha256.Sum256(didx)
+	m := &chunkfmt.Manifest{Files: []chunkfmt.ManifestFile{{Filename: mfName, CSum: hexDigest(sum)}}}
 	key := signedManifest(t, m)
 	s := &restoreServer{
 		manifest: m,

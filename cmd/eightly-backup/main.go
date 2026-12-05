@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/audit"
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	cfgstore "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
@@ -24,10 +25,10 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/internal/watchdog"
 	pkgacl "github.com/imogenlabs/eightly-backup-server/pkg/api/acl"
 	pkgagents "github.com/imogenlabs/eightly-backup-server/pkg/api/agents"
+	pkgaudit "github.com/imogenlabs/eightly-backup-server/pkg/api/audit"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 	pkgbackup "github.com/imogenlabs/eightly-backup-server/pkg/api/backup"
 	pkgcfg "github.com/imogenlabs/eightly-backup-server/pkg/api/config"
-	pkgaudit "github.com/imogenlabs/eightly-backup-server/pkg/api/audit"
 	pkgds "github.com/imogenlabs/eightly-backup-server/pkg/api/datastore"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/health"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/node"
@@ -37,6 +38,10 @@ import (
 var buildVersion = "dev"
 
 func main() {
+	if err := cfgstore.EnsureDirectories(); err != nil {
+		log.Fatal(err)
+	}
+
 	platform.BuildVersion = buildVersion
 
 	authService, err := auth.NewService(
@@ -72,7 +77,7 @@ func main() {
 	// docs/manifest-signing.md for the upgrade path.
 	if requireSignedManifestsEnabled() {
 		chunkfmt.SetRequireSignedManifests(true)
-		log.Println("[manifest] strict mode ON: unsigned manifests will be rejected on read (EBS-126)")
+		log.Println("[manifest] strict mode ON: unsigned manifests will be rejected on read")
 	}
 
 	healthHandler := health.NewHandler()
@@ -81,6 +86,15 @@ func main() {
 	dsMgr, err := ds.NewManager()
 	if err != nil {
 		log.Fatalf("datastore manager init failed: %v", err)
+	}
+	// Cleanup checks what is on disk against each datastore's list of backups;
+	// that a list exists is kept with the datastore's registration (EBS-220).
+	bkp.InventoryStarted = dsMgr.InventoryStarted
+	bkp.MarkInventoryStarted = dsMgr.MarkInventoryStarted
+	// A server older than the list drops that record when it saves the
+	// registrations; a list that is there puts it back.
+	for _, store := range dsMgr.List() {
+		bkp.NoteExistingInventory(store.Path)
 	}
 
 	nodeHandler := node.NewHandler(dsMgr)
@@ -108,6 +122,12 @@ func main() {
 	defer sessionMgr.Close()
 
 	dsHandler := pkgds.NewHandler(dsMgr, cfgMgr, sessionMgr)
+	dsHandler.SetOwnerNames(func(userID string) string {
+		if u := authService.Store.ByID(userID); u != nil {
+			return u.Username
+		}
+		return ""
+	})
 	dsHandler.RegisterRoutes(http.DefaultServeMux)
 
 	cfgHandler := pkgcfg.NewHandler(cfgMgr)
@@ -182,7 +202,16 @@ func main() {
 
 	handler := securityHeaders(authService.Middleware(http.DefaultServeMux))
 	srv := newHTTPServer(port, handler)
-	log.Fatal(srv.ListenAndServe())
+	cert, err := cfgstore.LoadServerCertificate()
+	if err != nil {
+		log.Fatal(err)
+	}
+	registerServerFingerprint(http.DefaultServeMux, cert)
+	ln, err := net.Listen("tcp", port)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Fatal(srv.Serve(newProtocolListener(ln, cert, srv.ReadHeaderTimeout, 128, srv.ConnState)))
 }
 
 // newHTTPServer builds the inbound HTTP server with explicit timeouts (EBS-110).
@@ -243,6 +272,10 @@ func newTimeoutDropTracker() *timeoutDropTracker {
 // connState is the http.Server.ConnState hook. It is called for every state
 // transition of every connection and must be cheap and non-blocking.
 func (t *timeoutDropTracker) connState(c net.Conn, state http.ConnState) {
+	if state == http.StateActive {
+		firstRequestActive(c)
+	}
+	c = physicalConn(c)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	switch state {

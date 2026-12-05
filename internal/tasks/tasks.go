@@ -73,6 +73,18 @@ func (r *Registry) Progress(t *Task, current, total int, stage string, now time.
 }
 
 // Finish marks a task done or failed.
+// Paused ends a task that did nothing on purpose: it is neither a failure nor
+// work done.
+func (r *Registry) Paused(t *Task, why string, now time.Time) {
+	if t == nil {
+		return
+	}
+	r.Finish(t, nil, now)
+	r.mu.Lock()
+	t.Stage = "paused: " + why
+	r.mu.Unlock()
+}
+
 func (r *Registry) Finish(t *Task, err error, now time.Time) {
 	if t == nil {
 		return

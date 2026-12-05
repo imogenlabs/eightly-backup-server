@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
@@ -724,5 +726,139 @@ func TestDatastores_OptionsPut_CommentOnlyKeepsRemovable(t *testing.T) {
 	}
 	if c.Comment != "just the comment" {
 		t.Fatalf("comment not applied: %q", c.Comment)
+	}
+}
+
+// The Content tab names the datastore's owner. It said "root" for every group,
+// an account that does not exist on this server.
+func TestDatastores_Content_NamesTheOwner(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "owned")
+	snap := filepath.Join(storePath, "host", "imac", "2026-12-01T21:09:57Z")
+	if err := os.MkdirAll(snap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snap, "index.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := ds.TestConfig("owned", storePath)
+	c.Owner = "user-1"
+	dsMgr := ds.NewTestManagerWithPath(filepath.Join(dir, "datastores.json"), c)
+	h := NewHandler(dsMgr, cfg.NewTestManager(t.TempDir()), nil)
+	h.SetOwnerNames(func(id string) string {
+		if id == "user-1" {
+			return "admin"
+		}
+		return ""
+	})
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	rec := httptest.NewRecorder()
+	adminCtx(mux).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/datastores/owned/content", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var groups []ds.BackupGroup
+	if err := json.Unmarshal(decode(t, rec).Data, &groups); err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 1 || groups[0].Owner != "admin" {
+		t.Fatalf("groups = %+v, want one group owned by admin", groups)
+	}
+}
+
+// Verify does not wait for the store lock: on a big datastore it runs for
+// hours, and the cloud copy and cleanup must not wait behind it. It skips a
+// backup pruned while it ran instead (see internal/backup).
+func TestDatastores_VerifyDoesNotWaitForTheStoreLock(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "locked")
+	os.MkdirAll(filepath.Join(storePath, ".chunks"), 0o755)
+	_, mux := setupWithStore(t, "locked", storePath)
+
+	unlock := bkp.LockStore(storePath)
+	defer unlock()
+	done := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/datastores/locked/verify", nil))
+		done <- rec.Code
+	}()
+	select {
+	case code := <-done:
+		if code != http.StatusOK {
+			t.Fatalf("verify: %d", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("verify waited for the store lock")
+	}
+}
+
+// The Content tab marks a group overdue on the same 24-hour rule as the
+// stale-backup alert. The README promised a dashboard that shows what is
+// overdue, and only the alert did.
+func TestDatastores_Content_MarksOverdueGroups(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "overdue")
+	finish := func(group string, at time.Time) {
+		snap := filepath.Join(storePath, "host", group, at.UTC().Format(time.RFC3339))
+		if err := os.MkdirAll(snap, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		idx := filepath.Join(snap, "index.json")
+		if err := os.WriteFile(idx, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(idx, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finish("stale", time.Now().Add(-48*time.Hour))
+	finish("fresh", time.Now().Add(-time.Hour))
+	_, mux := setupWithStore(t, "overdue", storePath)
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/datastores/overdue/content", nil))
+	var groups []ds.BackupGroup
+	if err := json.Unmarshal(decode(t, rec).Data, &groups); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, g := range groups {
+		got[g.BackupID] = g.Overdue
+	}
+	if !got["stale"] || got["fresh"] || len(got) != 2 {
+		t.Fatalf("overdue = %v, want stale true and fresh false", got)
+	}
+}
+
+// A manual prune waits for the store lock too, so it cannot delete a backup a
+// verify is reading.
+func TestDatastores_PruneWaitsForTheStoreLock(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "pruned")
+	os.MkdirAll(filepath.Join(storePath, ".chunks"), 0o755)
+	_, mux := setupWithStore(t, "pruned", storePath)
+
+	unlock := bkp.LockStore(storePath)
+	done := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		body := strings.NewReader(`{"backup_type":"host","backup_id":"srv","keep_last":1,"dry_run":true}`)
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/datastores/pruned/prune", body))
+		done <- rec.Code
+	}()
+	select {
+	case code := <-done:
+		unlock()
+		t.Fatalf("prune finished (%d) while a verify held the store", code)
+	case <-time.After(300 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("prune did not run once the lock was released")
 	}
 }

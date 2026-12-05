@@ -7,7 +7,9 @@ package agent
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,6 +35,14 @@ type Config struct {
 	PreHooks     []string // shell commands run before backup (app-consistent dumps)
 	PostHooks    []string // shell commands run after backup
 
+	// Restore: write over what is already in the destination (never a
+	// folder), and leave out kinds of metadata.
+	Overwrite         bool
+	IgnoreACLs        bool
+	IgnoreXattrs      bool
+	IgnoreOwnership   bool
+	IgnorePermissions bool
+
 	// MasterKey is the datastore's 32-byte master key (the contents of
 	// {datastore}/.ebs-key), required on restore to verify the manifest's
 	// HMAC-SHA256 signature before any bytes are written (EBS-106). When set,
@@ -48,6 +58,12 @@ type BackupResult struct {
 	ChunksTotal  int    `json:"chunks_total"`
 	ChunksPushed int    `json:"chunks_pushed"`
 	BytesRead    int64  `json:"bytes_read"`
+	// Skipped counts what was found but not backed up: sockets, devices and
+	// (on Windows) links inside a backed-up folder.
+	Skipped int `json:"skipped"`
+	// Links and Folders count what the backup keeps besides file contents.
+	Links   int `json:"links"`
+	Folders int `json:"folders"`
 }
 
 const avgChunkSize = 1 << 20 // 1 MiB average (power of two)
@@ -77,9 +93,9 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 		return nil, err
 	}
 
-	client := newClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
+	client := newBackupClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
 	ts := time.Now().UTC().Format("2006-01-02T15:04:05Z07:00")
-	sessionID, err := client.CreateSession(cfg.Datastore, "host", id, ts)
+	sessionID, err := client.CreateSession(cfg.Datastore, "host", id, ts, chunkfmt.PathFormatEscaped)
 	if err != nil {
 		return nil, fmt.Errorf("open backup session: %w", err)
 	}
@@ -92,31 +108,162 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 		}
 	}()
 
-	snap, err := newSnapshot(cfg.Snapshot, cfg.Paths, logf)
+	// Resolve every source once: the snapshot shadows exactly the volumes
+	// the walk then reads, even if a link changes during the run (EBS-214).
+	sources := resolveSources(cfg.Paths)
+	snap, err := newSnapshot(cfg.Snapshot, readPaths(sources), logf)
 	if err != nil {
 		return nil, err
 	}
 	defer snap.cleanup()
 
-	files, err := collectFiles(cfg.Paths)
+	rec := &metaRecorder{}
+	files, skipped, err := collectSources(sources, rec)
 	if err != nil {
 		return nil, err
 	}
+	result.Skipped += skipped
+	// A volume whose folder this user cannot read (Docker keeps it root-only)
+	// is read through Docker instead, as a stream, after the files.
+	var streamed []string
 	for _, vol := range cfg.Volumes {
-		vfiles, verr := collectVolume(vol)
+		vfiles, vskipped, verr := collectVolume(vol, rec)
+		if errors.Is(verr, errVolumeNotReadable) {
+			streamed = append(streamed, vol)
+			continue
+		}
 		if verr != nil {
 			return nil, verr
 		}
 		files = append(files, vfiles...)
+		result.Skipped += vskipped
 		logf("docker volume %s: %d files", vol, len(vfiles))
 	}
+	// A source of only folders or links is kept; one with nothing in it at
+	// all is not a backup.
+	if len(files) == 0 && len(streamed) == 0 && rec.links == 0 && rec.dirs <= rec.roots {
+		return nil, fmt.Errorf("nothing to back up: no files found in %s", strings.Join(append(append([]string{}, cfg.Paths...), cfg.Volumes...), ", "))
+	}
+	if rec.conflict != nil {
+		return nil, rec.conflict
+	}
+	if err := checkIndexNames(files); err != nil {
+		return nil, err
+	}
+	roots := map[string]*os.Root{}
+	defer func() {
+		for _, r := range roots {
+			r.Close()
+		}
+	}()
 	for _, f := range files {
 		// Read through the snapshot (a no-op passthrough unless VSS is active);
 		// the rel key is always the original so restore is layout-stable.
-		if err := backupFile(client, sessionID, snap.mapPath(f.abs), f.rel, result, logf); err != nil {
+		fh, err := openSourceFile(f, snap, roots)
+		if errors.Is(err, errNotAFile) {
+			result.Skipped++
+			logf("skipped %s: it is no longer a regular file", displayPath(f))
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("back up %s: %w", f.rel, err)
+		}
+		err = backupOpenFile(client, sessionID, fh, f.rel, rec, result, logf)
+		fh.Close()
+		if err != nil {
 			return nil, fmt.Errorf("back up %s: %w", f.rel, err)
 		}
 		result.Files++
+	}
+	if len(streamed) > 0 {
+		names := make(map[string]string, len(files))
+		for _, f := range files {
+			names[encodeIndexName(f.rel)] = displayPath(f)
+		}
+		for _, vol := range streamed {
+			// A hard link arrives with no contents: it is stored as a copy of
+			// the index of the file it names, so it restores as that file.
+			// Only the chunk list is kept (40 bytes a chunk), not the encoded
+			// index with its 4 KiB header.
+			indexes := map[string][]chunkfmt.DynamicEntry{}
+			n, vskipped, err := streamVolume(vol, rec, func(rel string, r io.Reader, linkTo string) error {
+				name := encodeIndexName(rel)
+				if prev, dup := names[name]; dup {
+					return fmt.Errorf("%s and %s would both be stored as %s; back them up in separate runs or with different -id", prev, rel, rel)
+				}
+				names[name] = rel
+				if linkTo != "" {
+					entries, ok := indexes[linkTo]
+					if !ok {
+						return fmt.Errorf("back up %s: it is a hard link to %s, which was not in the stream before it", rel, linkTo)
+					}
+					didx, err := encodeDynamicIndex(entries)
+					if err != nil {
+						return fmt.Errorf("back up %s: %w", rel, err)
+					}
+					if err := client.UploadFile(sessionID, "dynamic-index", name, didx); err != nil {
+						return fmt.Errorf("back up %s: %w", rel, err)
+					}
+					result.Files++
+					return nil
+				}
+				entries, err := backupStreamIndex(client, sessionID, r, rel, result, logf)
+				if err != nil {
+					return fmt.Errorf("back up %s: %w", rel, err)
+				}
+				indexes[rel] = entries
+				result.Files++
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			result.Skipped += vskipped
+			rec.noAttrs = append(rec.noAttrs, "volume/"+vol)
+			logf("docker volume %s: %d files, read through Docker (Docker does not pass on extended attributes or access lists, so they are not kept for this volume; run the agent as root so it can read the volume directly)", vol, n)
+		}
+	}
+	if result.Skipped > 0 {
+		what := "items that are not regular files"
+		if result.Skipped == 1 {
+			what = "item that is not a regular file"
+		}
+		kinds := "sockets and devices are not backed up"
+		if runtime.GOOS == "windows" {
+			kinds = "symbolic links, sockets and devices are not backed up on Windows"
+		}
+		logf("skipped %d %s (%s)", result.Skipped, what, kinds)
+	}
+	// Every file found may have been skipped (replaced by something else
+	// before it was read): a backup holding nothing is not finished.
+	if result.Files == 0 && rec.links == 0 && rec.dirs <= rec.roots {
+		return nil, fmt.Errorf("nothing was backed up: every item found was skipped")
+	}
+	// What the backup keeps besides file contents. A backup is not finished
+	// without it: a restore would lose folders, links and permissions.
+	if rec.conflict != nil {
+		return nil, rec.conflict
+	}
+	parts, err := encodeMetaWith(metaHeader{OS: runtime.GOOS, NoAttrs: rec.noAttrs}, rec.entries)
+	if err != nil {
+		return nil, err
+	}
+	for i, part := range parts {
+		if err := client.UploadFile(sessionID, "blob", metaPartName(i), part); err != nil {
+			return nil, fmt.Errorf("store the list of folders, links and permissions: %w", err)
+		}
+	}
+	result.Links, result.Folders = rec.links, rec.dirs
+	if rec.droppedAttrs > 0 {
+		logf("left out %d extended attributes (over 1 MiB per item, or named with characters that are not UTF-8)", rec.droppedAttrs)
+	}
+	if rec.unreadAttrs > 0 {
+		logf("could not read %d extended attributes (this user or file system refused them); they are not kept", rec.unreadAttrs)
+	}
+	if runtime.GOOS == "windows" {
+		logf("kept %d folders, with their times", rec.dirs)
+	} else {
+		logf("kept %d symbolic links and %d folders, with permissions, owners and times", rec.links, rec.dirs)
 	}
 
 	if err := client.FinishSession(sessionID); err != nil {
@@ -132,100 +279,333 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 	return result, nil
 }
 
-type fileEntry struct{ abs, rel string }
+// fileEntry is a regular file found by a backup: abs is where it is read from,
+// rel its name in the backup. root and inRoot, when set, are the source folder
+// and the file's path inside it, so the file is opened through os.Root and a
+// link swapped in after the walk cannot send the read elsewhere.
+type fileEntry struct{ abs, rel, root, inRoot string }
 
-// collectFiles expands the configured paths into a flat list of regular files
-// with forward-slash relative keys (stable across OSes).
-func collectFiles(paths []string) ([]fileEntry, error) {
-	var out []fileEntry
-	for _, p := range paths {
-		info, err := os.Stat(p)
-		if err != nil {
-			return nil, err
+// newBackupClient is a seam so tests can point Backup at a plain-http server.
+var newBackupClient = newClient
+
+// checkIndexNames stops the run before anything uploads if two files would
+// share an index on the server, rather than letting one silently replace the
+// other.
+func checkIndexNames(files []fileEntry) error {
+	seen := make(map[string]fileEntry, len(files))
+	for _, f := range files {
+		name := encodeIndexName(f.rel)
+		if prev, dup := seen[name]; dup {
+			return fmt.Errorf("%s and %s would both be stored as %s; back them up in separate runs or with different -id",
+				displayPath(prev), displayPath(f), f.rel)
 		}
-		if !info.IsDir() {
-			out = append(out, fileEntry{abs: p, rel: filepath.Base(p)})
-			continue
-		}
-		root := p
-		err = filepath.Walk(p, func(path string, fi os.FileInfo, werr error) error {
-			if werr != nil {
-				return werr
-			}
-			if fi.IsDir() || !fi.Mode().IsRegular() {
-				return nil
-			}
-			rel, rerr := filepath.Rel(root, path)
-			if rerr != nil {
-				return rerr
-			}
-			out = append(out, fileEntry{abs: path, rel: filepath.ToSlash(rel)})
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
+		seen[name] = f
 	}
-	return out, nil
+	return nil
 }
 
-func backupFile(c *client, sessionID, abs, rel string, result *BackupResult, logf func(string, ...interface{})) error {
-	f, err := os.Open(abs)
+// displayPath names a file as it sits on disk; volume files have no single host
+// path, so they are shown by their backup path.
+func displayPath(f fileEntry) string {
+	if strings.HasPrefix(f.rel, "volume/") {
+		return f.rel
+	}
+	if abs, err := filepath.Abs(f.abs); err == nil {
+		return abs
+	}
+	return f.abs
+}
+
+// collectFiles expands the configured paths into a flat list of regular files.
+// Each key is relative to the parent of its source, with forward slashes, so a
+// source folder keeps its own name: /etc/app/config.json is app/config.json.
+func collectFiles(paths []string) ([]fileEntry, error) {
+	files, _, err := collectSources(resolveSources(paths), nil)
+	return files, err
+}
+
+// source is a backup path as the user gave it and the path it is read from.
+type source struct{ given, read string }
+
+func resolveSources(paths []string) []source {
+	out := make([]source, len(paths))
+	for i, p := range paths {
+		out[i] = source{given: p, read: resolveSource(p)}
+	}
+	return out
+}
+
+func readPaths(srcs []source) []string {
+	out := make([]string, len(srcs))
+	for i, s := range srcs {
+		out[i] = s.read
+	}
+	return out
+}
+
+// collectSources lists the regular files under the sources and records each
+// folder and symbolic link, with its permissions, owner and time, in rec. It
+// counts what it skipped: sockets, devices and, on Windows, links.
+func collectSources(srcs []source, rec *metaRecorder) ([]fileEntry, int, error) {
+	var out []fileEntry
+	skipped := 0
+	for _, s := range srcs {
+		p := s.given
+		info, err := os.Stat(s.read)
+		if err != nil {
+			return nil, 0, err
+		}
+		// Read from where a link points: filepath.Walk does not follow a
+		// symlinked root, so /etc on a Mac (a link to /private/etc) used to back
+		// up nothing. The files keep the name the user gave (EBS-214).
+		root := s.read
+		if !info.IsDir() {
+			out = append(out, fileEntry{abs: root, rel: filepath.Base(p), root: filepath.Dir(root), inRoot: filepath.Base(root)})
+			continue
+		}
+		files, n, err := walkTree(root, sourceName(p), rec)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, files...)
+		skipped += n
+	}
+	return out, skipped, nil
+}
+
+// walkTree lists the regular files under root, each named prefix plus its path,
+// and records root itself (as prefix without its slash), every folder and every
+// symbolic link in rec.
+func walkTree(root, prefix string, rec *metaRecorder) ([]fileEntry, int, error) {
+	var out []fileEntry
+	skipped := 0
+	err := filepath.Walk(root, func(path string, fi os.FileInfo, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		rel, rerr := filepath.Rel(root, path)
+		if rerr != nil {
+			return rerr
+		}
+		name := prefix + filepath.ToSlash(rel)
+		if rel == "." {
+			name = strings.TrimSuffix(prefix, "/")
+		}
+		if rel == "." && name != "" && rec != nil {
+			rec.roots++
+		}
+		switch {
+		case fi.IsDir():
+			if name != "" && rec != nil {
+				e := infoEntry(name, kindDir, fi)
+				var dropped int
+				e.Xattrs, dropped = readXattrsPath(path)
+				rec.unreadAttrs += dropped
+				rec.add(e)
+			}
+		case fi.Mode().IsRegular():
+			out = append(out, fileEntry{abs: path, rel: name, root: root, inRoot: rel})
+		case fi.Mode()&os.ModeSymlink != 0 && runtime.GOOS != "windows":
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			if rec != nil {
+				e := infoEntry(name, kindLink, fi)
+				e.Target = target
+				rec.add(e)
+			}
+		default:
+			skipped++
+		}
+		return nil
+	})
+	return out, skipped, err
+}
+
+// isDriveVolume reports whether v is a local drive letter such as "C:", the
+// only kind of volume a Windows snapshot may name. Anything else (a network
+// share a link points at) never reaches the PowerShell that makes the shadow.
+func isDriveVolume(v string) bool {
+	return len(v) == 2 && v[1] == ':' && v[0] >= 'A' && v[0] <= 'Z'
+}
+
+// resolveSource is the path a backup source is actually read from: the target
+// of a link, or the path itself. The Windows snapshot shadows the volumes of
+// these paths, so it covers exactly what the backup reads.
+func resolveSource(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	return p
+}
+
+// sourceName is the folder's own name plus a slash, or "" for a filesystem root
+// (which has no name to keep).
+func sourceName(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		abs = filepath.Clean(dir)
+	}
+	name := filepath.Base(abs)
+	if name == "." || strings.ContainsRune(name, filepath.Separator) {
+		return ""
+	}
+	return name + "/"
+}
+
+// uploadBatchBytes is how much chunk data backupFile holds before it asks the
+// server what it is missing. Peak memory is about this plus one chunk, whatever
+// the file's size.
+const uploadBatchBytes = 8 << 20
+
+// errNotAFile means a file found by the walk was replaced, before it was read,
+// by something that is not a regular file (a link, most often).
+var errNotAFile = errors.New("not a regular file")
+
+// openSourceFile opens a file found by the walk. Without a snapshot it is
+// opened through os.Root on its source folder, refusing a link at any step, so
+// nothing swapped in after the walk can make the backup read a file outside
+// the folder being backed up.
+func openSourceFile(f fileEntry, snap snapshot, roots map[string]*os.Root) (*os.File, error) {
+	mapped := snap.mapPath(f.abs)
+	var fh *os.File
+	var err error
+	if f.root == "" || mapped != f.abs {
+		fh, err = os.Open(mapped)
+	} else {
+		r, ok := roots[f.root]
+		if !ok {
+			if r, err = os.OpenRoot(f.root); err != nil {
+				return nil, err
+			}
+			roots[f.root] = r
+		}
+		fh, err = r.OpenFile(f.inRoot, os.O_RDONLY|noFollow, 0)
+	}
+	if err != nil {
+		if isLinkError(err) {
+			return nil, errNotAFile
+		}
+		// os.Root refuses a link that points outside the folder before it
+		// would follow it; the file is then a link now, not an error.
+		if r := roots[f.root]; r != nil {
+			if fi, lerr := r.Lstat(f.inRoot); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return nil, errNotAFile
+			}
+		}
+		return nil, err
+	}
+	if fi, err := fh.Stat(); err != nil || !fi.Mode().IsRegular() {
+		fh.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, errNotAFile
+	}
+	return fh, nil
+}
+
+// backupOpenFile records an open file's permissions, owner, time and
+// attributes, read through the handle, then backs up its contents.
+func backupOpenFile(c *client, sessionID string, fh *os.File, rel string, rec *metaRecorder, result *BackupResult, logf func(string, ...interface{})) error {
+	fi, err := fh.Stat()
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-
-	infos, blobs, err := chunkfmt.NewChunker(avgChunkSize).ScanReader(f)
-	if err != nil {
+	e := infoEntry(rel, kindFile, fi)
+	var dropped int
+	e.Xattrs, dropped = readXattrsFd(fh)
+	if rec != nil {
+		rec.unreadAttrs += dropped
+	}
+	if err := backupStream(c, sessionID, fh, rel, result, logf); err != nil {
 		return err
 	}
+	rec.add(e)
+	return nil
+}
 
-	// Determine which chunks the server is missing, then upload only those
-	// (compressed; digest is over the plaintext, matching the chunk store).
-	var digests []string
-	entries := make([]chunkfmt.DynamicEntry, 0, len(infos))
+// backupStream chunks one file's contents from r and uploads what the server
+// lacks, then its index under rel.
+func backupStream(c *client, sessionID string, f io.Reader, rel string, result *BackupResult, logf func(string, ...interface{})) error {
+	_, err := backupStreamIndex(c, sessionID, f, rel, result, logf)
+	return err
+}
+
+// backupStreamIndex is backupStream that also returns the file's chunk list.
+func backupStreamIndex(c *client, sessionID string, f io.Reader, rel string, result *BackupResult, logf func(string, ...interface{})) ([]chunkfmt.DynamicEntry, error) {
+	var entries []chunkfmt.DynamicEntry
 	var end uint64
-	for _, info := range infos {
-		dig := hex.EncodeToString(info.Digest[:])
-		digests = append(digests, dig)
+
+	// The file is streamed: chunks collect into a batch, the server is asked which
+	// of them it lacks, and only those are compressed and uploaded (digest is over
+	// the plaintext, matching the chunk store).
+	var (
+		batch   = make([]byte, 0, uploadBatchBytes+4*avgChunkSize)
+		lens    []int
+		digests []string
+	)
+	flush := func() error {
+		if len(digests) == 0 {
+			return nil
+		}
+		missing, err := c.CheckChunks(sessionID, digests)
+		if err != nil {
+			return err
+		}
+		missingSet := make(map[string]bool, len(missing))
+		for _, m := range missing {
+			missingSet[m] = true
+		}
+		off := 0
+		for i, dig := range digests {
+			blob := batch[off : off+lens[i]]
+			off += lens[i]
+			if !missingSet[dig] {
+				continue
+			}
+			compressed, cerr := chunkfmt.CompressChunk(blob)
+			if cerr != nil {
+				return cerr
+			}
+			if uerr := c.UploadChunk(sessionID, dig, compressed); uerr != nil {
+				return uerr
+			}
+			result.ChunksPushed++
+		}
+		batch, lens, digests = batch[:0], lens[:0], digests[:0]
+		return nil
+	}
+
+	err := chunkfmt.NewChunker(avgChunkSize).ScanStream(f, func(info chunkfmt.ChunkInfo, data []byte) error {
 		end += uint64(info.Length)
 		entries = append(entries, chunkfmt.DynamicEntry{EndOffset: end, Digest: info.Digest})
 		result.BytesRead += info.Length
-	}
-	result.ChunksTotal += len(infos)
-
-	missing, err := c.CheckChunks(sessionID, digests)
+		result.ChunksTotal++
+		digests = append(digests, hex.EncodeToString(info.Digest[:]))
+		lens = append(lens, len(data))
+		batch = append(batch, data...)
+		if len(batch) >= uploadBatchBytes {
+			return flush()
+		}
+		return nil
+	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	missingSet := map[string]bool{}
-	for _, m := range missing {
-		missingSet[m] = true
-	}
-	for i := range infos {
-		dig := digests[i]
-		if !missingSet[dig] {
-			continue
-		}
-		compressed, cerr := chunkfmt.CompressChunk(blobs[i])
-		if cerr != nil {
-			return cerr
-		}
-		if uerr := c.UploadChunk(sessionID, dig, compressed); uerr != nil {
-			return uerr
-		}
-		result.ChunksPushed++
+	if err := flush(); err != nil {
+		return nil, err
 	}
 
-	// Upload the file's dynamic index. Slashes in rel are kept as a flat name.
-	var didx []byte
-	didx, err = encodeDynamicIndex(entries)
+	didx, err := encodeDynamicIndex(entries)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	name := strings.ReplaceAll(rel, "/", "__") + ".didx"
-	return c.UploadFile(sessionID, "dynamic-index", name, didx)
+	if err := c.UploadFile(sessionID, "dynamic-index", encodeIndexName(rel), didx); err != nil {
+		return nil, err
+	}
+	return entries, nil
 }
 
 // runHooks executes operator-supplied pre/post backup commands.

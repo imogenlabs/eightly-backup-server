@@ -2,6 +2,7 @@ package config
 
 import (
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -11,7 +12,12 @@ import (
 	"time"
 )
 
-const certDir = "/etc/eightly-backup"
+func certificateDir() string {
+	if dir := os.Getenv("EBS_CONFIG_DIR"); dir != "" {
+		return dir
+	}
+	return "/etc/eightly-backup"
+}
 
 type CertificateInfo struct {
 	Subject     string   `json:"subject"`
@@ -23,7 +29,7 @@ type CertificateInfo struct {
 }
 
 func GetCertificateInfo() (*CertificateInfo, error) {
-	certPath := filepath.Join(certDir, "proxy.pem")
+	certPath := filepath.Join(certificateDir(), "proxy.pem")
 	data, err := os.ReadFile(certPath)
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -59,33 +65,16 @@ func GetCertificateInfo() (*CertificateInfo, error) {
 }
 
 func SaveCertificate(certPEM, keyPEM string) error {
-	certBlock, _ := pem.Decode([]byte(certPEM))
-	if certBlock == nil {
-		return fmt.Errorf("invalid certificate PEM")
-	}
-	if _, err := x509.ParseCertificate(certBlock.Bytes); err != nil {
-		return fmt.Errorf("invalid certificate: %w", err)
+	if _, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM)); err != nil {
+		return fmt.Errorf("invalid certificate and key pair: %w", err)
 	}
 
-	keyBlock, _ := pem.Decode([]byte(keyPEM))
-	if keyBlock == nil {
-		return fmt.Errorf("invalid private key PEM")
-	}
-	if _, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes); err != nil {
-		// try EC and RSA PKCS1 as fallbacks
-		if _, err2 := x509.ParseECPrivateKey(keyBlock.Bytes); err2 != nil {
-			if _, err3 := x509.ParsePKCS1PrivateKey(keyBlock.Bytes); err3 != nil {
-				return fmt.Errorf("invalid private key: could not parse as PKCS8, EC, or PKCS1")
-			}
-		}
-	}
-
-	if err := os.MkdirAll(certDir, 0755); err != nil {
+	if err := os.MkdirAll(certificateDir(), 0755); err != nil {
 		return fmt.Errorf("create cert dir: %w", err)
 	}
 
-	certPath := filepath.Join(certDir, "proxy.pem")
-	keyPath := filepath.Join(certDir, "proxy.key")
+	certPath := filepath.Join(certificateDir(), "proxy.pem")
+	keyPath := filepath.Join(certificateDir(), "proxy.key")
 
 	if err := os.WriteFile(certPath, []byte(certPEM), 0644); err != nil {
 		return fmt.Errorf("write cert: %w", err)
@@ -94,5 +83,5 @@ func SaveCertificate(certPEM, keyPEM string) error {
 		return fmt.Errorf("write key: %w", err)
 	}
 
-	return nil
+	return os.Chmod(keyPath, 0600)
 }

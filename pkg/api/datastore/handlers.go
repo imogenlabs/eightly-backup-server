@@ -1,16 +1,22 @@
 package datastore
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
+	"github.com/imogenlabs/eightly-backup-server/internal/cloud"
 	cfg "github.com/imogenlabs/eightly-backup-server/internal/config"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/internal/syncengine"
+	"github.com/imogenlabs/eightly-backup-server/internal/watchdog"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/apierr"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
@@ -19,13 +25,33 @@ type Handler struct {
 	mgr    *ds.Manager
 	cfgMgr *cfg.Manager
 	active bkp.ActiveSessions // in-flight sessions, so manual GC/prune skip live data (EBS-107)
+
+	// ownerName turns a datastore's owner (a user ID) into the name the Content
+	// tab shows; nil or an unknown ID shows no owner.
+	ownerName func(userID string) string
+
+	// The copy engines, swappable so tests can fail a single snapshot.
+	pushToRemote    func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
+	pullFromRemote  func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
+	pushToCloud     func(ctx context.Context, path string, t cloud.Target, progress func(int, int, string)) (*cloud.PushResult, error)
+	importFromCloud func(ctx context.Context, path string, t cloud.Target, mk chunkfmt.MasterKey, progress func(int, int, string)) (*cloud.ImportResult, error)
 }
 
 // NewHandler builds the datastore handler. active supplies the in-flight upload
 // sessions so the manual GC/prune endpoints never delete a backup still
 // uploading (EBS-107); it may be nil only in tests.
 func NewHandler(mgr *ds.Manager, cfgMgr *cfg.Manager, active bkp.ActiveSessions) *Handler {
-	return &Handler{mgr: mgr, cfgMgr: cfgMgr, active: active}
+	return &Handler{
+		mgr: mgr, cfgMgr: cfgMgr, active: active,
+		pushToRemote: func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error) {
+			return syncengine.RunPush(path, c, remoteDS, progress)
+		},
+		pullFromRemote: func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error) {
+			return syncengine.RunSync(path, c, remoteDS, progress)
+		},
+		pushToCloud:     cloud.PushDatastore,
+		importFromCloud: cloud.ImportDatastore,
+	}
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
@@ -180,12 +206,18 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 		h.handleContent(w, r, name)
 	case "gc":
 		h.handleGC(w, r, name)
+	case "gc-accept":
+		h.handleGCAccept(w, r, name)
 	case "verify":
 		h.handleVerify(w, r, name)
 	case "tasks":
 		h.handleTasks(w, r, name)
 	case "cloud-push":
 		h.handleCloudPush(w, r, name)
+	case "cloud-import":
+		h.handleCloudImport(w, r, name)
+	case "recovery-key":
+		h.handleRecoveryKey(w, r, name)
 	case "prune":
 		h.handlePrune(w, r, name)
 	case "prune-gc":
@@ -239,6 +271,10 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request, name stri
 	writeOK(w, status)
 }
 
+// SetOwnerNames gives the handler the user store's lookup, so the Content tab
+// names each group's real owner.
+func (h *Handler) SetOwnerNames(fn func(userID string) string) { h.ownerName = fn }
+
 func (h *Handler) handleContent(w http.ResponseWriter, r *http.Request, name string) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -253,6 +289,16 @@ func (h *Handler) handleContent(w http.ResponseWriter, r *http.Request, name str
 		serverErr(w, http.StatusInternalServerError, "ListContent", err)
 		return
 	}
+	owner := ""
+	if h.ownerName != nil && c.Owner != "" {
+		owner = h.ownerName(c.Owner)
+	}
+	now := time.Now()
+	for i := range groups {
+		groups[i].Owner = owner
+		last := groups[i].LastBackup
+		groups[i].Overdue = !last.IsZero() && now.Sub(last) > watchdog.DefaultThreshold
+	}
 	writeOK(w, groups)
 }
 
@@ -266,20 +312,30 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request, name str
 	case http.MethodGet:
 		writeOK(w, optionsResponse(*c))
 	case http.MethodPut:
-		// Both fields are pointers so an omitted field means "leave it alone".
+		// Every field is a pointer so an omitted field means "leave it alone".
 		// Comment used to be a plain string, so a body of {"removable":true}
 		// decoded it as "" and silently blanked the user's comment (EBS-148).
 		var req struct {
 			Comment   *string `json:"comment"`
 			Removable *bool   `json:"removable"`
+			// CleanupSchedule is how often the built-in cleanup runs (EBS-189).
+			CleanupSchedule *string `json:"cleanup_schedule"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
 			return
 		}
+		if req.CleanupSchedule != nil && !ds.ValidSchedule(*req.CleanupSchedule) {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid cleanup schedule %q: must be one of %s",
+				*req.CleanupSchedule, strings.Join(ds.Schedules, ", ")))
+			return
+		}
+		// Any option can change what the next cleanup would do (a disk now
+		// removable, a different cadence), so the datastore counts as changed.
+		bkp.MarkChanged(c.Path)
 		// One call, one save: chaining two updates could commit the comment and
 		// then fail on removable, leaving the datastore half-updated.
-		updated, err := h.mgr.UpdateOptions(name, req.Comment, req.Removable)
+		updated, err := h.mgr.UpdateOptions(name, req.Comment, req.Removable, req.CleanupSchedule)
 		if err != nil {
 			apierr.WriteError(w, r, http.StatusBadRequest, "could not update datastore options", err)
 			return
@@ -294,13 +350,14 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request, name str
 // UI can show whether a removable disk is currently connected.
 func optionsResponse(c ds.Config) map[string]interface{} {
 	return map[string]interface{}{
-		"name":       c.Name,
-		"path":       c.Path,
-		"comment":    c.Comment,
-		"created_at": c.CreatedAt,
-		"removable":  c.Removable,
-		"last_seen":  c.LastSeen,
-		"mounted":    ds.IsMountpoint(c.Path),
+		"name":             c.Name,
+		"path":             c.Path,
+		"comment":          c.Comment,
+		"created_at":       c.CreatedAt,
+		"removable":        c.Removable,
+		"cleanup_schedule": c.EffectiveCleanupSchedule(),
+		"last_seen":        c.LastSeen,
+		"mounted":          ds.IsMountpoint(c.Path),
 	}
 }
 

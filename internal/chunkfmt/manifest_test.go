@@ -1,8 +1,10 @@
 package chunkfmt
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -226,5 +228,26 @@ func TestWriteReadManifest_Roundtrip(t *testing.T) {
 	}
 	if got.BackupType != m.BackupType || got.BackupID != m.BackupID {
 		t.Error("roundtrip mismatch")
+	}
+}
+
+func TestWriteManifestNew_FallsBackWithoutHardLinks(t *testing.T) {
+	orig := linkFile
+	linkFile = func(string, string) error { return &os.LinkError{Op: "link", Err: syscall.ENOTSUP} }
+	t.Cleanup(func() { linkFile = orig })
+
+	dir := t.TempDir()
+	m := &Manifest{BackupType: "vm", BackupID: "100"}
+	if err := WriteManifestNew(dir, m); err != nil {
+		t.Fatalf("write on a filesystem without hard links: %v", err)
+	}
+	if _, err := ReadManifest(dir); err != nil {
+		t.Fatalf("manifest not published: %v", err)
+	}
+	if err := WriteManifestNew(dir, m); !errors.Is(err, ErrManifestExists) {
+		t.Fatalf("want ErrManifestExists on the fallback path, got %v", err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(left) != 0 {
+		t.Fatalf("temp files left behind: %v", left)
 	}
 }

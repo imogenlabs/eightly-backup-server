@@ -18,6 +18,7 @@ import {
 } from 'iconsax-react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { useAuth } from '@/contexts/AuthContext';
 
 const ix = (Icon: any, color: string) => {
   const Wrapped = ({ className }: { className?: string }) => (
@@ -32,11 +33,21 @@ interface NavItem {
   label: string;
   icon: ReturnType<typeof ix>;
   children?: NavItem[];
+  adminOnly?: boolean;
 }
 
 const navTree: NavItem[] = [
   { to: '/dashboard', label: 'Dashboard', icon: ix(Speedometer, '#3b82f6') },
   { to: '/notes', label: 'Notes', icon: ix(DocumentText, '#a78bfa') },
+  {
+    to: '/security',
+    label: 'Security',
+    icon: ix(ShieldTick, '#22c55e'),
+    adminOnly: true,
+    children: [
+      { to: '/security/agents', label: 'Agents', icon: ix(Monitor, '#06b6d4') },
+    ],
+  },
   {
     to: '/configuration',
     label: 'Configuration',
@@ -76,6 +87,7 @@ interface SidebarProps {
 }
 
 export default function Sidebar({ systemVersion, systemUptime }: SidebarProps) {
+  const { user } = useAuth();
   const [collapsed, setCollapsed] = useState(false);
   const location = useLocation();
 
@@ -131,7 +143,7 @@ export default function Sidebar({ systemVersion, systemUptime }: SidebarProps) {
 
       <ScrollArea className="flex-1">
         <div className="p-2">
-          {navTree.map((item) => (
+          {navTree.filter((item) => !item.adminOnly || user?.role === 'admin').map((item) => (
             <TreeItem
               key={item.to}
               item={item}

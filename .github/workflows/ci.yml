@@ -13,7 +13,7 @@ on:
       - '**.svg'
   # ci.yml is the ONE workflow that runs on a push to main/dev (fast build +
   # -short gate). deploy/pentest/evidence-binder/coverage no longer run on push
-  # (EBS-137) to keep load off the slow self-hosted runners.
+  # to keep load off the slow self-hosted runners.
   push:
     branches: [main, dev]
     paths-ignore:
@@ -37,7 +37,8 @@ permissions:
 jobs:
   build:
     name: Build & Verify
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -55,19 +56,27 @@ jobs:
       - name: Go vet
         run: go vet ./...
 
-      # EOS-2459: not every self-hosted runner has wget (eightly-ci-5 failed
+      # not every self-hosted runner has wget (one runner failed
       # installs with exit 127), so a workflow that calls it passes or fails by
       # which machine drew the job.
       - name: Workflows never download with wget
         run: python3 scripts/check-no-wget.py
       - name: That wget gate can actually fire
         run: python3 scripts/check-no-wget.py --self-test
-      # EOS-2470: the compliance scripts defaulted TMPDIR to a path that exists
+      # the compliance scripts defaulted TMPDIR to a path that exists
       # only on one Mac, so the Evidence binder failed every release.
       - name: Scripts never point at one machine's disk
         run: python3 scripts/check-no-local-paths.py
       - name: That path gate can actually fire
         run: python3 scripts/check-no-local-paths.py --self-test
+      # Every release's customer notes are in plain words, and the checker and
+      # the Discord announcer can each still catch what they are there for.
+      - name: Customer release notes are in plain words
+        run: python3 scripts/check-release-notes.py
+      - name: That notes check can actually fire
+        run: python3 scripts/check-release-notes.py --self-test
+      - name: The release announcer works against a fake Discord
+        run: python3 scripts/announce-release.py --self-test
 
       # Fast unit tests on every PR. The fsync/crypto-heavy integration packages
       # (chunk store, sessions, sync, reader) run in the nightly job below.
@@ -89,7 +98,7 @@ jobs:
         working-directory: web/ebs-dashboard
         run: npx tsc --noEmit
 
-      # EBS-176: frontend unit tests (vitest) — pins the dashboard Datastore
+      # frontend unit tests (vitest) — pins the dashboard Datastore
       # Usage card to the API instead of a hardcoded empty state.
       - name: Frontend unit tests
         working-directory: web/ebs-dashboard
@@ -101,7 +110,8 @@ jobs:
 
   short-tests:
     name: Short test suite (tree-wide gate)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -109,27 +119,28 @@ jobs:
         with:
           go-version-file: 'go.mod'
           cache: false
-      # Tree-wide gate (the EOS-342 analog): every package must pass under -short.
+      # Tree-wide gate: every package must pass under -short.
       # This catches the goroutine-leak / hang class of regression that the
       # per-PR build job skips for speed.
       - name: go test -short ./...
         run: go test -short -count=1 -timeout 300s -p 4 ./...
 
-      # EBS-108 DoS gate: the .fidx reader must never allocate unboundedly or
+      # DoS gate: the .fidx reader must never allocate unboundedly or
       # panic on a crafted header. The seed corpus runs above with the suite;
       # this bounded fuzz pass extends coverage on every PR. GOMEMLIMIT makes a
       # regressed (unbounded-make) reader fail fast instead of OOM-killing the
-      # runner. EOS-2467: minimization defaults to 60 s and holds every worker
+      # runner. Minimization defaults to 60 s and holds every worker
       # while it runs, so a 30 s pass spent its whole budget shrinking the first
       # interesting input (13,929 execs). Capped at 5 s it runs ~545,000.
-      - name: Fuzz ReadFixedIndex (EBS-108)
+      - name: Fuzz ReadFixedIndex
         env:
           GOMEMLIMIT: 1GiB
         run: go test -run='^$' -fuzz='^FuzzReadFixedIndex$' -fuzztime=30s -fuzzminimizetime=5s ./internal/backup/
 
   govulncheck:
     name: Vulnerability scan
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -144,7 +155,8 @@ jobs:
 
   gosec:
     name: gosec (security baseline)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -157,7 +169,7 @@ jobs:
         run: go install github.com/securego/gosec/v2/cmd/gosec@latest
 
       # Runs gosec with a reviewed exclusion set + a committed baseline so only
-      # net-new meaningful findings fail the build (EBS-133, mirrors EOS-374).
+      # net-new meaningful findings fail the build.
       # Of 169 raw findings, 103 (61%) are G104 unhandled-errors and most HIGH
       # findings are gosec's experimental taint-analysis rules (G70x) firing on
       # EBS's intended file/subprocess behaviour. The script gates on HIGH
@@ -172,7 +184,8 @@ jobs:
 
   integration:
     name: Integration (nightly, full suite)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     if: github.event_name == 'schedule'
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5

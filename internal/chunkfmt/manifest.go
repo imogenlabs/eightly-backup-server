@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,7 +43,15 @@ type Manifest struct {
 	Signature      string         `json:"signature,omitempty"`
 	KeyFingerprint string         `json:"key_fingerprint,omitempty"`
 	Encrypted      bool           `json:"encrypted"`
+	// PathFormat says how an agent backup's index names encode file paths.
+	// Zero (absent) is the original "/" -> "__" scheme; PathFormatEscaped is the
+	// reversible one (EBS-203).
+	PathFormat int `json:"path_format,omitempty"`
 }
+
+// PathFormatEscaped is the agent index-name encoding that escapes % and _ before
+// turning / into __, so any path round-trips exactly.
+const PathFormatEscaped = 2
 
 func WriteManifest(dir string, m *Manifest) error {
 	data, err := json.MarshalIndent(m, "", "  ")
@@ -59,11 +68,73 @@ func WriteManifest(dir string, m *Manifest) error {
 	return os.Rename(tmp, p)
 }
 
+// ErrManifestExists is returned by WriteManifestNew when the snapshot already
+// has an index.json.
+var ErrManifestExists = errors.New("snapshot already has a manifest")
+
+// linkFile is a variable so a test can simulate a filesystem without hard links.
+var linkFile = os.Link
+
+// WriteManifestNew publishes index.json the way WriteManifest does, but never
+// replaces one that is already there: the temp file is hard-linked into place,
+// which fails if the name is taken, so a finished backup cannot be overwritten
+// even by a racing writer (EBS-202).
+func WriteManifestNew(dir string, m *Manifest) error {
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "index.json.*.tmp")
+	if err != nil {
+		return fmt.Errorf("write manifest: %w", err)
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return fmt.Errorf("write manifest: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return fmt.Errorf("write manifest: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("write manifest: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("write manifest: %w", err)
+	}
+	final := filepath.Join(dir, "index.json")
+	err = linkFile(tmp.Name(), final)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, os.ErrExist) {
+		return ErrManifestExists
+	}
+	// No hard links here (exFAT/vfat rotation disks, some SMB/NFS mounts). The
+	// session manager allows one live writer per snapshot folder, so checking
+	// first and then renaming is safe.
+	if _, serr := os.Lstat(final); serr == nil {
+		return ErrManifestExists
+	}
+	if err := os.Rename(tmp.Name(), final); err != nil {
+		return fmt.Errorf("write manifest: %w", err)
+	}
+	return nil
+}
+
 func ReadManifest(dir string) (*Manifest, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "index.json"))
 	if err != nil {
 		return nil, err
 	}
+	return ParseManifest(data)
+}
+
+// ParseManifest reads a manifest from the bytes of an index.json already in
+// hand, so a caller that hashed those bytes checks that same content.
+func ParseManifest(data []byte) (*Manifest, error) {
 	var m Manifest
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, err
@@ -88,13 +159,15 @@ func BuildManifest(snapDir string, backupType, backupID string, backupTime time.
 		if e.IsDir() || e.Name() == "index.json" {
 			continue
 		}
+		// A file that cannot be read fails the manifest: dropping it would
+		// publish a signed, "complete" snapshot that lacks it.
 		info, err := e.Info()
 		if err != nil {
-			continue
+			return nil, err
 		}
 		data, err := os.ReadFile(filepath.Join(snapDir, e.Name()))
 		if err != nil {
-			continue
+			return nil, err
 		}
 		h := sha256.Sum256(data)
 		m.Files = append(m.Files, ManifestFile{

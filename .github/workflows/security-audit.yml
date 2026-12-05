@@ -9,7 +9,7 @@ name: Security Audit
 # pool is billing-dead for this org, and these scanners are installed as
 # pinned binaries / via pip+docker so they don't need a hosted image.
 #
-# Every action is pinned to a commit SHA (EBS-86 convention); the SHAs match
+# Every action is pinned to a commit SHA; the SHAs match
 # the ones already used in ci.yml/deploy.yml.
 
 on:
@@ -28,7 +28,7 @@ env:
   TRIVY_VERSION: '0.69.3'
   GITLEAKS_VERSION: '8.21.2'
   # License whitelist for the Go module graph + npm production deps. EBS itself
-  # is AGPL-3.0 (EBS-60); this allowlist governs
+  # is AGPL-3.0; this allowlist governs
   # DEPENDENCIES only — permissive families pass, copyleft (GPL/AGPL/LGPL) in a
   # dependency is a build-failing finding.
   LICENSE_ALLOWLIST: 'Apache-2.0;MIT;ISC;BSD-2-Clause;BSD-3-Clause;CC0-1.0;Unlicense;0BSD;Python-2.0;BlueOak-1.0.0;MPL-2.0'
@@ -36,7 +36,8 @@ env:
 jobs:
   trivy-fs:
     name: Trivy filesystem (vuln, secret, misconfig)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
@@ -94,7 +95,8 @@ jobs:
 
   semgrep:
     name: Semgrep SAST (p/default)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
@@ -105,7 +107,7 @@ jobs:
           # --break-system-packages overrides PEP 668 ("externally-managed-
           # environment") on the runner's system Python. A venv isn't an option
           # here: the minimal runner image has no ensurepip/python3-venv module.
-          # EOS-2466: some runners' python3 has no pip at all (gitrunner9), so
+          # some runners' python3 has no pip at all, so
           # the scan passed or failed by which machine drew it. Bootstrap pip
           # from get-pip.py when it is missing, and name each step that fails.
           set -uo pipefail
@@ -164,7 +166,8 @@ jobs:
 
   gitleaks:
     name: gitleaks (full history)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
@@ -205,7 +208,8 @@ jobs:
 
   osv-scanner:
     name: OSV-Scanner (Go + npm lockfiles)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
@@ -225,7 +229,8 @@ jobs:
 
   sbom:
     name: CycloneDX SBOM (Go)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
@@ -250,7 +255,8 @@ jobs:
 
   bundle-secret-scan:
     name: Bundle secret scan (web/static)
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
@@ -281,7 +287,8 @@ jobs:
 
   license-audit:
     name: License whitelist
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
@@ -296,7 +303,7 @@ jobs:
         run: |
           go install github.com/google/go-licenses@v1.6.0
           # Forbid copyleft families in DEPENDENCIES. EBS itself is deliberately
-          # AGPL-3.0 (EBS-60), so the
+          # AGPL-3.0, so the
           # project's own module is --ignore'd here — this gate is about what we
           # pull IN, not our own license choice.
           "$(go env GOPATH)/bin/go-licenses" check ./... \
@@ -320,7 +327,8 @@ jobs:
 
   summary:
     name: Security audit summary
-    runs-on: [self-hosted, linux, x64]
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     needs: [trivy-fs, semgrep, gitleaks, osv-scanner, sbom, bundle-secret-scan, license-audit]
     if: always()
     steps:

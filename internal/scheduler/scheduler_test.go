@@ -63,15 +63,18 @@ func TestAdvance(t *testing.T) {
 func TestCleanupDue(t *testing.T) {
 	now := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
 	recent := now.Add(-time.Hour)
-	old := now.Add(-CleanupInterval - time.Minute)
-	if !cleanupDue(nil, now) {
+	old := now.Add(-24*time.Hour - time.Minute)
+	if !cleanupDue(nil, now, 24*time.Hour) {
 		t.Error("a store that has never been cleaned must be due")
 	}
-	if cleanupDue(&recent, now) {
+	if cleanupDue(&recent, now, 24*time.Hour) {
 		t.Error("a store cleaned an hour ago must not be due")
 	}
-	if !cleanupDue(&old, now) {
+	if !cleanupDue(&old, now, 24*time.Hour) {
 		t.Error("a store last cleaned past the interval must be due")
+	}
+	if !cleanupDue(&recent, now.Add(time.Hour), time.Hour) {
+		t.Error("an hourly store cleaned two hours ago must be due")
 	}
 }
 
@@ -123,7 +126,7 @@ func TestCleanupBacksOffWhenItsReportCannotBeWritten(t *testing.T) {
 	if s.cleanupDueFor(store, now.Add(time.Minute)) {
 		t.Error("a pass whose report was lost is due again a minute later")
 	}
-	if !s.cleanupDueFor(store, now.Add(CleanupInterval+time.Minute)) {
+	if !s.cleanupDueFor(store, now.Add(24*time.Hour+time.Minute)) {
 		t.Error("the backoff never ends")
 	}
 }

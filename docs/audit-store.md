@@ -1,13 +1,13 @@
-# Durable tamper-evident audit store (EBS-125)
+# Durable tamper-evident audit store
 
 EBS emits `[SECURITY]` events at every silent enforcement point (anonymous
 probes, RBAC denials, CSRF rejections, revoked-cookie replays, honeytoken trips
-— see `pkg/api/auth/seclog.go`). Until EBS-125 these went **only** to the systemd
+— see `pkg/api/auth/seclog.go`). Before this store existed they went **only** to the systemd
 journal, which is volatile (rotated, host-local) and trivially editable by root —
 so it can't be relied on for after-the-fact forensics or to prove no event was
 removed.
 
-EBS-125 adds a **durable, queryable, hash-chained** audit store alongside the
+The audit store adds a **durable, queryable, hash-chained** audit store alongside the
 journal. The journal logging is unchanged; the store is additive.
 
 ## Where it lives
@@ -37,7 +37,7 @@ first offending row id and a reason on any break.
 
 The chain anchors from the **current tip**. Rows written before this feature (no
 `row_hash`) are treated as a genesis prefix and skipped by the verifier; chaining
-validates from the first hash-bearing row onward. So enabling EBS-125 on an
+validates from the first hash-bearing row onward. So enabling the audit store on an
 existing box is safe — no migration, no false "tampered" verdict.
 
 ## Admin-only API

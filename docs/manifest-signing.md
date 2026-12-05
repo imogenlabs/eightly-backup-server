@@ -1,8 +1,7 @@
-# Manifest signing & strict mode (EBS-126 / RR-06)
+# Manifest signing & strict mode (RR-06)
 
 EBS signs every snapshot manifest (`index.json`) with an HMAC-SHA256 derived
-from the datastore's master key (separate from the chunk-encryption subkey —
-SA-006). On read, a **signed** manifest whose HMAC does not verify is always
+from the datastore's master key (separate from the chunk-encryption subkey). On read, a **signed** manifest whose HMAC does not verify is always
 rejected: a tampered manifest can't redirect a restore or a download.
 
 The remaining gap (RR-06) was **unsigned** manifests. Snapshots created before
@@ -51,7 +50,7 @@ any datastore that still holds pre-signing snapshots, so strict mode is opt-in.
 3. **Enable strict mode** once a datastore (or the whole server) has only signed
    manifests: set `EBS_REQUIRE_SIGNED_MANIFESTS=1` in the service environment and
    restart. The startup log prints
-   `[manifest] strict mode ON: unsigned manifests will be rejected on read (EBS-126)`.
+   `[manifest] strict mode ON: unsigned manifests will be rejected on read`.
 4. **Verify** that reads of known-good signed snapshots still return 200 and that
    any remaining unsigned snapshot now returns 409.
 

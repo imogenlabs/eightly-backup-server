@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Fail when a CI or compliance script points at one developer machine's disk.
 
-EOS-2470. The compliance scripts defaulted TMPDIR to /Volumes/Data/tmp,
-a path that exists only on the coordinator's Mac. The Linux runners leave
+The compliance scripts defaulted TMPDIR to /Volumes/Data/tmp,
+a path that exists only on one developer's machine. The Linux runners leave
 TMPDIR unset, so every Evidence binder run from v0.1.2 to v0.1.6 died at
 "No such file or directory" and nobody read the red run.
 

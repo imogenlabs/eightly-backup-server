@@ -1,0 +1,434 @@
+package agent
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+// A backup keeps, beside each file's contents, what a restore needs to rebuild
+// the tree as it was: every folder (empty ones too), every symbolic link and
+// its target, and each item's permissions, owner, modification time and
+// extended attributes (POSIX ACLs among them). It is stored as JSON lines,
+// zstd-compressed, in one or more ebs-meta-NNNN.blob files in the backup. The
+// server stores and lists them like any other file, and agents up to v0.1.17,
+// which restore only .didx files, ignore them.
+
+const (
+	metaVersion  = 1
+	metaPrefix   = "ebs-meta-"
+	metaSuffix   = ".blob"
+	metaPartSize = 64 << 20 // each part well under the server's 128 MiB blob limit
+
+	// Limits on what a restore will read from a server it may not trust.
+	maxMetaBytes     = 2 << 30 // decompressed
+	maxMetaLine      = 8 << 20 // one entry, extended attributes included
+	maxMetaEntries   = 20_000_000
+	maxMetaParts     = 9999
+	maxLinkTarget    = 4096
+	maxXattrsPerItem = 1 << 20
+)
+
+// metaHeader is the first line of the metadata. OS is where the backup was
+// made: extended attribute names only mean something on the same system.
+type metaHeader struct {
+	V  int    `json:"v"`
+	OS string `json:"os"`
+	// NoAttrs lists the parts of the backup (Docker volumes read through
+	// Docker) whose extended attributes and access lists were not kept, so a
+	// restore can say so.
+	NoAttrs []string `json:"na,omitempty"`
+	// SkippedLinks counts links left out on read because their names cannot
+	// exist on this system (Windows skips links anyway).
+	SkippedLinks int `json:"-"`
+}
+
+// metaEntry is one item. Path is the item's path inside the backup, exactly as
+// a restore computes it for a file (forward slashes, no leading slash).
+//
+// A Unix name or link target may hold bytes that are not UTF-8, which a JSON
+// string cannot carry unchanged. Such a value is stored byte for byte, base64,
+// in PathB or TargetB instead (see toWire and fromWire).
+type metaEntry struct {
+	Path    string            `json:"p,omitempty"`
+	PathB   []byte            `json:"pb,omitempty"`
+	Kind    string            `json:"k"` // kindFile, kindDir or kindLink
+	Mode    *uint32           `json:"m,omitempty"`
+	UID     *int              `json:"u,omitempty"`
+	GID     *int              `json:"g,omitempty"`
+	MTime   int64             `json:"t,omitempty"` // Unix nanoseconds
+	Target  string            `json:"l,omitempty"` // a link's target, as text
+	TargetB []byte            `json:"lb,omitempty"`
+	Xattrs  map[string][]byte `json:"x,omitempty"`
+}
+
+func (e metaEntry) toWire() metaEntry {
+	if !utf8.ValidString(e.Path) {
+		e.PathB, e.Path = []byte(e.Path), ""
+	}
+	if e.Target != "" && !utf8.ValidString(e.Target) {
+		e.TargetB, e.Target = []byte(e.Target), ""
+	}
+	return e
+}
+
+func (e metaEntry) fromWire() metaEntry {
+	if e.PathB != nil {
+		e.Path, e.PathB = string(e.PathB), nil
+	}
+	if e.TargetB != nil {
+		e.Target, e.TargetB = string(e.TargetB), nil
+	}
+	return e
+}
+
+const (
+	kindFile = "f"
+	kindDir  = "d"
+	kindLink = "l"
+)
+
+// unixMode turns Go's file mode into the permission bits a Unix system uses,
+// setuid, setgid and sticky included.
+func unixMode(m os.FileMode) uint32 {
+	v := uint32(m.Perm())
+	if m&os.ModeSetuid != 0 {
+		v |= 0o4000
+	}
+	if m&os.ModeSetgid != 0 {
+		v |= 0o2000
+	}
+	if m&os.ModeSticky != 0 {
+		v |= 0o1000
+	}
+	return v
+}
+
+// goMode is the reverse of unixMode.
+func goMode(v uint32) os.FileMode {
+	m := os.FileMode(v & 0o777)
+	if v&0o4000 != 0 {
+		m |= os.ModeSetuid
+	}
+	if v&0o2000 != 0 {
+		m |= os.ModeSetgid
+	}
+	if v&0o1000 != 0 {
+		m |= os.ModeSticky
+	}
+	return m
+}
+
+// metaRecorder collects entries during a backup.
+type metaRecorder struct {
+	entries []metaEntry
+	seen    map[string]string // path -> kind
+	links   int
+	dirs    int
+	// roots counts the folders given as sources: a backup that found nothing
+	// but those has nothing to keep.
+	roots int
+	// droppedAttrs counts extended attributes left out: too large to keep, or
+	// named with bytes that are not UTF-8.
+	droppedAttrs int
+	// unreadAttrs counts extended attributes this user or file system would
+	// not let the backup read.
+	unreadAttrs int
+	// noAttrs lists the parts read without their attributes.
+	noAttrs []string
+	// conflict is the first path two sources gave two different things, which
+	// no restore could put back; the backup stops on it before anything is
+	// stored.
+	conflict error
+}
+
+// add records an entry once: two sources with the same folder name share it.
+// Two sources that put anything else at one path (a folder and a file, two
+// links) are a conflict. Attributes over the per-item limit a restore accepts
+// are left out and counted, so a backup never holds something no restore
+// would accept.
+func (r *metaRecorder) add(e metaEntry) {
+	if r == nil {
+		return
+	}
+	if r.seen == nil {
+		r.seen = map[string]string{}
+	}
+	if k, ok := r.seen[e.Path]; ok {
+		if (k != kindDir || e.Kind != kindDir) && r.conflict == nil {
+			r.conflict = fmt.Errorf("two sources both hold %s (as a %s and a %s); back them up in separate runs, each with its own -id", e.Path, kindName(k), kindName(e.Kind))
+		}
+		return
+	}
+	r.seen[e.Path] = e.Kind
+	for k := range e.Xattrs {
+		if !utf8.ValidString(k) {
+			delete(e.Xattrs, k)
+			r.droppedAttrs++
+		}
+	}
+	if len(e.Xattrs) > 0 {
+		names := make([]string, 0, len(e.Xattrs))
+		for k := range e.Xattrs {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		size := 0
+		for _, k := range names {
+			size += len(k) + len(e.Xattrs[k])
+			if size > maxXattrsPerItem {
+				delete(e.Xattrs, k)
+				r.droppedAttrs++
+			}
+		}
+	}
+	switch e.Kind {
+	case kindLink:
+		r.links++
+	case kindDir:
+		r.dirs++
+	}
+	r.entries = append(r.entries, e)
+}
+
+// infoEntry fills an entry from what Lstat or Fstat returned.
+func infoEntry(p, kind string, fi os.FileInfo) metaEntry {
+	e := metaEntry{Path: p, Kind: kind, MTime: fi.ModTime().UnixNano()}
+	if runtime.GOOS == "windows" {
+		return e // only times mean the same thing on a Windows restore
+	}
+	m := unixMode(fi.Mode())
+	e.Mode = &m
+	if uid, gid, ok := fileOwner(fi); ok {
+		e.UID, e.GID = &uid, &gid
+	}
+	return e
+}
+
+func metaPartName(i int) string { return fmt.Sprintf("%s%04d%s", metaPrefix, i+1, metaSuffix) }
+
+// metaPartIndex reports which part a manifest file is, counting from 0.
+func metaPartIndex(name string) (int, bool) {
+	if !strings.HasPrefix(name, metaPrefix) || !strings.HasSuffix(name, metaSuffix) {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, metaPrefix), metaSuffix))
+	if err != nil || n < 1 || n > maxMetaParts {
+		return 0, false
+	}
+	return n - 1, true
+}
+
+// errMetaTooLarge means the list of folders, links and permissions is over
+// what a restore will read, so the backup stops rather than store it.
+var errMetaTooLarge = errors.New("the list of folders, links and permissions is too large to store; back up fewer items per run")
+
+// countingWriter counts what passes through it.
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// encodeMeta writes the entries as compressed JSON lines, split into parts. It
+// enforces the limits decodeMeta applies, so a backup never stores metadata a
+// restore would refuse.
+func encodeMeta(goos string, entries []metaEntry) ([][]byte, error) {
+	return encodeMetaWith(metaHeader{V: metaVersion, OS: goos}, entries)
+}
+
+func encodeMetaWith(h metaHeader, entries []metaEntry) ([][]byte, error) {
+	h.V = metaVersion
+	if len(entries) > maxMetaEntries {
+		return nil, errMetaTooLarge
+	}
+	var buf bytes.Buffer
+	zw, err := zstd.NewWriter(&buf, zstd.WithEncoderLevel(zstd.SpeedDefault))
+	if err != nil {
+		return nil, err
+	}
+	cw := &countingWriter{w: zw}
+	enc := json.NewEncoder(cw)
+	if err := enc.Encode(h); err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		before := cw.n
+		if err := enc.Encode(e.toWire()); err != nil {
+			return nil, err
+		}
+		if cw.n-before > maxMetaLine || cw.n > maxMetaBytes {
+			return nil, errMetaTooLarge
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	all := buf.Bytes()
+	var parts [][]byte
+	for len(all) > 0 {
+		n := min(len(all), metaPartSize)
+		parts = append(parts, all[:n])
+		all = all[n:]
+	}
+	if len(parts) > maxMetaParts {
+		return nil, fmt.Errorf("the list of folders, links and permissions is too large to store (%d parts)", len(parts))
+	}
+	return parts, nil
+}
+
+// decodeMeta reads compressed JSON lines, refusing anything over the limits or
+// any entry whose path or target is unsafe.
+func decodeMeta(r io.Reader) (metaHeader, map[string]metaEntry, error) {
+	var h metaHeader
+	zr, err := zstd.NewReader(r, zstd.WithDecoderMaxMemory(64<<20))
+	if err != nil {
+		return h, nil, err
+	}
+	defer zr.Close()
+	sc := bufio.NewScanner(&capReader{r: zr, left: maxMetaBytes})
+	sc.Buffer(make([]byte, 64<<10), maxMetaLine)
+	if !sc.Scan() {
+		if err := sc.Err(); err != nil {
+			return h, nil, err
+		}
+		return h, nil, errors.New("empty")
+	}
+	if err := json.Unmarshal(sc.Bytes(), &h); err != nil {
+		return h, nil, fmt.Errorf("header: %w", err)
+	}
+	if h.V != metaVersion {
+		return h, nil, fmt.Errorf("version %d is newer than this agent understands", h.V)
+	}
+	out := map[string]metaEntry{}
+	for sc.Scan() {
+		if len(out) >= maxMetaEntries {
+			return h, nil, errors.New("too many entries")
+		}
+		var e metaEntry
+		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
+			return h, nil, err
+		}
+		e = e.fromWire()
+		if err := checkMetaEntry(e); err != nil {
+			if e.Kind == kindLink && runtime.GOOS == "windows" {
+				h.SkippedLinks++
+				continue
+			}
+			return h, nil, err
+		}
+		if _, dup := out[e.Path]; dup {
+			return h, nil, fmt.Errorf("%q is listed twice", e.Path)
+		}
+		out[e.Path] = e
+	}
+	if err := sc.Err(); err != nil {
+		return h, nil, err
+	}
+	return h, out, nil
+}
+
+// capReader reads at most left bytes and then fails, so data over the limit is
+// an error rather than a stream that seems to end early.
+type capReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (c *capReader) Read(p []byte) (int, error) {
+	if c.left <= 0 {
+		var one [1]byte
+		n, err := c.r.Read(one[:])
+		if n > 0 {
+			return 0, errMetaTooLarge
+		}
+		if err != nil && err != io.EOF {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > c.left {
+		p = p[:c.left]
+	}
+	n, err := c.r.Read(p)
+	c.left -= int64(n)
+	return n, err
+}
+
+func checkMetaEntry(e metaEntry) error {
+	if !validRestorePath(e.Path) {
+		return fmt.Errorf("unsafe path %q", e.Path)
+	}
+	switch e.Kind {
+	case kindFile, kindDir:
+		if e.Target != "" {
+			return fmt.Errorf("%q: only a link has a target", e.Path)
+		}
+	case kindLink:
+		if e.Target == "" || len(e.Target) > maxLinkTarget || strings.ContainsRune(e.Target, 0) {
+			return fmt.Errorf("%q: bad link target", e.Path)
+		}
+	default:
+		return fmt.Errorf("%q: unknown kind %q", e.Path, e.Kind)
+	}
+	if e.Mode != nil && *e.Mode&^0o7777 != 0 {
+		return fmt.Errorf("%q: bad mode %o", e.Path, *e.Mode)
+	}
+	if (e.UID != nil && *e.UID < 0) || (e.GID != nil && *e.GID < 0) {
+		return fmt.Errorf("%q: bad owner", e.Path)
+	}
+	size := 0
+	for k, v := range e.Xattrs {
+		size += len(k) + len(v)
+		if k == "" || strings.ContainsRune(k, 0) {
+			return fmt.Errorf("%q: bad attribute name", e.Path)
+		}
+	}
+	if size > maxXattrsPerItem {
+		return fmt.Errorf("%q: attributes too large", e.Path)
+	}
+	return nil
+}
+
+// validRestorePath accepts a clean relative path with forward slashes that
+// stays inside the restore folder. On Windows, where a backslash separates
+// folders and a colon names a drive or stream, neither may appear in a name.
+func validRestorePath(p string) bool {
+	if p == "" || p == "." || strings.ContainsRune(p, 0) {
+		return false
+	}
+	if path.IsAbs(p) || path.Clean(p) != p || p == ".." || strings.HasPrefix(p, "../") {
+		return false
+	}
+	return runtime.GOOS != "windows" || !strings.ContainsAny(p, `\:`)
+}
+
+// sortedByDepth returns the paths parents first.
+func sortedByDepth(paths []string) []string {
+	out := append([]string(nil), paths...)
+	sort.Slice(out, func(i, j int) bool {
+		di, dj := strings.Count(out[i], "/"), strings.Count(out[j], "/")
+		if di != dj {
+			return di < dj
+		}
+		return out[i] < out[j]
+	})
+	return out
+}

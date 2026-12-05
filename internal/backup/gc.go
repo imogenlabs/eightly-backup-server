@@ -2,8 +2,10 @@ package backup
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -38,12 +40,32 @@ type ActiveSessions interface {
 	OldestActiveStart() (time.Time, bool)
 }
 
+// afterIndexScan lets a test act between GC reading the index files and its
+// sweep, where an upload that has just begun writes its first chunks.
+var afterIndexScan func()
+
+// beforeRebuild lets a test act after the index scan and its checks, before
+// the chunk index is rebuilt and the sweep begins.
+var beforeRebuild func()
+
+// beforeSweepDelete lets a test act after the sweep has judged a chunk unused
+// and before it deletes it, while the sweep still holds its lock.
+var beforeSweepDelete func()
+
 type GCResult struct {
 	ChunksTotal      int    `json:"chunks_total"`
 	ChunksReferenced int    `json:"chunks_referenced"`
 	ChunksRemoved    int    `json:"chunks_removed"`
 	BytesFreed       int64  `json:"bytes_freed"`
 	BytesFreedHuman  string `json:"bytes_freed_human"`
+	// SkippedInflight counts unreferenced chunks kept because an upload may
+	// still need them; DeleteFailures counts those that could not be deleted.
+	// Either means this run left work for a later one.
+	SkippedInflight int `json:"skipped_inflight,omitempty"`
+	DeleteFailures  int `json:"delete_failures,omitempty"`
+	// IndexFailures counts chunk-index updates that failed: the rows of
+	// chunks this run removed are still there for a later run to clear.
+	IndexFailures int `json:"index_failures,omitempty"`
 }
 
 // RunGC runs garbage collection with no active-session coordination. Safe only
@@ -83,30 +105,44 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 	}
 	report(0, 0, "scanning index files")
 
-	// Sample the active-session liveness floor BEFORE doing any work. Sampling
-	// first means a session that starts while GC is running can only push the
-	// floor earlier on the NEXT run, never expose a chunk this run: this run's
-	// floor is already at least as old as anything it will sweep against.
+	// The floor is sampled BEFORE any work: nothing written or marked in use
+	// at or after it is swept by this run. It is this run's own start, or the
+	// start of the oldest upload in progress when that is earlier. An upload
+	// that begins while this run is under way was not in the sample, and its
+	// chunks are kept because they are newer than this run (EBS-218).
 	var (
 		sessionFloor   time.Time
 		haveFloor      bool
 		activeSnapDirs []string
 	)
 	if active != nil {
-		sessionFloor, haveFloor = active.OldestActiveStart()
-		activeSnapDirs = active.ActiveSnapDirs()
-		if haveFloor {
-			// Subtract a safety margin so a chunk written immediately after a
-			// session started — but recorded with a coarse-granularity mtime that
-			// rounds just below the wall-clock CreatedAt — is still protected.
-			sessionFloor = sessionFloor.Add(-2 * time.Second)
+		sessionFloor, haveFloor = time.Now(), true
+		if oldest, ok := active.OldestActiveStart(); ok && oldest.Before(sessionFloor) {
+			sessionFloor = oldest
 		}
+		activeSnapDirs = active.ActiveSnapDirs()
+		// A margin for file systems that record times coarsely, so a chunk
+		// written just after the floor is not stamped just below it.
+		sessionFloor = sessionFloor.Add(-2 * time.Second)
 	}
 
 	cs := NewChunkStore(datastorePath)
+
+	// Recompute liveness from the authoritative index files, then hold the
+	// backups against the list of those the server knows it has and against
+	// what was just read (EBS-220). A backup gone that the server did not
+	// remove, or one naming an index file that was not read, means a disk may
+	// be absent: nothing is deleted and the chunk index is left alone.
+	reasons, _, scan := fullCheck(datastorePath, activeSnapDirs)
+	if len(reasons) > 0 {
+		return nil, recordPause(datastorePath, reasons)
+	}
+	// After the check: a chunk folder that is on an absent disk is a pause,
+	// not "never set up".
 	if !cs.IsInitialized() {
 		return nil, fmt.Errorf("chunk store not initialized at %s", datastorePath)
 	}
+	referenced := scan.referenced
 
 	idx, err := OpenChunkIndex(datastorePath)
 	if err != nil {
@@ -132,12 +168,6 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 		}
 	}
 
-	// Recompute liveness from the authoritative index files, then rebuild
-	// refcounts in the DB.
-	referenced, err := collectReferencedDigests(datastorePath)
-	if err != nil {
-		return nil, fmt.Errorf("scan index files: %w", err)
-	}
 	// Fold in chunks already referenced by index files an active session has
 	// uploaded into its (non-finalized) snapshot directory (EBS-107). collect
 	// above walks the same tree, so these are normally already present — but the
@@ -155,6 +185,33 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 			referenced[d] = struct{}{}
 		}
 	}
+	// A last look before anything is counted or deleted: a backup that is
+	// here now and was not when the index files were read (its disk came
+	// back meanwhile) has chunks this run knows nothing about. This run
+	// stops; the next one reads it.
+	if beforeRebuild != nil {
+		beforeRebuild()
+	}
+	reasons, finished := lastLook(datastorePath, scan, activeSnapDirs)
+	if len(reasons) > 0 {
+		return nil, recordPause(datastorePath, reasons)
+	}
+	// Only now, after the last look: the list must not be what makes an
+	// unread backup look newly published to this run.
+	if err := noteCollectionProceeds(datastorePath, finished); err != nil {
+		if errors.Is(err, errListGone) {
+			return nil, recordPause(datastorePath, []PauseReason{{ID: "lost", Text: lostListText}})
+		}
+		var lf *listFailed
+		if errors.As(err, &lf) {
+			var reasons []PauseReason
+			for _, f := range lf.folders {
+				reasons = append(reasons, PauseReason{ID: "list:" + f, Text: "A backup folder could not be listed (" + f + ")"})
+			}
+			return nil, recordPause(datastorePath, reasons)
+		}
+		return nil, err
+	}
 	if err := idx.Rebuild(referenced); err != nil {
 		return nil, fmt.Errorf("rebuild refcounts: %w", err)
 	}
@@ -169,6 +226,7 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 	report(0, len(zero), "sweeping unreferenced chunks")
 	var deleted []string
 	skippedInflight := 0
+	sweep := &sweepLock(datastorePath).sweep
 	for i, digest := range zero {
 		if i%256 == 0 {
 			report(i, len(zero), "sweeping unreferenced chunks")
@@ -177,21 +235,41 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 		if perr != nil {
 			continue
 		}
+		// The time check and the delete happen under one lock, so an upload
+		// cannot be told "already here" for a chunk between the two.
+		sweep.Lock()
 		info, serr := os.Stat(p)
-		if serr == nil && haveFloor && !info.ModTime().Before(sessionFloor) {
-			// A chunk written at or after the oldest active session's start may
-			// belong to an in-flight backup whose index has not landed yet
-			// (EBS-107). Keep both the chunk file AND its index row — dropping
-			// the row would erase the inventory entry for live data, and the
-			// next GC after the session finishes will reconcile it normally.
+		inFlight := serr == nil && haveFloor && !info.ModTime().Before(sessionFloor)
+		var derr error
+		if serr == nil && !inFlight {
+			if beforeSweepDelete != nil {
+				beforeSweepDelete()
+			}
+			derr = cs.DeleteChunk(digest)
+		}
+		sweep.Unlock()
+		if inFlight {
+			// Written, or marked in use, at or after the floor: it may belong to
+			// an upload whose index has not landed yet (EBS-107, EBS-218). Keep
+			// both the chunk file AND its index row: dropping the row would
+			// erase the inventory entry for live data, and the next GC after
+			// the upload finishes reconciles it normally.
 			skippedInflight++
 			continue
 		}
+		if serr != nil && !errors.Is(serr, fs.ErrNotExist) {
+			// It could not be looked at, which is not the same as gone: its row
+			// stays, and this run has not finished the job.
+			log.Printf("[gc] could not read chunk %s: %v", digest[:12], serr)
+			result.DeleteFailures++
+			continue
+		}
+		if derr != nil {
+			log.Printf("[gc] failed to delete chunk %s: %v", digest[:12], derr)
+			result.DeleteFailures++
+			continue
+		}
 		if serr == nil {
-			if derr := cs.DeleteChunk(digest); derr != nil {
-				log.Printf("[gc] failed to delete chunk %s: %v", digest[:12], derr)
-				continue
-			}
 			result.ChunksRemoved++
 			result.BytesFreed += info.Size()
 		}
@@ -200,6 +278,7 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 	}
 	if err := idx.Delete(deleted); err != nil {
 		log.Printf("[gc] index row cleanup failed: %v", err)
+		result.IndexFailures++
 	}
 
 	// After the sweep, so chunks just freed are not stat'ed.
@@ -218,6 +297,7 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 	}
 
 	result.BytesFreedHuman = FormatSize(uint64(result.BytesFreed))
+	result.SkippedInflight = skippedInflight
 	if rerr := recordGC(datastorePath, result, time.Now().UTC()); rerr != nil {
 		log.Printf("[gc] could not record the finish time: %v", rerr)
 	}
@@ -233,15 +313,26 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 
 // collectReferencedDigests scans every snapshot index file under the datastore
 // (skipping the chunk store) and returns the set of referenced chunk digests.
-func collectReferencedDigests(datastorePath string) (map[string]struct{}, error) {
-	referenced := make(map[string]struct{})
+//
+// read is the set of index files it read, by path. A folder or entry that
+// cannot be looked at aborts the scan: it may hold index files. One that is
+// no longer there does not, because the caller then checks that every index
+// file a published backup names is in read.
+func collectReferencedDigests(datastorePath string) (referenced map[string]struct{}, read map[string]struct{}, err error) {
+	referenced = make(map[string]struct{})
+	read = make(map[string]struct{})
 	chunksDir := filepath.Join(datastorePath, ".chunks")
-	err := filepath.WalkDir(datastorePath, func(path string, d os.DirEntry, err error) error {
+	removing := filepath.Join(datastorePath, removingDir)
+	err = filepath.WalkDir(datastorePath, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			return nil
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("cannot look in %s: %w", path, err)
 		}
 		if d.IsDir() {
-			if path == chunksDir {
+			// Backups being deleted reference nothing that must be kept.
+			if path == chunksDir || path == removing {
 				return filepath.SkipDir
 			}
 			return nil
@@ -251,6 +342,10 @@ func collectReferencedDigests(datastorePath string) (map[string]struct{}, error)
 			return nil
 		}
 		digs, derr := digestsFromIndexFile(path)
+		if errors.Is(derr, fs.ErrNotExist) {
+			// Removed between the listing and the read; not in read.
+			return nil
+		}
 		if derr != nil {
 			// Fail closed: a chunk could be referenced by this index, so we must
 			// not proceed to sweep (that would risk deleting live data). Abort
@@ -260,9 +355,10 @@ func collectReferencedDigests(datastorePath string) (map[string]struct{}, error)
 		for _, dig := range digs {
 			referenced[dig] = struct{}{}
 		}
+		read[path] = struct{}{}
 		return nil
 	})
-	return referenced, err
+	return referenced, read, err
 }
 
 // SnapshotDigests returns the unique chunk digests referenced by one snapshot

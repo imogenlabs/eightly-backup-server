@@ -1,9 +1,7 @@
 package datastore
 
 import (
-	"encoding/json"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +18,13 @@ type GCStatus struct {
 	// scheduled prune-and-collect pass (EOS-2704).
 	LastGC      *bkp.GCResult      `json:"last_gc,omitempty"`
 	LastCleanup *bkp.CleanupReport `json:"last_cleanup,omitempty"`
+	// Paused is set while cleanup deletes nothing because backups have gone
+	// that the server did not remove (EBS-220).
+	Paused *bkp.GCPause `json:"paused,omitempty"`
+	// CleanupSkippedSince is set when a scheduled cleanup found nothing had
+	// changed since this time and did not run. Held in memory by the server,
+	// never read from the datastore (EBS-189).
+	CleanupSkippedSince *time.Time `json:"cleanup_skipped_since,omitempty"`
 }
 
 type Status struct {
@@ -54,11 +59,10 @@ func GetStatus(datastorePath string) (*Status, error) {
 		usagePct = float64(used) / float64(total) * 100
 	}
 
-	backupCount := countBackupFiles(datastorePath)
+	backupCount, totalBackupSize := backupTotals(datastorePath)
 
 	chunks := chunkCache.get(datastorePath)
 
-	totalBackupSize := sumManifestSizes(datastorePath)
 	dedupRatio := 1.0
 	if chunks.bytes > 0 {
 		dedupRatio = float64(totalBackupSize) / float64(chunks.bytes)
@@ -72,7 +76,7 @@ func GetStatus(datastorePath string) (*Status, error) {
 
 	cleanup, _ := bkp.LoadState(datastorePath)
 
-	return &Status{
+	status := &Status{
 		Total:        total,
 		Used:         used,
 		Available:    available,
@@ -88,12 +92,34 @@ func GetStatus(datastorePath string) (*Status, error) {
 			DedupFactor: dedupRatio,
 			LastGC:      cleanup.LastGC,
 			LastCleanup: cleanup.LastCleanup,
+			Paused:      cleanup.GCPaused,
 		},
-	}, nil
+	}
+	if at, ok := bkp.SkippedSince(datastorePath); ok {
+		status.GC.CleanupSkippedSince = &at
+	}
+	return status, nil
 }
 
-func sumManifestSizes(datastorePath string) int64 {
-	var total int64
+// backupTotals counts the finished backups (snapshots with an index.json)
+// under vm, ct and host, and adds up the data they hold. Counting index files
+// instead made an agent backup of 7 files count as 7 backups, and the size of
+// the index files made the dedup ratio 0.00x.
+func backupTotals(datastorePath string) (count int, dataBytes int64) {
+	seen := map[string]bool{}
+	forEachFinishedSnapshot(datastorePath, func(snapDir string) {
+		count++
+		seen[snapDir] = true
+		dataBytes = bkp.AddSizes(dataBytes, bkp.SnapshotDataSize(snapDir))
+	})
+	bkp.ForgetSnapshotSizes(datastorePath, seen)
+	return count, dataBytes
+}
+
+// forEachFinishedSnapshot calls fn for every snapshot folder, <type>/<id>/<time>,
+// that holds an index.json. A snapshot without one is still uploading. Nothing
+// outside vm, ct and host is read, so .chunks is never walked (EBS-178).
+func forEachFinishedSnapshot(datastorePath string, fn func(snapDir string)) {
 	for _, typeName := range []string{"vm", "ct", "host"} {
 		typePath := filepath.Join(datastorePath, typeName)
 		idEntries, err := os.ReadDir(typePath)
@@ -104,30 +130,26 @@ func sumManifestSizes(datastorePath string) int64 {
 			if !idEntry.IsDir() {
 				continue
 			}
-			snapPath := filepath.Join(typePath, idEntry.Name())
-			snapEntries, err := os.ReadDir(snapPath)
-			if err != nil {
-				continue
-			}
-			for _, snapEntry := range snapEntries {
-				if !snapEntry.IsDir() {
-					continue
-				}
-				indexPath := filepath.Join(snapPath, snapEntry.Name(), "index.json")
-				data, err := os.ReadFile(indexPath)
-				if err != nil {
-					continue
-				}
-				var m struct {
-					TotalSize int64 `json:"total_size"`
-				}
-				if json.Unmarshal(data, &m) == nil {
-					total += m.TotalSize
-				}
-			}
+			forEachFinishedSnapshotOf(filepath.Join(typePath, idEntry.Name()), fn)
 		}
 	}
-	return total
+}
+
+// forEachFinishedSnapshotOf is forEachFinishedSnapshot for one backup group.
+func forEachFinishedSnapshotOf(groupPath string, fn func(snapDir string)) {
+	snapEntries, err := os.ReadDir(groupPath)
+	if err != nil {
+		return
+	}
+	for _, snapEntry := range snapEntries {
+		if !snapEntry.IsDir() {
+			continue
+		}
+		snapDir := filepath.Join(groupPath, snapEntry.Name())
+		if _, err := os.Stat(filepath.Join(snapDir, "index.json")); err == nil {
+			fn(snapDir)
+		}
+	}
 }
 
 // scanChunkStats answers from the chunk index when it can: counting 65536 shard
@@ -180,32 +202,4 @@ func formatBytes(b uint64) string {
 		i++
 	}
 	return fmt.Sprintf("%.2f %s", size, units[i])
-}
-
-func countBackupFiles(root string) int {
-	count := 0
-	chunksDir := filepath.Join(root, ".chunks")
-	filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			// .chunks holds the deduplicated blobs — 65536 shard directories and
-			// every chunk in the store. Backup indexes never live there, so
-			// descending into it was pure cost: it made a plain status call walk
-			// the entire datastore, which is what kept small boxes pegged even
-			// after the chunk count itself was moved off the request path
-			// (EBS-178).
-			if path == chunksDir {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		name := strings.ToLower(d.Name())
-		if strings.HasSuffix(name, ".fidx") || strings.HasSuffix(name, ".didx") {
-			count++
-		}
-		return nil
-	})
-	return count
 }

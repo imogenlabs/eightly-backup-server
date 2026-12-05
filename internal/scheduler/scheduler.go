@@ -8,6 +8,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -23,11 +25,6 @@ import (
 
 const DefaultInterval = 60 * time.Second
 
-// CleanupInterval is how often every datastore is pruned by its groups' own
-// retention and garbage collected, with or without a configured prune-GC job
-// and whatever the boxes are doing (EOS-2704).
-const CleanupInterval = 6 * time.Hour
-
 type Scheduler struct {
 	dsMgr    *ds.Manager
 	cfgMgr   *cfg.Manager
@@ -37,9 +34,29 @@ type Scheduler struct {
 	mu      sync.Mutex
 	running map[string]bool // overlap guard, keyed by store:kind:job
 
-	// cleanupAttempt is when each store's cleanup last started. It backs the
-	// six-hour interval up if the pass's report cannot be written to disk.
-	cleanupAttempt map[string]time.Time
+	// cleanupLast is when each datastore's built-in cleanup last started or was
+	// skipped, kept in memory so a tick never has to read the datastore's state
+	// file. Keyed by name and path together: a datastore removed and added
+	// again under the same name may live somewhere else.
+	cleanupLast map[string]*time.Time
+
+	// cleanupAway marks a removable datastore that was not there when last
+	// looked for.
+	cleanupAway map[string]bool
+
+	// present reports whether a removable datastore's disk is connected.
+	present func(path string) bool
+
+	// cleanupDisk is the chunk-store folder each removable datastore had when
+	// last looked at, and diskAt reads it: a different folder at the same
+	// path is a different disk.
+	cleanupDisk map[string]os.FileInfo
+	diskAt      func(path string) os.FileInfo
+
+	// The three copy engines, swappable so tests can fail a single snapshot.
+	pushToRemote   func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
+	pullFromRemote func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
+	pushToCloud    func(ctx context.Context, path string, t cloud.Target, progress func(int, int, string)) (*cloud.PushResult, error)
 }
 
 // New builds a scheduler. active supplies the in-flight upload sessions so the
@@ -53,7 +70,22 @@ func New(dsMgr *ds.Manager, cfgMgr *cfg.Manager, active bkp.ActiveSessions) *Sch
 		interval: DefaultInterval,
 		running:  map[string]bool{},
 
-		cleanupAttempt: map[string]time.Time{},
+		cleanupLast: map[string]*time.Time{},
+		cleanupAway: map[string]bool{},
+		cleanupDisk: map[string]os.FileInfo{},
+		diskAt: func(path string) os.FileInfo {
+			fi, _ := os.Stat(filepath.Join(path, ".chunks"))
+			return fi
+		},
+		present: func(path string) bool { return bkp.NewChunkStore(path).IsInitialized() },
+
+		pushToRemote: func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error) {
+			return syncengine.RunPush(path, c, remoteDS, progress)
+		},
+		pullFromRemote: func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error) {
+			return syncengine.RunSync(path, c, remoteDS, progress)
+		},
+		pushToCloud: cloud.PushDatastore,
 	}
 }
 
@@ -89,7 +121,7 @@ func (s *Scheduler) tick(now time.Time) {
 				continue
 			}
 			s.launch(store.Name+":verify:"+job.Name, job.Schedule,
-				func() { s.runVerify(store) },
+				func() { s.runVerify(store, job) },
 				func(next string) error { job.NextRun = next; _, e := jm.VerifyJobs.Update(job.Name, job); return e })
 		}
 		for _, j := range jm.PruneGC.List() {
@@ -113,45 +145,131 @@ func (s *Scheduler) tick(now time.Time) {
 	}
 }
 
-// maybeCleanup starts a retention-and-collection pass when the datastore's last
-// one is older than CleanupInterval. The last pass is read from the datastore's
-// own record, so a restart neither skips a due pass nor repeats a recent one.
+// maybeCleanup starts a retention-and-collection pass when one is due by the
+// datastore's cleanup schedule. When nothing has changed since the last pass
+// left the datastore clean, the pass is skipped without opening a file on it,
+// so an idle array's drives stay asleep (EBS-189).
 func (s *Scheduler) maybeCleanup(store ds.Config, now time.Time) {
 	if !s.cleanupDueFor(store, now) {
+		return
+	}
+	if since, clean := bkp.CleanSince(store.Path); clean {
+		s.skipCleanup(store, now, since)
 		return
 	}
 	s.launch(store.Name+":cleanup", "", func() { s.runCleanup(store) }, func(string) error { return nil })
 }
 
-// cleanupDueFor takes the later of the datastore's recorded last pass and this
-// process's last attempt, so a lost report cannot cause a pass every tick.
-func (s *Scheduler) cleanupDueFor(store ds.Config, now time.Time) bool {
-	var last *time.Time
-	if st, _ := bkp.LoadState(store.Path); st != nil && st.LastCleanup != nil {
-		last = &st.LastCleanup.FinishedAt
-	}
+// skipCleanup counts a skipped pass as this cycle's pass, so it is not due again
+// on the next tick, and reports it from memory only.
+func (s *Scheduler) skipCleanup(store ds.Config, now, since time.Time) {
 	s.mu.Lock()
-	if at, ok := s.cleanupAttempt[store.Name]; ok && (last == nil || at.After(*last)) {
-		last = &at
-	}
+	s.cleanupLast[cleanupKey(store)] = &now
 	s.mu.Unlock()
-	return cleanupDue(last, now)
+	bkp.NoteSkipped(store.Path)
+	t := tasks.Default.Start(store.Name, "cleanup", now)
+	tasks.Default.Finish(t, nil, now)
+	tasks.Default.Progress(t, 0, 0, "Cleanup skipped: nothing changed since "+since.UTC().Format("2006-01-02 15:04 UTC"), now)
+	log.Printf("[scheduler] %s: cleanup skipped, nothing changed since %s", store.Name, since.UTC().Format(time.RFC3339))
 }
 
-func cleanupDue(last *time.Time, now time.Time) bool {
-	return last == nil || now.Sub(*last) >= CleanupInterval
+func cleanupKey(store ds.Config) string { return store.Name + "\x00" + store.Path }
+
+// cleanupDueFor reports whether the datastore's cleanup schedule has come
+// round. The last pass is read from the datastore's own record once, the first
+// time this name and path is seen, so a restart neither skips a due pass nor
+// repeats a recent one; after that it is kept in memory, and set when a pass
+// starts so a lost report cannot cause a pass every tick. A removable disk that
+// is not connected is neither read nor remembered, and is read afresh when it
+// comes back.
+func (s *Scheduler) cleanupDueFor(store ds.Config, now time.Time) bool {
+	key := cleanupKey(store)
+	if store.Removable {
+		// Judged by the datastore itself, not by its path being a mount point:
+		// a removable datastore may be a folder on the disk.
+		if !s.present(store.Path) {
+			s.mu.Lock()
+			s.cleanupAway[key] = true
+			s.mu.Unlock()
+			return false
+		}
+		// A disk swapped for another between two looks was never seen away:
+		// the folder at the path is then a different folder.
+		disk := s.diskAt(store.Path)
+		if disk == nil {
+			// It is there but could not be looked at. What was last seen is
+			// kept, and cleanup waits until it can be told which disk this is.
+			return false
+		}
+		s.mu.Lock()
+		was := s.cleanupDisk[key]
+		swapped := was != nil && !os.SameFile(was, disk)
+		s.cleanupDisk[key] = disk
+		if s.cleanupAway[key] || swapped {
+			// Back after being away, or another disk: its own record says when
+			// it was last cleaned, not what this server remembers, and
+			// whatever was true of the datastore before may not be true now.
+			delete(s.cleanupAway, key)
+			delete(s.cleanupLast, key)
+			bkp.MarkChanged(store.Path)
+			// And nothing verified on it before it left is taken on trust:
+			// its next verify reads everything, whatever the job says. The
+			// mount watcher does the same for a datastore that is itself a
+			// mount point; this covers one in a folder of its disk.
+			bkp.RequireFullVerify(store.Path)
+		}
+		s.mu.Unlock()
+	}
+	s.mu.Lock()
+	last, seen := s.cleanupLast[key]
+	s.mu.Unlock()
+	if !seen {
+		last = lastBuiltinCleanup(store.Path)
+		s.mu.Lock()
+		s.cleanupLast[key] = last
+		s.mu.Unlock()
+	}
+	return cleanupDue(last, now, scheduleInterval(store.EffectiveCleanupSchedule()))
+}
+
+func lastBuiltinCleanup(path string) *time.Time {
+	st, _ := bkp.LoadState(path)
+	if st == nil {
+		return nil
+	}
+	switch {
+	case st.LastBuiltinCleanup != nil:
+		return st.LastBuiltinCleanup
+	case st.LastCleanup != nil && st.LastCleanup.Job == "":
+		// Recorded before the built-in pass had its own clock.
+		return &st.LastCleanup.FinishedAt
+	}
+	return nil
+}
+
+func cleanupDue(last *time.Time, now time.Time, interval time.Duration) bool {
+	return last == nil || now.Sub(*last) >= interval
 }
 
 func (s *Scheduler) runCleanup(store ds.Config) {
 	defer bkp.LockStore(store.Path)()
+	started := time.Now()
 	s.mu.Lock()
-	s.cleanupAttempt[store.Name] = time.Now()
+	s.cleanupLast[cleanupKey(store)] = &started
 	s.mu.Unlock()
 	t := tasks.Default.Start(store.Name, "cleanup", time.Now())
 	rep, err := bkp.RunCleanup(store.Path, s.active)
-	tasks.Default.Finish(t, err, time.Now())
+	if rep != nil && len(rep.Paused) > 0 {
+		tasks.Default.Paused(t, pausedStage(rep), time.Now())
+	} else {
+		tasks.Default.Finish(t, err, time.Now())
+	}
 	if rep == nil {
 		log.Printf("[scheduler] %s: cleanup failed: %v", store.Name, err)
+		return
+	}
+	if len(rep.Paused) > 0 {
+		s.alertPaused(store, rep)
 		return
 	}
 	freed := "no garbage collection result"
@@ -250,11 +368,35 @@ func warnUnknownSchedule(schedule string) {
 		schedule, strings.Join(ds.Schedules, ", "))
 }
 
+// warnBadReverifyAge logs a saved re-verify age that cannot be read, once per
+// job and value, so a job that runs every day does not flood the journal.
+var (
+	warnedAgesMu sync.Mutex
+	warnedAges   = map[string]bool{}
+)
+
+func warnBadReverifyAge(store, job, value, using string) {
+	k := store + "\x00" + job + "\x00" + value
+	warnedAgesMu.Lock()
+	defer warnedAgesMu.Unlock()
+	if warnedAges[k] {
+		return
+	}
+	warnedAges[k] = true
+	log.Printf("[scheduler] %s: verify job %q has a re-verify age %q that is not a number of days like 30d; using %s", store, job, value, using)
+}
+
 // --- runners (mirror the manual "Run now" paths) ---
 
-func (s *Scheduler) runVerify(store ds.Config) {
+// runVerify runs one verify job with that job's own re-verify age: backups that
+// passed an earlier verify are left unread until they are that old (EBS-188).
+func (s *Scheduler) runVerify(store ds.Config, job ds.VerifyJob) {
+	age, label, understood := job.ReverifyAge()
+	if !understood {
+		warnBadReverifyAge(store.Name, job.Name, job.OutdatedAfter, label)
+	}
 	t := tasks.Default.Start(store.Name, "verify", time.Now())
-	res, err := bkp.RunVerifyWithRepair(store.Path, s.repairSourceFor(store.Name), func(cur, total int, stage string) {
+	res, err := bkp.RunVerifyWithSessions(store.Path, s.repairSourceFor(store.Name), s.active, bkp.VerifyOptions{ReverifyAfter: age}, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
 	tasks.Default.Finish(t, err, time.Now())
@@ -262,6 +404,7 @@ func (s *Scheduler) runVerify(store ds.Config) {
 		log.Printf("[scheduler] %s: verify failed: %v", store.Name, err)
 		return
 	}
+	tasks.Default.Progress(t, 0, 0, fmt.Sprintf("%d checked, %d already verified", res.SnapshotsChecked, res.SnapshotsAlreadyVerified), time.Now())
 	if res.ChunksRepaired > 0 {
 		log.Printf("[scheduler] %s: verify self-healed %d chunk(s)", store.Name, res.ChunksRepaired)
 	}
@@ -290,18 +433,26 @@ func (s *Scheduler) repairSourceFor(name string) bkp.RepairSource {
 }
 
 // alert sends a notification to every enabled target (best-effort).
-func (s *Scheduler) alert(subject, body string) {
+// alert sends to every enabled notification target. It reports false only
+// when there were targets and none could be reached, so the caller can try
+// again later.
+func (s *Scheduler) alert(subject, body string) bool {
 	if s.cfgMgr == nil {
-		return
+		return true
 	}
+	sent, failed := 0, 0
 	for _, n := range s.cfgMgr.Notifications.List() {
 		if !n.Enabled {
 			continue
 		}
 		if err := notify.Send(n.Type, n.Endpoint, n.AllowPrivate, subject, body); err != nil {
 			log.Printf("[scheduler] alert to %q failed: %v", n.Name, err)
+			failed++
+			continue
 		}
+		sent++
 	}
+	return sent > 0 || failed == 0
 }
 
 func (s *Scheduler) runPruneGC(store ds.Config, job ds.PruneGCJob) {
@@ -310,20 +461,67 @@ func (s *Scheduler) runPruneGC(store ds.Config, job ds.PruneGCJob) {
 		KeepLast: job.KeepLast, KeepHourly: job.KeepHourly, KeepDaily: job.KeepDaily,
 		KeepWeekly: job.KeepWeekly, KeepMonthly: job.KeepMonthly, KeepYearly: job.KeepYearly,
 	}
-	if groups, err := ds.ListContent(store.Path); err == nil {
-		for _, g := range groups {
-			if _, err := bkp.RunPruneSafe(store.Path, g.BackupType, g.BackupID, policy, false, s.active); err != nil {
-				log.Printf("[scheduler] %s: prune %s/%s failed: %v", store.Name, g.BackupType, g.BackupID, err)
-			}
+	var groups []string
+	if content, err := ds.ListContent(store.Path); err == nil {
+		for _, g := range content {
+			groups = append(groups, g.BackupType+"/"+g.BackupID)
 		}
+	} else {
+		log.Printf("[scheduler] %s: list backups failed, nothing pruned: %v", store.Name, err)
 	}
 	t := tasks.Default.Start(store.Name, "gc", time.Now())
-	_, err := bkp.RunGCSafe(store.Path, s.active, func(cur, total int, stage string) {
+	rep, err := bkp.RunCleanupWithPolicy(store.Path, job.Name, groups, policy, s.active, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
-	tasks.Default.Finish(t, err, time.Now())
+	if rep != nil && len(rep.Paused) > 0 {
+		tasks.Default.Paused(t, pausedStage(rep), time.Now())
+	} else {
+		tasks.Default.Finish(t, err, time.Now())
+	}
 	if err != nil {
 		log.Printf("[scheduler] %s: gc failed: %v", store.Name, err)
+	}
+	if rep != nil {
+		s.alertPaused(store, rep)
+		for _, e := range rep.Errors {
+			log.Printf("[scheduler] %s: %s", store.Name, e)
+		}
+	}
+}
+
+// pausedStage is what a paused pass's task says it did.
+func pausedStage(rep *bkp.CleanupReport) string {
+	if rep.SnapshotsRemoved > 0 {
+		return fmt.Sprintf("retention removed %d expired backup(s), no chunk deleted: %s", rep.SnapshotsRemoved, rep.Paused[0])
+	}
+	return "nothing deleted: " + rep.Paused[0]
+}
+
+// alertPaused tells the owner, once per pause, that cleanup deleted nothing
+// because backups have gone that the server did not remove (EBS-220).
+func (s *Scheduler) alertPaused(store ds.Config, rep *bkp.CleanupReport) {
+	if len(rep.Paused) == 0 {
+		return
+	}
+	if rep.SnapshotsRemoved > 0 {
+		log.Printf("[scheduler] %s: cleanup paused after retention removed %d expired backup(s); no chunk deleted: %s", store.Name, rep.SnapshotsRemoved, rep.Paused[0])
+	} else {
+		log.Printf("[scheduler] %s: cleanup paused, nothing deleted: %s", store.Name, rep.Paused[0])
+	}
+	pause, ok := bkp.PauseToAlert(store.Path)
+	if !ok {
+		return
+	}
+	deleted := "Nothing was deleted."
+	if pause.SnapshotsRemoved > 0 {
+		// Retention ran before the collection found the problem; the count is
+		// kept with the pause, so an alert sent on a later try still says so.
+		deleted = fmt.Sprintf("Before cleanup paused, retention removed %d expired backup(s). No backup data (chunks) was deleted.", pause.SnapshotsRemoved)
+	}
+	body := strings.Join(pause.Reasons, "\n") + "\n\n" + deleted + " If a disk is absent, bring it back and the next cleanup carries on by itself. " +
+		"If these backups are really gone, open the datastore's Summary tab and choose \"They are gone, carry on\"."
+	if s.alert("Backup server paused cleanup: "+store.Name, body) {
+		bkp.PauseAlerted(store.Path, pause.Key)
 	}
 }
 
@@ -342,9 +540,12 @@ func (s *Scheduler) runSync(store ds.Config, job ds.SyncJob) {
 			UseSSL: tgt.UseSSL, ObjectLockDays: tgt.ObjectLockDays, AllowPrivate: tgt.AllowPrivate,
 		}
 		t := tasks.Default.Start(store.Name, "cloud-push", time.Now())
-		_, err := cloud.PushDatastore(context.Background(), store.Path, ct, func(cur, total int, stage string) {
+		res, err := s.pushToCloud(context.Background(), store.Path, ct, func(cur, total int, stage string) {
 			tasks.Default.Progress(t, cur, total, stage, time.Now())
 		})
+		if err == nil && res != nil {
+			err = syncengine.FailedSnapshots(res.Errors)
+		}
 		tasks.Default.Finish(t, err, time.Now())
 		if err != nil {
 			log.Printf("[scheduler] %s/%s: cloud push failed: %v", store.Name, job.Name, err)
@@ -366,15 +567,25 @@ func (s *Scheduler) runSync(store ds.Config, job ds.SyncJob) {
 	progress := func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	}
-	var err error
+	var (
+		res *syncengine.SyncResult
+		err error
+	)
 	if job.Direction == "push" {
-		_, err = syncengine.RunPush(store.Path, client, job.RemoteDatastore, progress)
+		res, err = s.pushToRemote(store.Path, client, job.RemoteDatastore, progress)
 	} else {
-		_, err = syncengine.RunSync(store.Path, client, job.RemoteDatastore, progress)
+		res, err = s.pullFromRemote(store.Path, client, job.RemoteDatastore, progress)
+	}
+	engineRan := err == nil
+	if engineRan && res != nil {
+		err = syncengine.FailedSnapshots(res.Errors)
 	}
 	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
 		log.Printf("[scheduler] %s/%s: sync failed: %v", store.Name, job.Name, err)
+		s.alert("Sync failed: "+store.Name, err.Error())
+	}
+	if !engineRan {
 		return
 	}
 	if remote.Fingerprint == "" && client.Fingerprint != "" {

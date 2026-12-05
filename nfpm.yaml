@@ -6,8 +6,8 @@ section: utils
 priority: optional
 maintainer: Imogen Labs <security@eight.ly>
 description: |
-  Eight.ly Backup Server - deduplicating backup server with
-  client-side encryption, cross-platform agents, and immutable cloud offsite.
+  Eight.ly Backup Server - deduplicating backup server with encryption at
+  rest, cross-platform agents, and immutable cloud offsite.
 homepage: https://eight.ly
 license: AGPL-3.0
 contents:

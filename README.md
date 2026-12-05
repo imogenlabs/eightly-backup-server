@@ -2,288 +2,189 @@
   <img src="https://eight.ly/octopus-192.webp" alt="Eight.ly" width="120">
 </p>
 
-<h1 align="center">Eight.ly Backup Server (EBS)</h1>
-<p align="center"><strong>Deduplicating backup server, built in Go.</strong></p>
-<p align="center">
-  Single binary + React frontend. Back up VMs, containers, Docker volumes, and NAS configs from Eight.ly OS. Free with every Eight.ly license.
-</p>
+<h1 align="center">Eight.ly Backup Server</h1>
 
-<p align="center">
-  <a href="https://eight.ly">Website</a> &bull;
-  <a href="https://backup-dev.eight.ly">Dev</a> &bull;
-  <a href="https://discord.gg/Y9jbyrnTTj">Discord</a>
-</p>
+**A backup server you own. Every machine you have, stored once and encrypted, with an immutable copy ransomware cannot rewrite.**
 
----
+Point the agent at a Linux, macOS or Windows machine, a Docker host or an Eight.ly OS box, and it sends only what the server does not already have. Backups on a disk that ransomware can write to are not safe from it; the protection is the optional Object Lock copy in the cloud, or a second server. A dashboard shows what ran, what is stored and what is overdue. Free with every [Eight.ly](https://eight.ly) license.
 
-## What EBS does
+[![Release](https://img.shields.io/github/v/release/imogenlabs/eightly-backup-server?style=flat-square&label=release&color=18181b)](https://github.com/imogenlabs/eightly-backup-server/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/imogenlabs/eightly-backup-server/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/imogenlabs/eightly-backup-server/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-AGPL--3.0-18181b?style=flat-square)](LICENSE)
 
-Clean-room Go implementation, content-addressed and deduplicating (content-addressed chunk store, fixed/dynamic indexes, retention).
+**[Docs](docs/README.md)** · **[Install](docs/installation.md)** · **[Agent](docs/agent.md)** · **[Releases](https://github.com/imogenlabs/eightly-backup-server/releases)** · **[Security](SECURITY.md)** · **[Eight.ly](https://eight.ly)**
 
-**Core engine**
+## How it fits together
 
-- **Buzhash content-defined chunking** — deduplicates across snapshots; only changed data is stored
-- **AES-256-GCM encryption at rest** — chunks are encrypted on the server by default with a per-datastore key (random 32-byte master, HKDF-derived sub-keys for chunk encryption and manifest HMAC); fresh nonce per chunk
-- **Zstd compression** — applied before encryption, so stored chunks are both smaller and opaque
-- **Incremental backups** — already-stored chunks are skipped
-- **Retention policies** — keep_last, hourly, daily, weekly, monthly, yearly, with a visual prune preview
-- **Integrity verification** — every chunk's SHA256 validated against its digest
+```mermaid
+flowchart LR
+  subgraph hosts["Your machines"]
+    A1["Linux, macOS, Windows<br/>ebs-agent"]
+    A2["Docker volumes<br/>ebs-agent"]
+    A3["Eight.ly OS<br/>VMs, containers, NAS config"]
+  end
+  S["Backup server<br/>dedup, encrypt, verify, prune"]
+  D[("Datastores<br/>on your disks")]
+  C[("S3, Backblaze B2, Cloudflare R2<br/>Object Lock copy")]
+  R["Another backup server"]
+  A1 -- "TLS" --> S
+  A2 -- "TLS" --> S
+  A3 -- "TLS" --> S
+  S --> D
+  S -. "immutable copy" .-> C
+  S <-. "sync" .-> R
+```
 
-**Beyond a basic backup server**
+## Quick start
 
-- **Cross-platform agent** — back up Linux, macOS, and Windows hosts (Windows uses VSS shadow-copy snapshots), Docker volumes, and run pre/post hooks for app-consistent dumps (pg_dump, mysqldump)
-- **Database-indexed reference-count GC** — garbage collection uses a SQLite refcount index, not filesystem access times, so there's no atime dependency or SSD/relatime assumption
-- **Self-healing verify** — corrupt chunks are detected and automatically re-fetched and repaired from a configured remote
-- **Immutable cloud offsite** — push a datastore to S3 / Backblaze B2 / Cloudflare R2 with Object-Lock retention, for ransomware-resistant write-once copies
-- **Datastore sync** — pull from or push to a remote EBS server; a raw-chunk reader lets encrypted datastores replicate without decryption
-- **Scheduled maintenance** — verify, prune-GC, and sync jobs on a cron schedule
-- **Zero-config alerting + missed-backup watchdog** — webhook / Gotify / SMTP; alerts when a backup group goes stale
-- **Operator UX** — datastore pre-flight guard, GC/restore/verify progress with ETA, removable-disk auto-run
-- **Web UI** — React dashboard for datastores, jobs, dedup stats, remotes, and everything above
+You need a machine for the server (Docker is the easiest way) and one or more machines to back up. The whole thing takes about ten minutes. Longer walkthroughs are in [Install](docs/installation.md) and [The agent](docs/agent.md).
 
-## What you can back up
-
-- Any **Linux, macOS, or Windows host** — files + Docker volumes, via the cross-platform agent
-- KVM/QEMU virtual machines (disk images + config)
-- LXC containers
-- Docker volumes and Compose stacks (compose files, env, port mappings)
-- NAS configuration (SnapRAID, MergerFS, SMB/NFS shares)
-- System configuration
-
-
-EBS is a Go implementation with its own formats (content-addressed chunk store, `.fidx`/`.didx` indexes), and licensed AGPLv3.
-
-
-
-
-
-- A full web UI for remotes/sync, bandwidth limits, and prune scheduling
-- Progress bars and ETA on GC, restore, and verify
-- Visual prune/retention preview before you run it
-- Zero-config failure alerting and a missed-backup watchdog
-- Datastore pre-flight guard and removable-disk auto-run
-
-**Parity** (matched, not better): deduplication, client-side encryption, incremental backups, verify, prune/retention, scheduling.
-
-
-## Environments
-
-| Env | URL | Host | IP |
-|-----|-----|------|----|
-| **Dev** | https://backup-dev.eight.ly | eightly-backup-dev | 192.0.2.35 |
-| **Prod** | https://backup.eight.ly | eightly-backup-prod | 192.0.2.36 |
-
-## Install
-
-EBS has two parts: the **server** (stores and dedups your backups) and the
-**agent** (runs on each machine you want to back up). Install the server once,
-then put the agent on every host.
-
-> **Repo status:** the `eightly-backup-server` source repo is currently
-> private (a public release is planned but not yet flipped). The GHCR image
-> below is unaffected — the container registry package is public on its own
-> and pulls today. Everything else on this page that fetches from GitHub
-> (the `.deb` install script, manual binary downloads, and the Homebrew tap
-> formula) resolves to a 404 for anonymous users until the repo goes public.
-> Use Docker in the meantime.
-
-### Server
-
-#### Docker (recommended)
+**1. Start the server.**
 
 ```bash
-docker run -d --name eightly-backup -p 8007:8007 \
+docker run -d --restart unless-stopped --name eightly-backup -p 8007:8007 \
   -v ebs-data:/var/lib/eightly-backup \
   -v ebs-config:/etc/eightly-backup \
   ghcr.io/imogenlabs/eightly-backup-server:latest
 ```
 
-Or with Compose (a `docker-compose.yml` is in the repo root):
+Open `https://your-server:8007` and create the admin account. The server makes its own self-signed certificate on first start, so your browser will warn once. Plain `http://your-server:8007` answers on the same port.
 
-```bash
-docker compose up -d
-```
+**2. Create a datastore.** In the dashboard open **Datastore, Add Datastore**. Name it `main` and set the backing directory to `/var/lib/eightly-backup/main`.
 
-#### Debian / Ubuntu (.deb)
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/imogenlabs/eightly-backup-server/main/install.sh | sh
-```
-
-This pulls the latest `.deb` from GitHub Releases, installs the binary to
-`/usr/bin/eightly-backup`, drops the `eightly-backup` systemd unit, and starts it.
-To do it by hand, download `eightly-backup_<version>_amd64.deb` from the
-[latest release](https://github.com/imogenlabs/eightly-backup-server/releases/latest)
-and `sudo apt install ./eightly-backup_<version>_amd64.deb`.
-
-Then open `http://your-server:8007` and create the admin account on first run.
-
-> The Docker image and the `.deb` are the complete server deliverables — they
-> bundle the binary, the web UI, and (for the `.deb`) the systemd unit. The bare
-> `eightly-backup` binary on the releases page is for custom setups only: it
-> serves the UI from `./web/static`, so you must place the built frontend next to
-> it. Most people should use the image or the `.deb`.
-
-### Backup agent (Linux / macOS / Windows hosts)
-
-Install the agent on each machine you want to back up.
-
-**Homebrew (macOS / Linux, recommended):**
+**3. Install the agent** on the machine you want to back up. On macOS or Linux:
 
 ```bash
 brew install imogenlabs/tap/ebs-agent
 ```
 
-Homebrew puts `ebs-agent` on your PATH and handles the macOS Gatekeeper
-quarantine for you.
+Other platforms and manual downloads are in [Install](docs/installation.md#the-agent).
 
-**Manual download** — grab the binary for your platform from the
-[latest release](https://github.com/imogenlabs/eightly-backup-server/releases/latest):
-
-| Platform | Asset |
-|----------|-------|
-| Linux x86-64 | `ebs-agent-linux-amd64` |
-| Linux ARM64 | `ebs-agent-linux-arm64` |
-| macOS (Apple Silicon) | `ebs-agent-darwin-arm64` |
-| macOS (Intel) | `ebs-agent-darwin-amd64` |
-| Windows | `ebs-agent-windows-amd64.exe` |
+**4. Connect the machine.** In the dashboard open **Security, Agents, Add agent**, give the machine a name and copy the command it shows. Run it on that machine, changing the last part to save the token in your own folder (the dashboard's version writes to `/etc`, which needs root):
 
 ```bash
-chmod +x ebs-agent-linux-amd64 && sudo mv ebs-agent-linux-amd64 /usr/local/bin/ebs-agent
+ebs-agent enroll -server your-server -port 8007 -fingerprint SERVER_FINGERPRINT \
+  -token ENROLLMENT_TOKEN -out "$HOME/.ebs-agent.token"
 ```
 
-On macOS, a manually-downloaded binary is quarantined by Gatekeeper — clear it
-with `xattr -d com.apple.quarantine ebs-agent-darwin-arm64` (or just use Homebrew).
-
-**Enroll the host** — mint a one-time enrollment token in the EBS UI (Security →
-Agents), then exchange it for a per-agent API token (the agent also pins the
-server's TLS fingerprint on first connect):
+**5. Back up** a folder.
 
 ```bash
-ebs-agent enroll -server backup.eight.ly -token <enrollment-token> -out /etc/ebs-agent.token
+EBS_AGENT_TOKEN="$(cat "$HOME/.ebs-agent.token")" ebs-agent backup -server your-server -port 8007 \
+  -datastore main -id "$(hostname)" "$HOME/Documents"
 ```
 
-**Back up** files and/or Docker volumes:
+**6. Restore.**
 
 ```bash
-ebs-agent backup -server backup.eight.ly -token "$(cat /etc/ebs-agent.token)" \
-  -datastore main -id "$(hostname)" /etc /home/me/data --volume myapp_db
+EBS_AGENT_TOKEN="$(cat "$HOME/.ebs-agent.token")" ebs-agent restore -server your-server -port 8007 \
+  -datastore main -id "$(hostname)" -keyfile recovery-key.txt -dest "$HOME/restore"
 ```
 
-Windows hosts snapshot via VSS automatically; `-pre`/`-post` run app-consistent
-hooks (e.g. `pg_dump`, `mysqldump`) around the backup.
+Files come back in a folder named after the one they were backed up from (`~/restore/Documents/...`), with their folders, links, permissions and times. `recovery-key.txt` is the datastore's recovery key, from **Download recovery key** on the datastore's page; without it owners, setuid bits and access lists are left off. A restore never writes over what is already there unless you pass `-overwrite`. Run all three commands as the same user: the agent remembers the server's certificate per user.
 
-**Restore** (latest snapshot, or a specific one with `-ts`):
+## Install
 
-```bash
-ebs-agent restore -server backup.eight.ly -token "$(cat /etc/ebs-agent.token)" \
-  -datastore main -id myhost -dest /restore
+| | Where | |
+|:--|:--|:--|
+| **Docker** | Linux, macOS, Windows | `ghcr.io/imogenlabs/eightly-backup-server`, for amd64 and arm64 · [guide](docs/installation.md#docker) |
+| **Docker Compose** | Anywhere Docker runs | `docker compose up -d` with the file in this repo · [guide](docs/installation.md#docker-compose) |
+| **Debian, Ubuntu** | amd64 | `.deb` on [Releases](https://github.com/imogenlabs/eightly-backup-server/releases/latest), with a hardened service · [guide](docs/installation.md#debian-and-ubuntu) |
+| **Agent** | Linux, macOS, Windows | `brew install imogenlabs/tap/ebs-agent`, or a binary from Releases · [guide](docs/installation.md#the-agent) |
+
+Upgrade the server before the agents. A newer agent refuses to back up to an older server. See [Upgrading](docs/installation.md#upgrading).
+
+## What it does
+
+| | |
+|:--|:--|
+| **Deduplication** | Cuts files into content-defined chunks and stores each chunk once. A second backup of the same data sends almost nothing. |
+| **Encryption at rest** | Every chunk is compressed, then encrypted with AES-256-GCM under a key unique to the datastore. Agents send over TLS; the server encrypts what it stores. |
+| **Any machine** | The agent backs up Linux, macOS and Windows hosts and Docker volumes, and runs your own commands before and after (a database dump, say). |
+| **Eight.ly OS** | VMs, containers, Docker stacks and NAS configuration back up straight from Eight.ly OS. |
+| **Keep what you choose** | Retention by last, hourly, daily, weekly, monthly and yearly, with a preview of what a prune would remove before it runs. |
+| **Verify and heal** | Checks every chunk, and a scheduled verify reads only backups it has not checked yet. Corrupt chunks can be fetched again from a remote server and repaired. |
+| **Alerts and jobs** | Scheduled verify, prune and sync jobs, a second server to replicate to, and a warning when a machine has not backed up lately. |
+| **Immutable cloud copy** | Pushes a datastore to S3, Backblaze B2 or Cloudflare R2 with Object Lock, so ransomware cannot rewrite it. A new server can be restored from that copy with a saved recovery key. |
+
+Each of these is explained in [Features](docs/features.md).
+
+## What this repo adds
+
+Eight.ly Backup Server is built from scratch in Go. It stores backups as content-addressed chunks with snapshots, and runs prune and verify jobs.
+
+What it adds:
+
+- **Every kind of machine.** A cross-platform agent for Linux, macOS and Windows, Docker volumes, and hooks for application-consistent backups.
+- **Immutable cloud copies** on any S3-compatible store with Object Lock, and restoring a whole new server from that copy.
+- **Self-healing verify** that repairs a bad chunk from a remote copy instead of only reporting it.
+- **Eight.ly OS built in**, so backing up a VM or container is a button in the dashboard you already use.
+
+
+## How it works
+
+```mermaid
+sequenceDiagram
+  participant Agent as ebs-agent
+  participant Server as Backup server
+  participant Store as Datastore
+  Agent->>Server: open a backup session
+  Agent->>Agent: cut files into chunks, hash each one
+  Agent->>Server: which of these chunks do you already have?
+  Server-->>Agent: the ones you are missing
+  Agent->>Server: send only the missing chunks (TLS)
+  Server->>Store: compress, encrypt, write
+  Agent->>Server: finish
+  Server->>Store: sign and write the snapshot manifest
 ```
 
-The token can also be supplied via the `EBS_AGENT_TOKEN` environment variable.
-The default server port is `443`; override with `-port`.
-
-## Build
-
-```bash
-# Backend
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "-X main.buildVersion=v0.1.0" -o eightly-backup ./cmd/eightly-backup/
-
-# Frontend
-cd web/ebs-dashboard && npm install && npm run build
-```
-
-## Deploying (maintainers)
-
-CI/CD runs on self-hosted runners (`.github/workflows/`). The deploy triggers are
-deliberate — **a merge to `main` deploys nothing**:
-
-| Target | How to deploy |
-|--------|---------------|
-| **dev** (`backup-dev.eight.ly`) | Push to the `dev` branch (auto; skipped for docs-only changes) |
-| **prod** (`backup.eight.ly`) | Push a `v*` tag, **or** Actions → **Deploy EBS** → Run workflow → `target=prod` |
-
-A `v*` tag also runs `release.yml` (publishes the GHCR image + `.deb` to a GitHub
-Release). Prod deploys are intentionally decoupled from `main` so a routine merge
-can never touch production. (Set under EBS-137.)
-
-## Tech Stack
-
-| Layer | Technology |
-|-------|-----------|
-| Backend | Go (single binary) |
-| Frontend | React 19 + TypeScript + Vite + shadcn/ui + Tailwind CSS |
-| Auth | HMAC-SHA256 signed cookies (revocable), bcrypt user store, per-endpoint RBAC (default-deny), CSRF + login throttling |
-| Database | SQLite (WAL mode) |
-| Shell | WebSocket PTY with xterm.js (admin only) |
-| Themes | 14 themes (Obsidian default) |
-
-## Architecture
-
-155 Go files, ~26,600 lines, 450+ test functions; `go test -short ./...` green tree-wide.
-
-```
-cmd/eightly-backup/main.go     — entry point, HTTP mux, security-header + auth middleware
-cmd/ebs-agent/                 — cross-platform backup agent
-internal/backup/               — backup engine: chunk store, dedup, restore, GC, verify, prune
-internal/chunkfmt/             — on-disk format: chunker, AES-256-GCM crypto + per-datastore keys, manifest HMAC
-internal/config/               — JSON config CRUD (remotes, notifications, certs, ACLs, tokens; secrets encrypted at rest)
-internal/datastore/            — datastore management (owner-scoped), status, content listing, jobs
-internal/netguard/             — SSRF egress guard (deny loopback/RFC1918/metadata)
-internal/tlspin/               — TLS trust-on-first-use cert pinning
-internal/{agent,cloud,syncengine,session,scheduler,node,shell,...} — agent, offsite, sync, sessions, jobs, system, PTY
-pkg/api/                       — HTTP handlers + central RBAC policy (auth, backup, config, datastore, acl, agents, node, reader, health)
-web/ebs-dashboard/             — React frontend (50+ components)
-```
-
-## EOS Integration
-
-EBS integrates natively with Eight.ly OS:
-
-1. EOS has a built-in EBS client library (`internal/ebsclient/`)
-2. Configure the connection in EOS: Settings > Backup > EBS Server
-3. Create backup jobs from the EOS Backup page
-4. VM and LXC backup tabs show both local and EBS backups with location badges
-5. TLS TOFU cert pinning secures the connection
-
-## Frontend
-
-- 14 of the 16 planned pages (only Subscription and Tape Backup are not built yet)
-- 14 themes with per-theme Google Fonts typography
-- Skeleton loading on all pages
-- WelcomePage, LoginModal, SetupScreen
-- iconsax-react icons (EOS sidebar pattern)
-
-## Releases in Jira
-
-Whoever cuts a release records it in Jira with `keen release sync --repo-path . --project EBS --tag <tag> --head origin/main` (EOS-2718).
+More diagrams, covering restore, enrollment and the cloud copy, are in [Architecture](docs/architecture.md).
 
 ## Security
 
-- **RBAC** — per-endpoint role enforcement with datastore-owner isolation (one tenant cannot reach another's backups)
-- **Encryption at rest** — AES-256-GCM; cloud/remote secrets encrypted, never stored in plaintext
-- **Session & request hardening** — CSRF protection, security headers, login throttle, revocable sessions
-- **SSRF egress guard** — outbound dials validated with dial-time DNS-rebind defense; TLS TOFU cert pinning
-- **Signed manifests** — backup manifests are HMAC-verified; a strict mode rejects unsigned legacy manifests on read
-- **Non-root** — hardened systemd unit running as an unprivileged `eightly-backup` user
-- **Detection, not just prevention** — denials, forged/revoked sessions, and probe attempts emit structured `[SECURITY]` events; a honeytoken datastore trips a high-severity alert
-- **Tamper-evident audit log** — hash-chained `audit_log` with an admin verification endpoint; editing or deleting history breaks the chain
-- **Supply chain** — `govulncheck` and a `gosec` baseline gate the CI build
-- **Audited** — taken through an 11-phase enterprise security gauntlet (prevention, detection, threat model + residual-risk register, CIS/OWASP-ASVS/NIST compliance binder, coordinated-disclosure surface)
+Admin and user roles with a deny-by-default policy table, signed and revocable sessions, request forgery protection, an outbound-request guard against server-side request forgery, pinned certificates between servers and agents, signed backup manifests, and a tamper-evident audit log. The threat model, incident runbook and a self-assessment against CIS Docker, OWASP ASVS and NIST CSF are in this repository. They are self-assessed and internally tested, not audited by an outside firm.
 
-## Pricing
+To report a vulnerability, see [SECURITY.md](SECURITY.md). Write to security@eight.ly and please do not open a public issue.
 
-**Free with every Eight.ly license.** EBS is a companion product — install it on a separate server and point your Eight.ly OS instance at it.
+## Reference
 
-## Related Repos
+| | |
+|:--|:--|
+| [Install](docs/installation.md) | Server, agent, upgrades and the settings that matter |
+| [The agent](docs/agent.md) | Every command and flag, hooks, Docker volumes, Windows snapshots |
+| [Features](docs/features.md) | Retention, verify, cloud copies, sync, jobs and alerts |
+| [Architecture](docs/architecture.md) | Components, on-disk layout and the main flows |
+| [Restore from the cloud](docs/restore-from-cloud.md) | Rebuild a server from its Object Lock copy |
+| [Troubleshooting](docs/troubleshooting.md) | Symptoms, causes and fixes |
+| [Security](SECURITY.md) | Reporting, supported versions and the security model |
+| [Threat model](docs/threat-model/README.md) | Assets, trust boundaries, attack trees and residual risk |
+| [Incident response](docs/INCIDENT-RESPONSE.md) | What to do on a suspected incident |
+| [Compliance](compliance/README.md) | Evidence and self-assessment against CIS, ASVS and NIST CSF |
+| [Build from source](docs/building.md) | Build, test and contribute |
 
-| Repo | Purpose |
-|------|---------|
-| [imogenlabs/eightly](https://github.com/imogenlabs/eightly) | Eight.ly OS — the NAS operating system EBS backs up (same repo also ships the Standard and Professional editions; edition is chosen at build/deploy time) |
-| [imogenlabs/eightly-os-mobile](https://github.com/imogenlabs/eightly-os-mobile) | Eight.ly tablet companion app |
+## Build from source
+
+```bash
+git clone https://github.com/imogenlabs/eightly-backup-server.git
+cd eightly-backup-server
+(cd web/ebs-dashboard && npm ci && npm run build)
+CGO_ENABLED=0 go build -o eightly-backup ./cmd/eightly-backup/
+CGO_ENABLED=0 go build -o ebs-agent ./cmd/ebs-agent/
+```
+
+Go and Node versions, tests and cross-compiling are in [Build from source](docs/building.md).
+
+## Related repositories
+
+| Repository | What it is |
+|:--|:--|
+| [imogenlabs/eightly](https://github.com/imogenlabs/eightly) | Eight.ly OS, the NAS operating system this server backs up |
+| [imogenlabs/eightly-agent](https://github.com/imogenlabs/eightly-agent) | The agent that manages Docker on remote hosts from Eight.ly OS |
 
 ## License
 
-GNU Affero General Public License v3.0 (AGPLv3) - see [LICENSE](LICENSE). You may use, study, modify, and self-host EBS; if you run a modified version as a network service you must publish your changes. Copyright (C) 2026 Imogen Labs.
+[GNU Affero General Public License v3.0](LICENSE). You may use, study, modify and self-host this server. If you run a modified version as a network service, you must publish your changes. Copyright (C) 2026 Imogen Labs.
 
-Contributions are accepted under the [CLA](CLA.md) - see [CONTRIBUTING.md](CONTRIBUTING.md).
+Contributions are accepted under the [CLA](CLA.md). See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+<div align="center"><sub>Built by <a href="https://imogenlabs.ai">Imogen Labs</a> for <a href="https://eight.ly">Eight.ly</a></sub></div>

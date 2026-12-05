@@ -74,9 +74,14 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 		BackupType string `json:"backup_type"`
 		BackupID   string `json:"backup_id"`
 		BackupTime string `json:"backup_time"`
+		PathFormat int    `json:"path_format"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if req.PathFormat != 0 && req.PathFormat != chunkfmt.PathFormatEscaped {
+		writeErr(w, http.StatusBadRequest, "unsupported path_format")
 		return
 	}
 
@@ -106,9 +111,14 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 			apierr.WriteError(w, r, http.StatusTooManyRequests, "too many concurrent backup sessions; retry shortly", nil)
 			return
 		}
+		if errors.Is(err, session.ErrSnapshotExists) {
+			apierr.WriteError(w, r, http.StatusConflict, "a backup with this type, id and time already exists or is being uploaded", nil)
+			return
+		}
 		apierr.WriteError(w, r, http.StatusBadRequest, "could not start backup session", err)
 		return
 	}
+	sess.PathFormat = req.PathFormat
 	writeOK(w, sess)
 }
 
@@ -142,6 +152,19 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 	if !h.canAccessStore(r, session.Store) {
 		writeErr(w, http.StatusNotFound, "datastore not found")
 		return
+	}
+
+	// Uploads are refused once Finish has started, and Finish waits for any
+	// upload already admitted, so nothing lands after the manifest is built
+	// (EBS-209). The chunk check enters the same gate itself, once its request
+	// has been read, so a slow request body never holds a finish up.
+	switch action {
+	case "chunk", "blob", "fixed-index", "dynamic-index":
+		if !session.BeginWrite() {
+			writeErr(w, http.StatusConflict, "this backup is being finished")
+			return
+		}
+		defer session.EndWrite()
 	}
 
 	switch action {
@@ -262,12 +285,21 @@ func (h *Handler) handleUploadFile(w http.ResponseWriter, r *http.Request, sessi
 		writeErr(w, http.StatusBadRequest, "invalid filename (must end with "+ext+")")
 		return
 	}
-	h.saveFile(w, r, session, filename, 128*1024*1024)
+	// Two files under one name would silently replace each other, and the backup
+	// would still report success (EBS-203).
+	if !session.ReserveIndex(filename) {
+		writeErr(w, http.StatusConflict, "index "+filename+" already uploaded in this session")
+		return
+	}
+	if !h.saveFile(w, r, session, filename, 128*1024*1024) {
+		session.ReleaseIndex(filename)
+	}
 }
 
-func (h *Handler) saveFile(w http.ResponseWriter, r *http.Request, session *session.BackupSession, filename string, maxSize int64) {
+// saveFile reports whether the file was stored.
+func (h *Handler) saveFile(w http.ResponseWriter, r *http.Request, session *session.BackupSession, filename string, maxSize int64) bool {
 	if !acquireIngest(w, r) {
-		return
+		return false
 	}
 	defer releaseIngest()
 
@@ -287,17 +319,18 @@ func (h *Handler) saveFile(w http.ResponseWriter, r *http.Request, session *sess
 		if errors.As(err, &maxErr) {
 			os.Remove(tmp)
 			writeErr(w, http.StatusRequestEntityTooLarge, "file too large")
-			return
+			return false
 		}
 		os.Remove(tmp)
 		serverErr(w, "streamFileAtomic", err)
-		return
+		return false
 	}
 
 	writeOK(w, map[string]interface{}{
 		"filename": filename,
 		"size":     written,
 	})
+	return true
 }
 
 func (h *Handler) handleFinish(w http.ResponseWriter, r *http.Request, sessionID string) {
@@ -306,6 +339,22 @@ func (h *Handler) handleFinish(w http.ResponseWriter, r *http.Request, sessionID
 		return
 	}
 	m, err := h.sessions.Finish(sessionID)
+	if errors.Is(err, session.ErrSnapshotExists) {
+		writeErr(w, http.StatusConflict, "a finished backup already exists for this snapshot")
+		return
+	}
+	if errors.Is(err, session.ErrFinishing) {
+		writeErr(w, http.StatusConflict, "this backup is already being finished")
+		return
+	}
+	if errors.Is(err, session.ErrSessionGone) {
+		writeErr(w, http.StatusNotFound, "session not found or expired")
+		return
+	}
+	if errors.Is(err, session.ErrUploadsBusy) {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		serverErr(w, "session.Finish", err)
 		return
@@ -319,6 +368,18 @@ func (h *Handler) handleCancel(w http.ResponseWriter, r *http.Request, sessionID
 		return
 	}
 	if err := h.sessions.Cancel(sessionID); err != nil {
+		if errors.Is(err, session.ErrFinishing) {
+			writeErr(w, http.StatusConflict, "this backup is being finished and can no longer be cancelled")
+			return
+		}
+		if errors.Is(err, session.ErrUploadsBusy) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		if errors.Is(err, session.ErrSessionGone) {
+			writeErr(w, http.StatusNotFound, "session not found or expired")
+			return
+		}
 		apierr.WriteError(w, r, http.StatusBadRequest, "could not cancel session", err)
 		return
 	}
@@ -445,11 +506,23 @@ func (h *Handler) handleCheckChunks(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 
+	// Marking chunks in use is only right while this upload can still publish
+	// an index for them, so it is admitted like an upload: refused once Finish
+	// has begun or the session is gone. The request is already read, so the
+	// gate is held only for the checks themselves.
+	if !session.BeginWrite() {
+		writeErr(w, http.StatusConflict, "this backup is being finished")
+		return
+	}
+	defer session.EndWrite()
+
 	cs := bkp.NewChunkStore(cfg.Path)
 	var existing, missing []string
 	for _, digest := range req.Digests {
 		d := bkp.NormalizeDigest(digest)
-		if cs.HasChunk(d) {
+		// The client will not send a chunk it is told is here, so the chunk is
+		// marked in use: GC keeps it until this upload's index arrives.
+		if cs.MarkInUse(d, session.CreatedAt) {
 			existing = append(existing, d)
 		} else {
 			missing = append(missing, d)

@@ -30,6 +30,7 @@ func TestPruneAnswersWithAnErrorWhenADeleteIsRefused(t *testing.T) {
 	group := filepath.Join(store, "host", "app")
 	for _, ts := range []string{"2026-05-01T10:00:00Z", "2026-05-02T10:00:00Z"} {
 		os.MkdirAll(filepath.Join(group, ts), 0o755)
+		os.WriteFile(filepath.Join(group, ts, "index.json"), []byte("{}"), 0o644)
 	}
 	os.Chmod(group, 0o555)
 	t.Cleanup(func() { os.Chmod(group, 0o755) })

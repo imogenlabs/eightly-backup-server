@@ -5,6 +5,8 @@ import { SkeletonCard } from '@/components/ui/skeletons';
 import { formatBytes, formatDate } from '@/lib/utils';
 import { Loader2, Play } from 'lucide-react';
 import { apiFetch } from '../../../services/api';
+import RecoveryCard from './RecoveryCard';
+import PausedNotice, { type CleanupPause } from './PausedNotice';
 
 interface DatastoreStatus {
   total: number;
@@ -18,6 +20,8 @@ interface DatastoreStatus {
   dedup_ratio: number;
   gc_status: {
     last_gc_time: string | null;
+    cleanup_skipped_since?: string | null;
+    paused?: CleanupPause | null;
     dedup_factor: number;
   };
 }
@@ -111,7 +115,8 @@ export default function SummaryTab({ name }: { name: string }) {
         const v = data.data;
         const repaired = (v.chunks_repaired ?? 0) > 0 ? `, ${v.chunks_repaired} repaired` : '';
         const unrep = (v.chunks_unrepairable ?? 0) > 0 ? `, ${v.chunks_unrepairable} unrepairable` : '';
-        setResult(`Checked ${v.snapshots_checked} snapshot${v.snapshots_checked === 1 ? '' : 's'}, ${v.chunks_ok} chunks OK, ${v.chunks_missing} missing, ${v.chunks_corrupt} corrupt${repaired}${unrep}.`);
+        const already = (v.snapshots_already_verified ?? 0) > 0 ? `, ${v.snapshots_already_verified} already verified` : '';
+        setResult(`Checked ${v.snapshots_checked} snapshot${v.snapshots_checked === 1 ? '' : 's'}${already}, ${v.chunks_ok} chunks OK, ${v.chunks_missing} missing, ${v.chunks_corrupt} corrupt${repaired}${unrep}.`);
       }
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : `${type} failed`);
@@ -140,7 +145,8 @@ export default function SummaryTab({ name }: { name: string }) {
       } else {
         const p = data.data;
         const errs = (p.errors ?? []).length;
-        setResult(`Pushed ${p.snapshots_pushed} snapshot(s) (${p.snapshots_skipped} already in cloud), ${p.chunks_pushed} chunk(s), ${formatBytes(p.bytes_pushed)}${errs ? `, ${errs} error(s)` : ''}.`);
+        const fixed = p.snapshots_repaired ? `, finished ${p.snapshots_repaired} incomplete cloud copy(s)` : '';
+        setResult(`Pushed ${p.snapshots_pushed} snapshot(s) (${p.snapshots_skipped} already in cloud)${fixed}, ${p.chunks_pushed} chunk(s), ${formatBytes(p.bytes_pushed)}${errs ? `, ${errs} error(s)` : ''}.`);
         if (errs) setError((p.errors as string[]).join('; '));
       }
     } catch (e: unknown) {
@@ -161,6 +167,9 @@ export default function SummaryTab({ name }: { name: string }) {
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      {status?.gc_status.paused && (
+        <PausedNotice key={name} name={name} pause={status.gc_status.paused} onChanged={loadStatus} />
+      )}
       <Card>
         <CardHeader className="pb-2">
           <CardTitle className="text-sm">Usage</CardTitle>
@@ -265,6 +274,11 @@ export default function SummaryTab({ name }: { name: string }) {
               {status?.gc_status?.last_gc_time ? formatDate(status.gc_status.last_gc_time) : 'Never'}
             </span>
           </div>
+          {status?.gc_status?.cleanup_skipped_since && (
+            <p className="text-xs text-muted-foreground">
+              Cleanup skipped: nothing changed since {formatDate(status.gc_status.cleanup_skipped_since)}.
+            </p>
+          )}
           <div className="flex justify-between py-1.5">
             <span className="text-xs text-muted-foreground">Dedup Factor</span>
             <span className="text-xs text-foreground font-mono">{(status?.gc_status?.dedup_factor ?? 1).toFixed(2)}x</span>
@@ -291,6 +305,7 @@ export default function SummaryTab({ name }: { name: string }) {
           )}
         </CardContent>
       </Card>
+      <RecoveryCard name={name} cloudTargets={cloudTargets} onImported={loadStatus} />
     </div>
   );
 }
