@@ -146,6 +146,7 @@ type JobStore[T named] struct {
 	mu       sync.RWMutex
 	items    []T
 	filePath string
+	retired  bool // its datastore was deleted; nothing more is written
 }
 
 func NewJobStore[T named](filePath string) (*JobStore[T], error) {
@@ -178,7 +179,45 @@ func (s *JobStore[T]) load() error {
 }
 
 func (s *JobStore[T]) save() error {
+	if s.retired {
+		return fmt.Errorf("the datastore these jobs belonged to was deleted")
+	}
 	return platform.AtomicWriteJSON(s.filePath, s.items)
+}
+
+func (s *JobStore[T]) retire() {
+	s.mu.Lock()
+	s.retired = true
+	s.mu.Unlock()
+}
+
+// Mutate changes one job in place. With persist false the change is kept in
+// memory only and reaches the file with the next change that is saved: the
+// scheduler uses that for the next run time of a run that did nothing, so an
+// idle server does not write to the disk the job files are on.
+func (s *JobStore[T]) Mutate(name string, change func(*T), persist bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.items {
+		if s.items[i].getName() != name {
+			continue
+		}
+		prev := s.items[i]
+		change(&s.items[i])
+		if s.items[i].getName() != name {
+			s.items[i] = prev
+			return fmt.Errorf("job name cannot be changed")
+		}
+		if !persist {
+			return nil
+		}
+		if err := s.save(); err != nil {
+			s.items[i] = prev
+			return err
+		}
+		return nil
+	}
+	return fmt.Errorf("job '%s' not found", name)
 }
 
 func (s *JobStore[T]) List() []T {
@@ -255,8 +294,15 @@ func (s *JobStore[T]) Delete(name string) error {
 	if idx < 0 {
 		return fmt.Errorf("job '%s' not found", name)
 	}
+	prev := append([]T(nil), s.items...)
 	s.items = append(s.items[:idx], s.items[idx+1:]...)
-	return s.save()
+	if err := s.save(); err != nil {
+		// The list is shared: a job that could not be removed on disk must
+		// stay in it, or it would vanish and stop running until a restart.
+		s.items = prev
+		return err
+	}
+	return nil
 }
 
 const defaultJobBasePath = "/var/lib/eightly-backup/"
@@ -294,6 +340,17 @@ func VerifyJobStorePath(datastoreName string) string {
 // kind). Any other removal failure is collected and returned so the caller can
 // surface that cleanup was incomplete.
 func DeleteJobStores(datastoreName string) error {
+	jobManagersMu.Lock()
+	if jm, ok := jobManagers[jobBasePath+datastoreName]; ok {
+		jm.PruneGC.retire()
+		jm.SyncJobs.retire()
+		jm.VerifyJobs.retire()
+		delete(jobManagers, jobBasePath+datastoreName)
+	}
+	// Held until the files are gone, so nothing can load them again between
+	// the list being dropped and the files being removed.
+	defer jobManagersMu.Unlock()
+
 	var errs []error
 	for _, path := range []string{
 		PruneGCStorePath(datastoreName),
@@ -314,7 +371,32 @@ type JobManager struct {
 	VerifyJobs *JobStore[VerifyJob]
 }
 
+// One JobManager per datastore, loaded from its files once and then shared by
+// the dashboard and the scheduler. The files are read again only after a
+// restart, so the scheduler's every-minute look at the jobs opens nothing; a
+// job file edited by hand needs a restart to be seen.
+var (
+	jobManagersMu sync.Mutex
+	jobManagers   = map[string]*JobManager{}
+)
+
+// NewJobManager returns the datastore's job lists, loading them on first use.
 func NewJobManager(datastoreName string) (*JobManager, error) {
+	jobManagersMu.Lock()
+	defer jobManagersMu.Unlock()
+	key := jobBasePath + datastoreName
+	if jm, ok := jobManagers[key]; ok {
+		return jm, nil
+	}
+	jm, err := loadJobManager(datastoreName)
+	if err != nil {
+		return nil, err
+	}
+	jobManagers[key] = jm
+	return jm, nil
+}
+
+func loadJobManager(datastoreName string) (*JobManager, error) {
 	pg, err := NewJobStore[PruneGCJob](PruneGCStorePath(datastoreName))
 	if err != nil {
 		return nil, fmt.Errorf("load prune-gc jobs: %w", err)

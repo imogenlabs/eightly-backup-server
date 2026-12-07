@@ -150,6 +150,10 @@ func snapshotKey(datastorePath, snapDir string) (string, bool) {
 // missing so that cleanup says so. A failure is logged, not returned: the
 // backup is already in place, and the next collection that proceeds lists it.
 func NoteSnapshotPublished(datastorePath, snapDir string) {
+	// The counter also moves before a backup is written. Moving it again now
+	// that the backup can be seen lets anything that keeps a listing by the
+	// counter (the stale-backup watchdog) know its listing is out of date.
+	MarkChanged(datastorePath)
 	key, ok := snapshotKey(datastorePath, snapDir)
 	if !ok {
 		return

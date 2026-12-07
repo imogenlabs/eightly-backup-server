@@ -33,6 +33,9 @@ type VerifyResult struct {
 	// passed an earlier verify, have not changed since and are not yet due to
 	// be checked again (EBS-188).
 	SnapshotsAlreadyVerified int      `json:"snapshots_already_verified"`
+	// SkippedWhole is set when the run found nothing changed and nothing due
+	// and so opened no file on the datastore.
+	SkippedWhole bool `json:"-"`
 	Errors                   []string `json:"errors"`
 }
 
@@ -121,7 +124,7 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 		if n, ok := vs.wholeRunSkip(verifyNow(), opts.ReverifyAfter, gen, strict); ok {
 			report(0, 0, "nothing new to verify")
 			log.Printf("[verify] skipped: nothing changed since the last clean run, %d backups already verified", n)
-			return &VerifyResult{SnapshotsAlreadyVerified: n}, nil
+			return &VerifyResult{SnapshotsAlreadyVerified: n, SkippedWhole: true}, nil
 		}
 	}
 	// From here the run is a real one. Until it finishes clean, the last
