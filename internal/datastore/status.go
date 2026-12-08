@@ -130,16 +130,17 @@ func forEachFinishedSnapshot(datastorePath string, fn func(snapDir string)) {
 			if !idEntry.IsDir() {
 				continue
 			}
-			forEachFinishedSnapshotOf(filepath.Join(typePath, idEntry.Name()), fn)
+			// An unreadable group is skipped here, as it always was.
+			_ = forEachFinishedSnapshotOf(filepath.Join(typePath, idEntry.Name()), fn)
 		}
 	}
 }
 
 // forEachFinishedSnapshotOf is forEachFinishedSnapshot for one backup group.
-func forEachFinishedSnapshotOf(groupPath string, fn func(snapDir string)) {
+func forEachFinishedSnapshotOf(groupPath string, fn func(snapDir string)) error {
 	snapEntries, err := os.ReadDir(groupPath)
 	if err != nil {
-		return
+		return err
 	}
 	for _, snapEntry := range snapEntries {
 		if !snapEntry.IsDir() {
@@ -150,6 +151,7 @@ func forEachFinishedSnapshotOf(groupPath string, fn func(snapDir string)) {
 			fn(snapDir)
 		}
 	}
+	return nil
 }
 
 // scanChunkStats answers from the chunk index when it can: counting 65536 shard

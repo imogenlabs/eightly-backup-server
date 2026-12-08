@@ -1,6 +1,7 @@
 package datastore
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -28,7 +29,33 @@ type BackupGroup struct {
 // A snapshot still uploading (no index.json yet) is not a backup. Owner is
 // left for the API to fill in from the datastore's owner.
 func ListContent(datastorePath string) ([]BackupGroup, error) {
+	groups, err := ListContentChecked(datastorePath)
+	if _, partial := err.(*IncompleteListing); partial {
+		return groups, nil
+	}
+	return groups, err
+}
+
+// IncompleteListing is the error ListContentChecked returns beside the groups
+// it could list when a backup folder could not be read: the groups in that
+// folder are missing from the list, or have no last backup time.
+type IncompleteListing struct {
+	Path string
+	Err  error
+}
+
+func (e *IncompleteListing) Error() string {
+	return fmt.Sprintf("could not read %s: %v", e.Path, e.Err)
+}
+
+func (e *IncompleteListing) Unwrap() error { return e.Err }
+
+// ListContentChecked is ListContent for a caller that keeps the list: when a
+// folder could not be read it returns what it could list and an
+// *IncompleteListing, so the caller can use the list now but must not keep it.
+func ListContentChecked(datastorePath string) ([]BackupGroup, error) {
 	var groups []BackupGroup
+	var incomplete error
 
 	typeEntries, err := os.ReadDir(datastorePath)
 	if err != nil {
@@ -47,6 +74,9 @@ func ListContent(datastorePath string) ([]BackupGroup, error) {
 		idPath := filepath.Join(datastorePath, typeName)
 		idEntries, err := os.ReadDir(idPath)
 		if err != nil {
+			if incomplete == nil {
+				incomplete = &IncompleteListing{Path: idPath, Err: err}
+			}
 			continue
 		}
 
@@ -54,7 +84,11 @@ func ListContent(datastorePath string) ([]BackupGroup, error) {
 			if !idEntry.IsDir() {
 				continue
 			}
-			size, count, last := scanGroupDir(filepath.Join(idPath, idEntry.Name()))
+			groupPath := filepath.Join(idPath, idEntry.Name())
+			size, count, last, rerr := scanGroupDir(groupPath)
+			if rerr != nil && incomplete == nil {
+				incomplete = &IncompleteListing{Path: groupPath, Err: rerr}
+			}
 			groups = append(groups, BackupGroup{
 				BackupType: typeName,
 				BackupID:   idEntry.Name(),
@@ -65,14 +99,12 @@ func ListContent(datastorePath string) ([]BackupGroup, error) {
 		}
 	}
 
-	return groups, nil
+	return groups, incomplete
 }
 
-// scanGroupDir counts a group's finished backups and returns the newest one's
-// finish time (its index.json) and data size.
-func scanGroupDir(groupPath string) (size int64, count int, last time.Time) {
+func scanGroupDir(groupPath string) (size int64, count int, last time.Time, err error) {
 	var newest string
-	forEachFinishedSnapshotOf(groupPath, func(snapDir string) {
+	err = forEachFinishedSnapshotOf(groupPath, func(snapDir string) {
 		count++
 		info, err := os.Stat(filepath.Join(snapDir, "index.json"))
 		if err != nil {
@@ -85,5 +117,5 @@ func scanGroupDir(groupPath string) (size int64, count int, last time.Time) {
 	if newest != "" {
 		size = bkp.SnapshotDataSize(newest)
 	}
-	return size, count, last
+	return size, count, last, err
 }
