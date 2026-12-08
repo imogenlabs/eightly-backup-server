@@ -1,7 +1,8 @@
-- A server with nothing to do now leaves its disks alone, so the drives in a disk array can spin down.
+- A server with nothing to do now leaves its disks alone, so the drives in a disk array can spin down. It still reads them after a restart and at least once a week.
 - Add Datastore shows a folder on a disk array as an array on this server, not as a network share.
-- When backups disappear that the server did not remove, for example because a disk in an array is missing, cleanup pauses before it frees any space. The datastore's Summary tab says why, and how many expired backups it had already removed. Bring the disk back and cleanup carries on by itself, or confirm the backups are gone.
+- When backups disappear that the server did not remove, for example because a disk in an array is missing, cleanup pauses and keeps all stored data. The datastore's Summary tab says why, and how many expired backups retention had already removed. Bring the disk back and cleanup carries on by itself, or confirm the backups are gone.
+- Before you update, make sure every disk of an array is in place. The server starts its list of backups at the first cleanup after the update, so it cannot notice a disk that is already missing then.
 - Cleanup no longer deletes a piece of data that a backup still uploading is reusing. Before, a backup that ran during cleanup could finish with a piece missing.
-- Choose how often each datastore cleans up: hourly, daily, weekly or monthly, under Options > Cleanup schedule (daily unless you change it). A cleanup that finds nothing changed finishes without reading the disks.
-- Scheduled verify reads only the backups it has not checked yet, and reads each one again once it is as old as the job's Re-verify after setting: 30 days unless you choose another. The Verify button still reads everything.
-- When the server cannot store part of a backup, the error now says why, for example that the disk is full.
+- Choose how often each datastore cleans up: hourly, daily, weekly or monthly, under Options > Cleanup schedule (daily unless you change it). A cleanup that finds nothing changed finishes without reading the disks; once a week it reads them anyway.
+- Scheduled verify reads only the backups it has not checked yet, and reads each one again once the job's Re-verify after time has passed since its last check: 30 days unless you choose another. The Verify button still reads everything.
+- When a piece of backup data cannot be stored, the error now says why, for example that the disk is full.
