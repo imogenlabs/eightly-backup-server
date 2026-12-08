@@ -102,12 +102,21 @@ func ListContentChecked(datastorePath string) ([]BackupGroup, error) {
 	return groups, incomplete
 }
 
+// statManifest reads a finished backup's index.json for its time; tests
+// replace it.
+var statManifest = os.Stat
+
 func scanGroupDir(groupPath string) (size int64, count int, last time.Time, err error) {
 	var newest string
+	var unread error
 	err = forEachFinishedSnapshotOf(groupPath, func(snapDir string) {
 		count++
-		info, err := os.Stat(filepath.Join(snapDir, "index.json"))
-		if err != nil {
+		info, serr := statManifest(filepath.Join(snapDir, "index.json"))
+		if serr != nil {
+			// Seen a moment ago, unreadable now: the group's time is not known.
+			if unread == nil {
+				unread = serr
+			}
 			return
 		}
 		if newest == "" || info.ModTime().After(last) {
@@ -116,6 +125,9 @@ func scanGroupDir(groupPath string) (size int64, count int, last time.Time, err 
 	})
 	if newest != "" {
 		size = bkp.SnapshotDataSize(newest)
+	}
+	if err == nil {
+		err = unread
 	}
 	return size, count, last, err
 }
