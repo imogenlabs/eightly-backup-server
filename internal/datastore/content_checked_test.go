@@ -58,3 +58,24 @@ func TestAnUnreadableFolderMakesTheListingIncomplete(t *testing.T) {
 		})
 	}
 }
+
+// A backup seen as finished whose time then cannot be read leaves its group
+// without a last backup time: the listing must say it is incomplete.
+func TestABackupWhoseTimeCannotBeReadMakesTheListingIncomplete(t *testing.T) {
+	dir := t.TempDir()
+	snap := filepath.Join(dir, "vm", "100", "2026-12-01T10:00:00Z")
+	if err := os.MkdirAll(snap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snap, "index.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	statManifest = func(string) (os.FileInfo, error) { return nil, os.ErrPermission }
+	t.Cleanup(func() { statManifest = os.Stat })
+
+	_, err := ListContentChecked(dir)
+	var partial *IncompleteListing
+	if !errors.As(err, &partial) || partial.Path != filepath.Join(dir, "vm", "100") {
+		t.Fatalf("a backup whose time could not be read was not reported: %v", err)
+	}
+}
