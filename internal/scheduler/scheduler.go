@@ -121,8 +121,10 @@ func (s *Scheduler) tick(now time.Time) {
 				continue
 			}
 			s.launch(store.Name+":verify:"+job.Name, job.Schedule,
-				func() { s.runVerify(store, job) },
-				func(next string) error { job.NextRun = next; _, e := jm.VerifyJobs.Update(job.Name, job); return e })
+				func() bool { return s.runVerify(store, job) },
+				func(next string, persist bool) error {
+					return jm.VerifyJobs.Mutate(job.Name, func(j *ds.VerifyJob) { j.NextRun = next }, persist)
+				})
 		}
 		for _, j := range jm.PruneGC.List() {
 			job := j
@@ -130,8 +132,10 @@ func (s *Scheduler) tick(now time.Time) {
 				continue
 			}
 			s.launch(store.Name+":prunegc:"+job.Name, job.Schedule,
-				func() { s.runPruneGC(store, job) },
-				func(next string) error { job.NextRun = next; _, e := jm.PruneGC.Update(job.Name, job); return e })
+				func() bool { s.runPruneGC(store, job); return true },
+				func(next string, persist bool) error {
+					return jm.PruneGC.Mutate(job.Name, func(j *ds.PruneGCJob) { j.NextRun = next }, persist)
+				})
 		}
 		for _, j := range jm.SyncJobs.List() {
 			job := j
@@ -139,8 +143,10 @@ func (s *Scheduler) tick(now time.Time) {
 				continue
 			}
 			s.launch(store.Name+":sync:"+job.Name, job.Schedule,
-				func() { s.runSync(store, job) },
-				func(next string) error { job.NextRun = next; _, e := jm.SyncJobs.Update(job.Name, job); return e })
+				func() bool { s.runSync(store, job); return true },
+				func(next string, persist bool) error {
+					return jm.SyncJobs.Mutate(job.Name, func(j *ds.SyncJob) { j.NextRun = next }, persist)
+				})
 		}
 	}
 }
@@ -157,7 +163,7 @@ func (s *Scheduler) maybeCleanup(store ds.Config, now time.Time) {
 		s.skipCleanup(store, now, since)
 		return
 	}
-	s.launch(store.Name+":cleanup", "", func() { s.runCleanup(store) }, func(string) error { return nil })
+	s.launch(store.Name+":cleanup", "", func() bool { s.runCleanup(store); return true }, func(string, bool) error { return nil })
 }
 
 // skipCleanup counts a skipped pass as this cycle's pass, so it is not due again
@@ -283,9 +289,11 @@ func (s *Scheduler) runCleanup(store ds.Config) {
 	}
 }
 
-// launch claims the overlap guard, runs fn in a goroutine, then advances and
-// persists next_run when the run finishes.
-func (s *Scheduler) launch(key, schedule string, fn func(), setNext func(next string) error) {
+// launch claims the overlap guard, runs fn in a goroutine, then advances
+// next_run when the run finishes. fn reports whether the run did anything: the
+// next run time of one that did nothing is kept in memory and not written, so
+// a skipped verify does not wake the disk the job files are on.
+func (s *Scheduler) launch(key, schedule string, fn func() bool, setNext func(next string, persist bool) error) {
 	s.mu.Lock()
 	if s.running[key] {
 		s.mu.Unlock()
@@ -301,8 +309,8 @@ func (s *Scheduler) launch(key, schedule string, fn func(), setNext func(next st
 			s.mu.Unlock()
 		}()
 		log.Printf("[scheduler] running %s", key)
-		fn()
-		if err := setNext(advance(schedule, time.Now())); err != nil {
+		worked := fn()
+		if err := setNext(advance(schedule, time.Now()), worked); err != nil {
 			log.Printf("[scheduler] %s: persist next_run failed: %v", key, err)
 		}
 	}()
@@ -390,7 +398,9 @@ func warnBadReverifyAge(store, job, value, using string) {
 
 // runVerify runs one verify job with that job's own re-verify age: backups that
 // passed an earlier verify are left unread until they are that old (EBS-188).
-func (s *Scheduler) runVerify(store ds.Config, job ds.VerifyJob) {
+// runVerify reports whether the run read the datastore: false only for a run
+// skipped whole because nothing had changed and nothing was due.
+func (s *Scheduler) runVerify(store ds.Config, job ds.VerifyJob) bool {
 	age, label, understood := job.ReverifyAge()
 	if !understood {
 		warnBadReverifyAge(store.Name, job.Name, job.OutdatedAfter, label)
@@ -402,7 +412,7 @@ func (s *Scheduler) runVerify(store ds.Config, job ds.VerifyJob) {
 	tasks.Default.Finish(t, err, time.Now())
 	if err != nil {
 		log.Printf("[scheduler] %s: verify failed: %v", store.Name, err)
-		return
+		return true
 	}
 	tasks.Default.Progress(t, 0, 0, fmt.Sprintf("%d checked, %d already verified", res.SnapshotsChecked, res.SnapshotsAlreadyVerified), time.Now())
 	if res.ChunksRepaired > 0 {
@@ -413,6 +423,7 @@ func (s *Scheduler) runVerify(store ds.Config, job ds.VerifyJob) {
 			fmt.Sprintf("Datastore %q has %d chunk(s) that are missing/corrupt and could not be repaired from a remote. %d were self-healed.",
 				store.Name, res.ChunksUnrepairable, res.ChunksRepaired))
 	}
+	return !res.SkippedWhole
 }
 
 // repairSourceFor builds a self-healing repair source from the datastore's first
