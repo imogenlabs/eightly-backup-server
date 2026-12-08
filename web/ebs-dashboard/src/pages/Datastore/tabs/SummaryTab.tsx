@@ -21,6 +21,7 @@ interface DatastoreStatus {
   gc_status: {
     last_gc_time: string | null;
     cleanup_skipped_since?: string | null;
+    last_cleanup?: { unfinished_removed?: number } | null;
     paused?: CleanupPause | null;
     dedup_factor: number;
   };
@@ -274,6 +275,11 @@ export default function SummaryTab({ name }: { name: string }) {
               {status?.gc_status?.last_gc_time ? formatDate(status.gc_status.last_gc_time) : 'Never'}
             </span>
           </div>
+          {(status?.gc_status?.last_cleanup?.unfinished_removed ?? 0) > 0 && (
+            <p className="text-xs text-muted-foreground">
+              Last cleanup removed {status!.gc_status.last_cleanup!.unfinished_removed} unfinished backup{status!.gc_status.last_cleanup!.unfinished_removed === 1 ? '' : 's'} left by interrupted transfers.
+            </p>
+          )}
           {status?.gc_status?.cleanup_skipped_since && (
             <p className="text-xs text-muted-foreground">
               Cleanup skipped: nothing changed since {formatDate(status.gc_status.cleanup_skipped_since)}.

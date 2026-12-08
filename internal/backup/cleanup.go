@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -86,6 +87,15 @@ func pruneAndCollect(datastorePath string, policies map[string]RetentionPolicy, 
 	for g := range policies {
 		groups = append(groups, g)
 	}
+	// A group with no retention is still looked at for uploads that died half
+	// way (EBS-219): every backup the stand-alone agent makes is in such a
+	// group. Its empty retention keeps every finished backup, so only the rule
+	// for unfinished folders applies to it.
+	for _, g := range groupsOnDisk(datastorePath) {
+		if _, ok := policies[g]; !ok {
+			groups = append(groups, g)
+		}
+	}
 	sort.Strings(groups)
 
 	for _, g := range groups {
@@ -103,6 +113,7 @@ func pruneAndCollect(datastorePath string, policies map[string]RetentionPolicy, 
 				settled = false
 			}
 			rep.SnapshotsRemoved += res.Removed
+			rep.UnfinishedRemoved += len(res.RemovedAbandoned)
 			if res.Removed > 0 {
 				rep.GroupsPruned++
 			}
@@ -119,6 +130,18 @@ func pruneAndCollect(datastorePath string, policies map[string]RetentionPolicy, 
 				rep.Errors = append(rep.Errors, fmt.Sprintf("%s: %s", pe.Snapshot, pe.Reason))
 			}
 		}
+	}
+
+	staged, young, serrs := clearStaleSyncStaging(datastorePath)
+	rep.UnfinishedRemoved += staged
+	rep.Errors = append(rep.Errors, serrs...)
+	if young > 0 {
+		settled = false
+	}
+	if staged > 0 && !builtin {
+		// What it removed left chunks; a job's sweep is not the built-in
+		// pass's own work.
+		MarkChanged(datastorePath)
 	}
 
 	gc, gerr := RunGCSafe(datastorePath, active, progress)
@@ -185,4 +208,65 @@ func uploading(datastorePath string, active ActiveSessions) bool {
 		}
 	}
 	return false
+}
+
+// groupsOnDisk lists every backup group folder as "type/id". A folder that
+// cannot be read lists nothing; prune reports a group it cannot read.
+func groupsOnDisk(datastorePath string) []string {
+	var groups []string
+	for _, typeName := range []string{"vm", "ct", "host"} {
+		entries, err := os.ReadDir(filepath.Join(datastorePath, typeName))
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				groups = append(groups, typeName+"/"+e.Name())
+			}
+		}
+	}
+	return groups
+}
+
+// syncStagingPrefix starts the name of the folder a pull stages a backup in
+// before it moves it into place (internal/syncengine).
+const syncStagingPrefix = ".synctmp-"
+
+// clearStaleSyncStaging removes what pulls that crashed left in their staging
+// folders (EBS-219): a pull removes its own on any error it lives through, so
+// one still there is from a pull the server did not survive. Every pull and
+// every cleanup pass hold LockStore, so none is running now; a folder is still
+// left alone until it is abandonedAfter old, as an unfinished upload is.
+// It reports how many it removed, how many it left for being too young, and
+// what it could not remove.
+func clearStaleSyncStaging(datastorePath string) (removed, young int, errs []string) {
+	for _, g := range groupsOnDisk(datastorePath) {
+		groupPath := filepath.Join(datastorePath, filepath.FromSlash(g))
+		entries, err := os.ReadDir(groupPath)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !e.IsDir() || !strings.HasPrefix(e.Name(), syncStagingPrefix) {
+				continue
+			}
+			dir := filepath.Join(groupPath, e.Name())
+			if pruneNow().Sub(newestMtime(dir)) <= abandonedAfter {
+				young++
+				continue
+			}
+			if moved, err := removeSnapshot(datastorePath, dir); err != nil {
+				log.Printf("[cleanup] could not remove the leftover pull folder %s/%s: %v", g, e.Name(), err)
+				errs = append(errs, fmt.Sprintf("%s/%s: %s", g, e.Name(), deleteReason(err)))
+				if !moved {
+					continue
+				}
+			}
+			if err := forgetSnapshots(datastorePath, dir); err != nil {
+				log.Printf("[cleanup] could not forget the leftover pull folder %s/%s: %v", g, e.Name(), err)
+			}
+			removed++
+		}
+	}
+	return removed, young, errs
 }

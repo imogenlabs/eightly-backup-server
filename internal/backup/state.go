@@ -30,8 +30,11 @@ type CleanupReport struct {
 	FinishedAt       time.Time `json:"finished_at"`
 	GroupsPruned     int       `json:"groups_pruned"`
 	SnapshotsRemoved int       `json:"snapshots_removed"`
-	Errors           []string  `json:"errors,omitempty"`
-	GC               *GCResult `json:"gc,omitempty"`
+	// UnfinishedRemoved counts what uploads and pulls that died half way left
+	// behind and this pass removed, once a day old (EBS-219).
+	UnfinishedRemoved int       `json:"unfinished_removed,omitempty"`
+	Errors            []string  `json:"errors,omitempty"`
+	GC                *GCResult `json:"gc,omitempty"`
 	// IndexRowsAdded is how many on-disk chunks the chunk index had no row for.
 	IndexRowsAdded int `json:"index_rows_added,omitempty"`
 	// Job names the scheduled prune-and-GC job that ran this pass; empty for
