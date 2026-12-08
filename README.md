@@ -99,7 +99,7 @@ Upgrade the server before the agents. A newer agent refuses to back up to an old
 | | |
 |:--|:--|
 | **Deduplication** | Cuts files into content-defined chunks and stores each chunk once. A second backup of the same data sends almost nothing. |
-| **Encryption at rest** | Every chunk is compressed, then encrypted with AES-256-GCM under a key unique to the datastore. Agents send over TLS; the server encrypts what it stores. |
+| **Encryption at rest** | Every chunk is compressed, then encrypted with AES-256-GCM under a key unique to the datastore. The server encrypts what it stores; Eight.ly OS can also seal a backup with the owner's password before sending it, and the agent sends over TLS. |
 | **Any machine** | The agent backs up Linux, macOS and Windows hosts and Docker volumes, and runs your own commands before and after (a database dump, say). |
 | **Eight.ly OS** | VMs, containers, Docker stacks and NAS configuration back up straight from Eight.ly OS. |
 | **Keep what you choose** | Retention by last, hourly, daily, weekly, monthly and yearly, with a preview of what a prune would remove before it runs. |

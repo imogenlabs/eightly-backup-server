@@ -25,7 +25,7 @@ Files are cut into variable-size chunks wherever the content says to, not at fix
 
 Every chunk is encrypted with AES-256-GCM before it is written, with a fresh nonce each time. The key is per datastore. Two separate keys are derived from it, one for chunks and one for signing manifests, so no key does two jobs.
 
-This is encryption at rest on the server. Agents send chunks over TLS and the server encrypts them as it stores them. Anyone who can read both the datastore and its key file can read the backups, so guard the key as you would the data. Remote and cloud passwords saved in the server's settings are encrypted too.
+This is encryption at rest on the server. Eight.ly OS can also seal a backup with the owner's password before sending it, and such a backup is stored sealed. The stand-alone agent sends chunks over TLS and relies on the server's encryption. Anyone who can read both the datastore and its key file can read the backups, except those sealed with an owner's password, which also need that password. Guard the key as you would the data. Remote and cloud passwords saved in the server's settings are encrypted too.
 
 ## Retention and prune
 
