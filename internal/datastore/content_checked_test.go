@@ -13,7 +13,14 @@ func TestAnUnreadableFolderMakesTheListingIncomplete(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads every folder")
 	}
-	for _, unreadable := range []string{"vm", filepath.Join("ct", "200")} {
+	snap := filepath.Join("host", "laptop", "2026-12-01T10:00:00Z")
+	for unreadable, reported := range map[string]string{
+		"vm":                       "vm",
+		filepath.Join("ct", "200"): filepath.Join("ct", "200"),
+		// A backup folder whose index.json cannot be checked is not taken for
+		// an unfinished upload: its group is reported.
+		snap: filepath.Join("host", "laptop"),
+	} {
 		t.Run(unreadable, func(t *testing.T) {
 			dir := t.TempDir()
 			for _, g := range []string{"vm/100", "ct/200", "host/laptop"} {
@@ -33,14 +40,14 @@ func TestAnUnreadableFolderMakesTheListingIncomplete(t *testing.T) {
 
 			groups, err := ListContentChecked(dir)
 			var partial *IncompleteListing
-			if !errors.As(err, &partial) || partial.Path != locked {
+			if !errors.As(err, &partial) || partial.Path != filepath.Join(dir, reported) {
 				t.Fatalf("an unreadable %s was not reported: %v", unreadable, err)
 			}
 			found := map[string]bool{}
 			for _, g := range groups {
 				found[g.BackupType+"/"+g.BackupID] = !g.LastBackup.IsZero()
 			}
-			if !found["host/laptop"] {
+			if _, listed := found["vm/100"]; !listed && unreadable != "vm" {
 				t.Fatalf("the readable groups were not listed: %+v", groups)
 			}
 

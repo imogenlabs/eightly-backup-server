@@ -1,7 +1,9 @@
 package datastore
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -142,16 +144,22 @@ func forEachFinishedSnapshotOf(groupPath string, fn func(snapDir string)) error 
 	if err != nil {
 		return err
 	}
+	var unread error
 	for _, snapEntry := range snapEntries {
 		if !snapEntry.IsDir() {
 			continue
 		}
 		snapDir := filepath.Join(groupPath, snapEntry.Name())
-		if _, err := os.Stat(filepath.Join(snapDir, "index.json")); err == nil {
+		_, err := os.Stat(filepath.Join(snapDir, "index.json"))
+		switch {
+		case err == nil:
 			fn(snapDir)
+		case !errors.Is(err, fs.ErrNotExist) && unread == nil:
+			// Not an unfinished upload: a backup that could not be looked at.
+			unread = err
 		}
 	}
-	return nil
+	return unread
 }
 
 // scanChunkStats answers from the chunk index when it can: counting 65536 shard
