@@ -1,7 +1,9 @@
 package datastore
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -130,26 +132,34 @@ func forEachFinishedSnapshot(datastorePath string, fn func(snapDir string)) {
 			if !idEntry.IsDir() {
 				continue
 			}
-			forEachFinishedSnapshotOf(filepath.Join(typePath, idEntry.Name()), fn)
+			// An unreadable group is skipped here, as it always was.
+			_ = forEachFinishedSnapshotOf(filepath.Join(typePath, idEntry.Name()), fn)
 		}
 	}
 }
 
 // forEachFinishedSnapshotOf is forEachFinishedSnapshot for one backup group.
-func forEachFinishedSnapshotOf(groupPath string, fn func(snapDir string)) {
+func forEachFinishedSnapshotOf(groupPath string, fn func(snapDir string)) error {
 	snapEntries, err := os.ReadDir(groupPath)
 	if err != nil {
-		return
+		return err
 	}
+	var unread error
 	for _, snapEntry := range snapEntries {
 		if !snapEntry.IsDir() {
 			continue
 		}
 		snapDir := filepath.Join(groupPath, snapEntry.Name())
-		if _, err := os.Stat(filepath.Join(snapDir, "index.json")); err == nil {
+		_, err := os.Stat(filepath.Join(snapDir, "index.json"))
+		switch {
+		case err == nil:
 			fn(snapDir)
+		case !errors.Is(err, fs.ErrNotExist) && unread == nil:
+			// Not an unfinished upload: a backup that could not be looked at.
+			unread = err
 		}
 	}
+	return unread
 }
 
 // scanChunkStats answers from the chunk index when it can: counting 65536 shard

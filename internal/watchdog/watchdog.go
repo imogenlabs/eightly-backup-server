@@ -6,6 +6,7 @@ package watchdog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -48,7 +49,7 @@ func New(dsMgr *ds.Manager, cfgMgr *cfg.Manager) *Watchdog {
 		interval: DefaultInterval, threshold: DefaultThreshold,
 		alerted: map[string]bool{},
 		seen:    map[string]listing{},
-		list:    ds.ListContent,
+		list:    ds.ListContentChecked,
 	}
 	w.notify = w.fire
 	return w
@@ -81,12 +82,22 @@ func (w *Watchdog) scan(now time.Time) {
 		// finished.
 		if !ok || l.gen != gen || w.wouldAlert(store.Name, l.groups, now) {
 			groups, err := w.list(store.Path)
-			if err != nil {
+			var partial *ds.IncompleteListing
+			switch {
+			case errors.As(err, &partial):
+				// A folder could not be read: the groups in it are missing or
+				// have no last backup time, and an unchanged counter would keep
+				// them that way. Warn from what could be read, keep nothing, and
+				// list again next round.
+				delete(w.seen, store.Path)
+				l = listing{gen: gen, groups: groups}
+			case err != nil:
 				delete(w.seen, store.Path)
 				continue
+			default:
+				l = listing{gen: gen, groups: groups}
+				w.seen[store.Path] = l
 			}
-			l = listing{gen: gen, groups: groups}
-			w.seen[store.Path] = l
 		}
 		for _, g := range l.groups {
 			key := store.Name + "/" + g.BackupType + "/" + g.BackupID
