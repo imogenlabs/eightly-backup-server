@@ -106,7 +106,7 @@ The following are in scope:
 
 The following are out of scope:
 
-- Vulnerabilities in Eight.ly OS (report to imogenlabs/eightly)
+- Vulnerabilities in Eight.ly OS (report them to security@eight.ly as well, saying it is Eight.ly OS)
 - Underlying filesystem or hardware issues
 - Denial of service against local-only services on the LAN
 

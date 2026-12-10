@@ -105,7 +105,7 @@ describe('Agents', () => {
   it.each([
     ['https://backup.example:8007/security/agents', 'backup.example', '8007'],
     ['https://backup.example/security/agents', 'backup.example', '8007'],
-    ['http://192.0.2.35/security/agents', '192.0.2.35', '8007'],
+    ['http://192.0.2.235/security/agents', '192.0.2.235', '8007'],
     ['https://[fd00::235]:8007/security/agents', 'fd00::235', '8007'],
   ])('shows the one-time enrollment command for %s', async (url, host, port) => {
     vi.stubGlobal('location', new URL(url));

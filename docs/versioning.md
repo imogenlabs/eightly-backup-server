@@ -1,6 +1,6 @@
 # Versioning
 
-How the Eight.ly Backup Server numbers its releases. The same rule as Eight.ly OS (`imogenlabs/eightly`, `docs/versioning.md`).
+How the Eight.ly Backup Server numbers its releases. The same rule as Eight.ly OS.
 
 ## Version numbers
 

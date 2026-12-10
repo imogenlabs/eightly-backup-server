@@ -70,7 +70,7 @@ func TestEnrollFlow(t *testing.T) {
 }
 
 // Real hostnames carry dots and other characters token names reject. Found on
-// a Mac ("Example-Dev-iMac.local"): the enrollment token was spent and the
+// a Mac named like "Example-Dev-iMac.local": the enrollment token was spent and the
 // agent got a 500, then a 401 on retry.
 func TestEnrollAcceptsRealHostnames(t *testing.T) {
 	mgr := cfg.NewTestManager(t.TempDir())
