@@ -65,4 +65,6 @@ func fileIdentity(f *os.File) (id fileID, links uint64, ok bool) {
 
 // crossDevice reports a hard link refused because the two names are on
 // different volumes (ERROR_NOT_SAME_DEVICE).
-func crossDevice(err error) bool { return errors.Is(err, syscall.Errno(17)) }
+func crossDevice(err error) bool {
+	return errors.Is(err, syscall.Errno(17)) || errors.Is(err, syscall.EXDEV)
+}
