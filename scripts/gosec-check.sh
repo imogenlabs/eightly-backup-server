@@ -80,7 +80,7 @@ if os.path.exists(baseline_path):
 def relfile(fpath):
     # gosec emits absolute paths locally but module-relative paths in CI; reduce
     # both to the same repo-relative path so the baseline key is portable.
-    rel = re.sub(r'^.*?\.claude/worktrees/agent-[0-9a-f]+/', '', fpath)
+    rel = re.sub(r'^.*?/worktrees/[^/]+/', '', fpath)
     # Take the path after the LAST "eightly-backup-server/" — GitHub Actions
     # checks out to /home/runner/work/eightly-backup-server/eightly-backup-server/
     # ... (the module dir appears twice).

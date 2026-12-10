@@ -27,7 +27,7 @@ security team or a procurement reviewer can re-run and check.
 ## Regenerate the whole binder
 
 ```bash
-export GOCACHE=/Volumes/Data/.gocache TMPDIR=/Volumes/Data/tmp   # workspace cache dirs
+export TMPDIR=/path/with/room/tmp            # optional: a disk with room for the build
 bash compliance/sbom.sh                        # 1. SBOM + license data
 bash compliance/collect-evidence.sh            # 2. evidence snapshots -> evidence/
 bash compliance/build-binder.sh                # 3. assemble -> compliance/dist/binder-<date>-<sha>.zip

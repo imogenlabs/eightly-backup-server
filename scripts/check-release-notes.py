@@ -108,7 +108,7 @@ def self_test():
     expect("a title with its key stripped", "- make the workflows safe for a public repository\n", True)
     expect("a title with its key stripped", "- claim a finishing session under the manager lock, with a mutex\n", True)
     expect("a generated line",
-           "- Clear five alerts by @imogenlabs in https://github.com/x/y/pull/1\n", True)
+           "- Clear five alerts by @someone in https://github.com/x/y/pull/1\n", True)
     expect("a note in capitals CI", "- Faster CI for everyone\n", True)
     expect("a line without the dash", "Backups land again\n", True)
     expect("comments only", "# notes for v9.9.9\n\n", True)

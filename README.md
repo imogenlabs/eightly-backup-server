@@ -58,7 +58,7 @@ Open `https://your-server:8007` and create the admin account. The server makes i
 brew install imogenlabs/tap/ebs-agent
 ```
 
-Other platforms and manual downloads are in [Install](docs/installation.md#the-agent).
+The commands below need agent 0.2.0 or later. Check with `ebs-agent version`; if it is older, or says `version` is an unknown command, use a binary from the [latest release](https://github.com/imogenlabs/eightly-backup-server/releases/latest) instead. Other platforms and manual downloads are in [Install](docs/installation.md#the-agent).
 
 **4. Connect the machine.** In the dashboard open **Security, Agents, Add agent**, give the machine a name and copy the command it shows. Run it on that machine, changing the last part to save the token in your own folder (the dashboard's version writes to `/etc`, which needs root):
 
@@ -178,7 +178,7 @@ Go and Node versions, tests and cross-compiling are in [Build from source](docs/
 
 | Repository | What it is |
 |:--|:--|
-| [imogenlabs/eightly](https://github.com/imogenlabs/eightly) | Eight.ly OS, the NAS operating system this server backs up |
+| [Eight.ly](https://eight.ly) | Eight.ly OS, the NAS operating system this server backs up |
 | [imogenlabs/eightly-agent](https://github.com/imogenlabs/eightly-agent) | The agent that manages Docker on remote hosts from Eight.ly OS |
 
 ## License
