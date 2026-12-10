@@ -22,37 +22,34 @@ func currentUser() (*windows.SID, error) {
 	return u.User.Sid, nil
 }
 
-// Restrict replaces f's access list with one entry, full control for the
-// account this process runs as, and stops it inheriting its folder's. It goes
-// by f's path, because a handle opened for writing may not change an access
-// list.
-func Restrict(f *os.File) error {
+// CreateNew creates path, which must not exist, with a protected access list
+// holding one entry, full control for the account this process runs as, and
+// opens it for reading and writing. The list is part of the call that creates
+// the file, so no other account can open it before it applies.
+func CreateNew(path string) (*os.File, error) {
 	sid, err := currentUser()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{
-		AccessPermissions: windows.GENERIC_ALL,
-		AccessMode:        windows.GRANT_ACCESS,
-		Inheritance:       windows.NO_INHERITANCE,
-		Trustee: windows.TRUSTEE{
-			TrusteeForm:  windows.TRUSTEE_IS_SID,
-			TrusteeType:  windows.TRUSTEE_IS_USER,
-			TrusteeValue: windows.TrusteeValueFromSID(sid),
-		},
-	}}, nil)
-	// TrusteeValueFromSID keeps only the address, which Go does not track;
-	// the buffer behind sid must live until the list is built.
-	runtime.KeepAlive(sid)
+	// D:P = a protected access list; A;;FA = allow full file access.
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + sid.String() + ")")
 	if err != nil {
-		return fmt.Errorf("build access list for %s: %w", f.Name(), err)
+		return nil, fmt.Errorf("build access list for %s: %w", path, err)
 	}
-	if err := windows.SetNamedSecurityInfo(f.Name(), windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil, nil, acl, nil); err != nil {
-		return fmt.Errorf("set access list on %s: %w", f.Name(), err)
+	sa := windows.SecurityAttributes{SecurityDescriptor: sd}
+	sa.Length = uint32(unsafe.Sizeof(sa))
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
-	return nil
+	h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		&sa, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	runtime.KeepAlive(sd)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(h), path), nil
 }
 
 // Check returns nil when the file at path has a protected access list whose
@@ -94,7 +91,7 @@ func Check(path string) error {
 			return fmt.Errorf("%s also grants %s", path, who.String())
 		}
 		// The owner must be able to read and write. Windows may store the
-		// generic right Restrict grants as is, or as the file rights it maps to.
+		// generic right CreateNew grants as is, or as the file rights it maps to.
 		const need = windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE
 		if ace.Mask&windows.GENERIC_ALL == 0 && ace.Mask&need != need {
 			return fmt.Errorf("%s does not let its owner read and write (rights %#x)", path, ace.Mask)
