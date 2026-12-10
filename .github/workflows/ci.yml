@@ -50,7 +50,9 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '20'
-          cache: 'npm'
+          # The npm cache helps on GitHub's runners; on our own runners saving and
+          # restoring it took over 20 minutes a run, longer than a fresh npm ci.
+          cache: ${{ github.event.repository.private == false && 'npm' || '' }}
           cache-dependency-path: web/ebs-dashboard/package-lock.json
 
       - name: Go vet
