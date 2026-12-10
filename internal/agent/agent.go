@@ -625,8 +625,8 @@ func runHooks(phase string, hooks []string, logf func(string, ...interface{})) e
 		logf("%s-hook: %s", phase, h)
 		var cmd *exec.Cmd
 		// `h` is an admin-configured pre/post backup hook command. Running the
-		// operator's own hook through a shell is the intended feature (parity
-		// with restic hooks); the admin already owns the host.
+		// operator's own hook through a shell is the intended feature, so a hook
+		// can be a full command line; the admin already owns the host.
 		if runtime.GOOS == "windows" {
 			// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 			cmd = exec.Command("cmd", "/C", h)

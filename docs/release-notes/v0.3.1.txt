@@ -1,0 +1,4 @@
+- The source code of Eight.ly Backup Server is now open for anyone to read, build and contribute to, under the AGPL license.
+- Cleanup now also clears out unfinished uploads more than a day old, and the leftovers of an interrupted pull, in backup groups that have no retention set. Before, they stayed and kept taking up space. The datastore's Summary tab shows how many the last cleanup removed.
+- The setup steps for the backup agent now say they need agent 0.2.0 or later, and how to check which one you have.
+- The documentation now says exactly what is encrypted: the server encrypts the data of every backup it stores (the list of what each backup holds is not encrypted), Eight.ly OS can also seal a backup with your password before sending it, and the agent sends over an encrypted connection.
