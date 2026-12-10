@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/ownerfile"
 )
 
 func TestVersionCommands(t *testing.T) {
@@ -88,9 +90,8 @@ func TestEnrollWithoutDatastoreAndPrivateServer(t *testing.T) {
 	if err != nil || string(data) != "issued-api-token\n" {
 		t.Fatalf("token: %s %v", data, err)
 	}
-	info, _ := os.Stat(path)
-	if info.Mode().Perm() != 0600 {
-		t.Fatalf("token mode %o", info.Mode().Perm())
+	if err := ownerfile.Check(path); err != nil {
+		t.Fatalf("token is not owner-only: %v", err)
 	}
 	if strings.Contains(out.String(), "issued-api-token") {
 		t.Fatal("token leaked to output")

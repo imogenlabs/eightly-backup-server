@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/imogenlabs/eightly-backup-server/internal/ownerfile"
 	"github.com/imogenlabs/eightly-backup-server/internal/tlspin"
 )
 
@@ -61,6 +62,10 @@ func storePin(path, fp string) error {
 		return err
 	}
 	defer os.Remove(f.Name())
+	if err := ownerfile.Restrict(f); err != nil {
+		f.Close()
+		return err
+	}
 	_, writeErr := f.WriteString(fp + "\n")
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return err
