@@ -48,3 +48,6 @@ func linkUnsupported(err error) bool {
 }
 
 func setLinkTime(*os.Root, string, time.Time) error { return nil }
+
+// Deliberate break to prove the Windows check fires (EBS-224); reverted next commit.
+var _ = notDefinedAnywhere
