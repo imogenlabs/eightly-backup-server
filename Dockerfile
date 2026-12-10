@@ -18,12 +18,12 @@ RUN npm ci
 COPY web/ebs-dashboard/ ./
 RUN npm run build
 
-# golang:1.26.11-alpine (GOLANG_VERSION=1.26.11) — MUST stay >= the `go` directive AND the `toolchain` line in
+# golang:1.26.12-alpine (GOLANG_VERSION=1.26.12) — MUST stay >= the `go` directive AND the `toolchain` line in
 # go.mod. alpine images set GOTOOLCHAIN=local, so if this base is older than
 # go.mod requires, `go mod download` fails with "requires go >= X (running Y;
 # GOTOOLCHAIN=local)" instead of self-upgrading. Bump this digest whenever the
 # go.mod toolchain moves (the 1.26.4 pin broke the v0.1.2 image build).
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS build
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine@sha256:e48d0fb2a2d1aa6959b08cc4424ac6ec0f166af3812b6beec13b56dfc401c674 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
