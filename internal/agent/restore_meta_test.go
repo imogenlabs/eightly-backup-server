@@ -225,6 +225,12 @@ func TestRestoredLinksAreNeverFollowed(t *testing.T) {
 // A backup that puts a file under one of its own links is refused: the link
 // would carry the write wherever it points.
 func TestRestoreRefusesAFileUnderALink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// On Windows the restore makes no links at all (planRestore with
+		// keepLinks false, and meta.go skips link entries), so there is no link
+		// for a write to pass through and nothing to refuse.
+		t.Skip("Unix symlinks")
+	}
 	b := metaBackup{
 		files: map[string]string{"a/link/file": "x"},
 		meta:  []metaEntry{{Path: "a/link", Kind: kindLink, Target: "/etc"}},
@@ -324,7 +330,16 @@ func TestMetaEncodingRoundTripAndLimits(t *testing.T) {
 		{Path: "m", Kind: kindFile, Mode: u32(0o17777)},
 	} {
 		parts, _ := encodeMeta("linux", []metaEntry{bad})
-		if _, _, err := decodeMeta(strings.NewReader(string(parts[0]))); err == nil {
+		h, out, err := decodeMeta(strings.NewReader(string(parts[0])))
+		if bad.Kind == kindLink && runtime.GOOS == "windows" {
+			// Windows restores no links, so a bad link is skipped and counted
+			// (meta.go), not refused; it must still never reach the restore.
+			if err != nil || len(out) != 0 || h.SkippedLinks != 1 {
+				t.Errorf("%+v on Windows: err=%v entries=%d skipped=%d, want skipped", bad, err, len(out), h.SkippedLinks)
+			}
+			continue
+		}
+		if err == nil {
 			t.Errorf("%+v was accepted", bad)
 		}
 	}
