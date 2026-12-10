@@ -40,6 +40,9 @@ type RestoreResult struct {
 	SkippedLinks  int `json:"skipped_links,omitempty"`
 	SkippedAttrs  int `json:"skipped_attrs,omitempty"`
 	WithheldAttrs int `json:"withheld_attrs,omitempty"`
+	// ACLsLeftOff lists the items whose macOS access list names a user or
+	// group this Mac does not have, so it was left off.
+	ACLsLeftOff []string `json:"acls_left_off,omitempty"`
 
 	// published is what this restore put in each folder, so that with
 	// -overwrite a second backup name the file system treats as the same as
@@ -251,6 +254,9 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	if runtime.GOOS == "linux" && hdr.OS == "linux" {
 		privileged = "owners, setuid and setgid bits, access lists and file capabilities"
 	}
+	if runtime.GOOS == "darwin" && hdr.OS == "darwin" {
+		privileged = "owners, setuid and setgid bits and access lists"
+	}
 	if meta != nil && !verified && runtime.GOOS != "windows" {
 		how := "pass -keyfile with the datastore's recovery key"
 		if !isRoot() {
@@ -405,8 +411,15 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	if result.SkippedAttrs > 0 {
 		logf("%d extended attributes could not be restored: this file system or user cannot set them", result.SkippedAttrs)
 	}
+	if len(result.ACLsLeftOff) > 0 {
+		shown := result.ACLsLeftOff
+		if len(shown) > 10 {
+			shown = shown[:10]
+		}
+		logf("%d access lists were left off because they name a user or group this Mac does not have, so the item is more open than it was: %s", len(result.ACLsLeftOff), strings.Join(shown, ", "))
+	}
 	if result.WithheldAttrs > 0 {
-		logf("%d extended attributes were left off (access lists and system attributes need -keyfile and root; security labels belong to this system; or an -ignore flag)", result.WithheldAttrs)
+		logf("%d extended attributes were left off (access lists and system attributes need -keyfile and root, and a backup from the same kind of system; security labels belong to this system; or an -ignore flag)", result.WithheldAttrs)
 	}
 	return result, nil
 }
@@ -444,6 +457,7 @@ type metaPolicy struct {
 	acls    bool
 	xattrs  bool // ordinary extended attributes (user.* on Linux)
 	system  bool // file capabilities (security.capability)
+	macACLs bool // macOS access lists, from a macOS backup restored on a Mac
 }
 
 // newMetaPolicy applies owners, setuid/setgid, access lists and system
@@ -464,6 +478,8 @@ func newMetaPolicy(cfg Config, verified bool, h metaHeader) metaPolicy {
 		acls:   verified && isRoot() && !cfg.IgnoreOwnership && sameOS && runtime.GOOS == "linux" && !cfg.IgnoreACLs,
 		xattrs: sameOS && !cfg.IgnoreXattrs,
 	}
+	// Same rule as Linux access lists: the key, root, owners, the same system.
+	p.macACLs = verified && isRoot() && !cfg.IgnoreOwnership && sameOS && runtime.GOOS == "darwin" && !cfg.IgnoreACLs
 	p.special = p.perms && p.owner
 	p.system = p.xattrs && p.owner
 	return p
@@ -577,7 +593,18 @@ func applyMeta(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (os.
 			defaultApplied = true
 		}
 	}
+	macApplied, err := applyMacACL(f, e, pol, res)
+	if err != nil {
+		return 0, false, err
+	}
 	if pol.perms && e.Mode != nil {
+		// A macOS item whose list was read but not applied (or had none) loses
+		// any list it took from its folder, so it is no more open than it was.
+		if runtime.GOOS == "darwin" && e.ACL != nil && !macApplied {
+			if err := clearACL(f); err != nil {
+				return 0, false, fmt.Errorf("remove an inherited access list: %w", err)
+			}
+		}
 		// An item given the backup's own permissions gets exactly those: any
 		// access list it inherited from the folder it was made in is removed,
 		// or setting the group bits below would open its entries.
@@ -598,6 +625,34 @@ func applyMeta(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (os.
 		return m, true, nil
 	}
 	return 0, false, nil
+}
+
+// applyMacACL puts back a macOS access list, after the owner and before the
+// permissions. It reports whether a list was set. A list that cannot be set
+// stops the restore (the item would come back open to people the list kept
+// out); one that names a user or group missing on this Mac is left off, counted
+// and reported by path, because a restore onto a new Mac must not stop for it.
+func applyMacACL(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (bool, error) {
+	if e.ACL == nil {
+		return false, nil // not read: nothing to put back, nothing to clear
+	}
+	if runtime.GOOS != "darwin" || !pol.macACLs {
+		if *e.ACL != "" {
+			res.WithheldAttrs++
+		}
+		return false, nil
+	}
+	if *e.ACL == "" {
+		return false, nil // the item had none; the clear below removes an inherited one
+	}
+	if err := setACL(f, *e.ACL); err != nil {
+		if errors.Is(err, errACLText) {
+			res.ACLsLeftOff = append(res.ACLsLeftOff, e.Path)
+			return false, nil
+		}
+		return false, fmt.Errorf("could not set its access list (%v); pass -ignore-acls to restore without access lists", err)
+	}
+	return true, nil
 }
 
 func applyCapability(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) {
