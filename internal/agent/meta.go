@@ -72,6 +72,11 @@ type metaEntry struct {
 	Target  string            `json:"l,omitempty"` // a link's target, as text
 	TargetB []byte            `json:"lb,omitempty"`
 	Xattrs  map[string][]byte `json:"x,omitempty"`
+	// Hard is the path of the first name of the same file in this backup, on a
+	// file that had several names. Every name keeps its own index, so an agent
+	// that does not know this field restores each name as a separate file.
+	Hard  string `json:"h,omitempty"`
+	HardB []byte `json:"hb,omitempty"`
 }
 
 func (e metaEntry) toWire() metaEntry {
@@ -80,6 +85,9 @@ func (e metaEntry) toWire() metaEntry {
 	}
 	if e.Target != "" && !utf8.ValidString(e.Target) {
 		e.TargetB, e.Target = []byte(e.Target), ""
+	}
+	if e.Hard != "" && !utf8.ValidString(e.Hard) {
+		e.HardB, e.Hard = []byte(e.Hard), ""
 	}
 	return e
 }
@@ -90,6 +98,9 @@ func (e metaEntry) fromWire() metaEntry {
 	}
 	if e.TargetB != nil {
 		e.Target, e.TargetB = string(e.TargetB), nil
+	}
+	if e.HardB != nil {
+		e.Hard, e.HardB = string(e.HardB), nil
 	}
 	return e
 }
@@ -148,6 +159,8 @@ type metaRecorder struct {
 	unreadAttrs int
 	// noAttrs lists the parts read without their attributes.
 	noAttrs []string
+	// hard tracks files with several names (see hardlink.go).
+	hard hardLinks
 	// conflict is the first path two sources gave two different things, which
 	// no restore could put back; the backup stops on it before anything is
 	// stored.
@@ -387,6 +400,14 @@ func checkMetaEntry(e metaEntry) error {
 		}
 	default:
 		return fmt.Errorf("%q: unknown kind %q", e.Path, e.Kind)
+	}
+	if e.Hard != "" {
+		if e.Kind != kindFile {
+			return fmt.Errorf("%q: only a file can be a hard link", e.Path)
+		}
+		if !validRestorePath(e.Hard) || e.Hard == e.Path {
+			return fmt.Errorf("%q: bad hard link to %q", e.Path, e.Hard)
+		}
 	}
 	if e.Mode != nil && *e.Mode&^0o7777 != 0 {
 		return fmt.Errorf("%q: bad mode %o", e.Path, *e.Mode)

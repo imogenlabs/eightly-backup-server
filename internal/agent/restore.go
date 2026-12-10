@@ -40,11 +40,18 @@ type RestoreResult struct {
 	SkippedLinks  int `json:"skipped_links,omitempty"`
 	SkippedAttrs  int `json:"skipped_attrs,omitempty"`
 	WithheldAttrs int `json:"withheld_attrs,omitempty"`
+	// HardLinks counts names restored as hard links of another name; Unlinked
+	// those that had to be separate files because the file system could not
+	// link them.
+	HardLinks int `json:"hard_links,omitempty"`
+	Unlinked  int `json:"unlinked_names,omitempty"`
 
 	// published is what this restore put in each folder, so that with
 	// -overwrite a second backup name the file system treats as the same as
 	// the first (a case-insensitive folder) is caught instead of replacing it.
 	published map[string]map[string][]publishedItem // folder -> folded name
+	// groups maps a hard-linked file's first name to its other names.
+	groups map[string][]string
 	// leftTemps lists temporary names that could not be removed after their
 	// file was put in place.
 	leftTemps []string
@@ -82,7 +89,7 @@ func (r *RestoreResult) clashes(root *os.Root, name string) bool {
 	// already hard-linked to one file are not a clash.
 	base := filepath.Base(name)
 	for _, p := range r.published[filepath.Dir(name)][foldName(base)] {
-		if p.name != base && os.SameFile(fi, p.fi) {
+		if p.name != base && os.SameFile(fi, p.fi) && !r.sameGroup(path.Join(filepath.ToSlash(filepath.Dir(name)), p.name), filepath.ToSlash(name)) {
 			return true
 		}
 	}
@@ -326,7 +333,10 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		}
 		return data, nil
 	}
-	for _, f := range files {
+	result.groups = plan.groups
+	// Each file's own index is read once. Names that are hard links of another
+	// are restored after their first name, once it is in place.
+	getIndex := func(f restoreFile) ([]chunkfmt.DynamicEntry, error) {
 		didx, err := client.GetFile(cfg.Datastore, "host", id, timestamp, f.name)
 		if err != nil {
 			return nil, fmt.Errorf("download index %s: %w", f.name, err)
@@ -340,17 +350,54 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		if err != nil {
 			return nil, fmt.Errorf("parse index %s: %w", f.name, err)
 		}
-		var me *metaEntry
-		if e, ok := meta[f.rel]; ok && e.Kind == kindFile {
-			me = &e
+		return entries, nil
+	}
+	metaOf := func(rel string) *metaEntry {
+		if e, ok := meta[rel]; ok && e.Kind == kindFile {
+			return &e
 		}
-		n, err := writeRestoredFileFrom(root, f.rel, plan.before[f.rel], entries, fetch, me, pol, cfg.Overwrite, result)
+		return nil
+	}
+	leaderIdx := map[string][]chunkfmt.DynamicEntry{}
+	var followers []restoreFile
+	for _, f := range files {
+		if plan.leaderOf[f.rel] != "" {
+			followers = append(followers, f)
+			continue
+		}
+		entries, err := getIndex(f)
+		if err != nil {
+			return nil, err
+		}
+		n, err := writeRestoredFileFrom(root, f.rel, plan.before[f.rel], entries, fetch, metaOf(f.rel), pol, cfg.Overwrite, result)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", f.rel, err)
+		}
+		if len(plan.groups[f.rel]) > 0 {
+			leaderIdx[f.rel] = entries
+		}
+		result.BytesWritten += n
+		result.Files++
+		logf("restored %s", f.rel)
+	}
+	for _, f := range followers {
+		entries, err := getIndex(f)
+		if err != nil {
+			return nil, err
+		}
+		lead := plan.leaderOf[f.rel]
+		n, linked, err := restoreFollower(root, f.rel, lead, plan.before[f.rel], entries, leaderIdx[lead], fetch, metaOf(f.rel), metaOf(lead), pol, cfg.Overwrite, result)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", f.rel, err)
 		}
 		result.BytesWritten += n
 		result.Files++
-		logf("restored %s", f.rel)
+		if linked {
+			result.HardLinks++
+			logf("restored %s (a hard link to %s)", f.rel, lead)
+		} else {
+			logf("restored %s", f.rel)
+		}
 	}
 
 	for _, p := range plan.links {
@@ -401,6 +448,9 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	}
 	if result.SkippedLinks > 0 {
 		logf("skipped %d symbolic links: Windows cannot create them without special rights", result.SkippedLinks)
+	}
+	if result.Unlinked > 0 {
+		logf("%d names were hard links in the backup but this file system could not link them: each was restored as a separate file", result.Unlinked)
 	}
 	if result.SkippedAttrs > 0 {
 		logf("%d extended attributes could not be restored: this file system or user cannot set them", result.SkippedAttrs)
@@ -622,6 +672,10 @@ type restorePlan struct {
 	dirs         []string // parents first
 	links        []string
 	skippedLinks int
+	// leaderOf maps each name that is a hard link to the first name of its
+	// file; groups is the reverse (see restore_hardlink.go).
+	leaderOf map[string]string
+	groups   map[string][]string
 }
 
 // planRestore lists every path the restore makes. keepLinks is false on
@@ -673,6 +727,9 @@ func planRestore(files []restoreFile, meta map[string]metaEntry, keepLinks bool)
 	}
 	p.dirs = sortedByDepth(dirs)
 	sort.Strings(p.links)
+	if err := p.planHardLinks(meta); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -998,7 +1055,7 @@ func writeInPlace(root *os.Root, name string, before os.FileInfo, entries []chun
 		f.Close()
 		return 0, fmt.Errorf("could not tell whether it has other names: %w", err)
 	}
-	if n > 1 {
+	if n > 1 && !res.othersAreFollowers(root, name, fi, n) {
 		f.Close()
 		return 0, fmt.Errorf("it has %d names (hard links), so writing into it would change the others too; remove it or restore into an empty folder", n)
 	}

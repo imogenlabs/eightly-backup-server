@@ -94,10 +94,11 @@ A backup keeps each file's contents and, beside them, the folder tree as it was:
 
 It does not keep:
 
-- hard links: each name comes back as a separate file;
 - sockets and device files (skipped, and counted in the run's output);
 - macOS access lists, and Windows permissions; on Windows only folders and times are kept, and symbolic links are skipped and counted;
 - extended attributes and access lists of a Docker volume read through Docker (always without root, and as root when the volume's folder cannot be read directly), because Docker does not pass them on. Run the agent as root so it can read the volume directly, and check the backup's output for "read through Docker", which means they were not kept.
+
+A file with several names (hard links) is kept with all its names: the backup notes which names are one file, and a restore brings them back as one file with several names, so it takes the space of one file. Each name is still stored with its own contents, so an agent from before this change restores every name as a separate file, with the right contents. If a file changed while the backup read its names, those names are kept as separate files. This works on Linux, macOS and Windows (NTFS); on a volume that gives no stable file number, names are kept as separate files.
 
 A link inside a backed-up folder is stored as a link, never followed. A backup made by an agent before v0.2.0 holds file contents only and restores with default permissions.
 
@@ -129,6 +130,8 @@ A restore never writes over anything already in `-dest`. Before it writes, it ch
 With `-overwrite`, each file is downloaded in full first and then put in place in one step, so a restore that stops part-way leaves the old file whole. The exception is a file the backup kept no permissions for (a backup made before v0.2.0, a backup from Windows, or `-ignore-permissions`): it is written into the existing file, as restores always did, so it keeps its own permissions and access list, and a restore that stops part-way can leave it partly written. A folder is never replaced by a file or link, even with `-overwrite`: the restore stops first. Only what was there when the restore started is replaced: the agent records every name before it downloads any file, so something that appears at a name later (while that file or an earlier one downloads) is left as it is, except in the instant between the final check and the replacement, which no file system call can close.
 
 Without `-overwrite`, a restore adds each file with a hard link, which never replaces anything. A file system without hard links (FAT and exFAT drives, some network shares) is refused; restore into an empty folder there with `-overwrite`.
+
+Names that were hard links in the backup are linked to the first name the restore wrote, never to a file that was already in `-dest`. If the folder cannot hold the link (a file system without hard links, or the two names land on different file systems), each such name is restored as a separate file and the agent says how many. With `-overwrite`, names already linked to the first name are left as they are, and others are replaced by a link in one step.
 
 A restore never writes or changes anything outside `-dest`, even if a backup were tampered with or a link inside `-dest` points elsewhere.
 

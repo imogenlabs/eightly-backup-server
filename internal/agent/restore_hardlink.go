@@ -1,0 +1,208 @@
+package agent
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
+)
+
+// Hard links on restore. A name the backup marked as another name of the same
+// file ("h") is restored as a hard link of the first name, once the first name
+// is in place. Every name still has its own index, so the link is made only
+// when the two indexes match; otherwise the name is a separate file.
+
+// planHardLinks checks every "h" in the metadata before anything is written
+// and works out each name's first name. A name must point at a file that has
+// an index in this backup, never at itself, a folder, a link or a path outside
+// the backup, and a chain must end (a loop is refused).
+func (p *restorePlan) planHardLinks(meta map[string]metaEntry) error {
+	for _, e := range meta {
+		if e.Hard == "" {
+			continue
+		}
+		if p.kinds[e.Path] != kindFile {
+			return fmt.Errorf("%q is a hard link but has no contents in the backup", e.Path)
+		}
+		seen := map[string]bool{e.Path: true}
+		cur := e
+		for cur.Hard != "" {
+			next, ok := meta[cur.Hard]
+			if !ok || next.Kind != kindFile || p.kinds[next.Path] != kindFile {
+				return fmt.Errorf("%q is a hard link to %q, which is not a file in the backup", e.Path, cur.Hard)
+			}
+			if seen[next.Path] {
+				return fmt.Errorf("%q is a hard link in a loop", e.Path)
+			}
+			seen[next.Path] = true
+			cur = next
+		}
+		if p.leaderOf == nil {
+			p.leaderOf = map[string]string{}
+			p.groups = map[string][]string{}
+		}
+		p.leaderOf[e.Path] = cur.Path
+		p.groups[cur.Path] = append(p.groups[cur.Path], e.Path)
+	}
+	return nil
+}
+
+// sameGroup reports whether two backup paths are names of one file.
+func (r *RestoreResult) sameGroup(a, b string) bool {
+	for lead, names := range r.groups {
+		in := func(x string) bool {
+			if x == lead {
+				return true
+			}
+			for _, n := range names {
+				if n == x {
+					return true
+				}
+			}
+			return false
+		}
+		if in(a) && in(b) {
+			return true
+		}
+	}
+	return false
+}
+
+// othersAreFollowers reports whether every other name of the open file (it has
+// links names in all) is a name this restore will link to it: an earlier
+// restore left this file linked, and writing into it keeps those names right.
+// Any other name, in or out of the restore folder, is refused.
+func (r *RestoreResult) othersAreFollowers(root *os.Root, name string, fi os.FileInfo, links uint64) bool {
+	same := uint64(0)
+	for _, other := range r.groups[filepath.ToSlash(name)] {
+		if ofi, err := root.Lstat(filepath.FromSlash(other)); err == nil && os.SameFile(ofi, fi) {
+			same++
+		}
+	}
+	return same > 0 && same == links-1
+}
+
+// publishedFile returns the record of the regular file this restore put at
+// name, if it is still the same one.
+func (r *RestoreResult) publishedFile(root *os.Root, name string) (os.FileInfo, bool) {
+	cur, err := root.Lstat(name)
+	if err != nil || !cur.Mode().IsRegular() {
+		return nil, false
+	}
+	base := filepath.Base(name)
+	for _, p := range r.published[filepath.Dir(name)][foldName(base)] {
+		if p.name == base && sameItem(p.fi, cur) {
+			return p.fi, true
+		}
+	}
+	return nil, false
+}
+
+// rootLink makes the second name; tests replace it to stand in for a file
+// system without hard links, or to swap a file at the worst moment.
+var rootLink = func(root *os.Root, oldname, newname string) error { return root.Link(oldname, newname) }
+
+func sameChunks(a, b []chunkfmt.DynamicEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// restoreFollower restores rel, a later name of the file whose first name is
+// lead. It returns the bytes written (none for a link) and whether a hard link
+// was made.
+func restoreFollower(root *os.Root, rel, lead string, before os.FileInfo, own, leadIdx []chunkfmt.DynamicEntry, fetch func(string) ([]byte, error), ownMe, leadMe *metaEntry, pol metaPolicy, overwrite bool, res *RestoreResult) (int64, bool, error) {
+	if leadIdx == nil || !sameChunks(own, leadIdx) {
+		// Not the same contents as the first name: its own file, its own metadata.
+		n, err := writeRestoredFileFrom(root, rel, before, own, fetch, ownMe, pol, overwrite, res)
+		return n, false, err
+	}
+	err := linkToLeader(root, rel, lead, before, overwrite, res)
+	switch {
+	case err == nil:
+		return 0, true, nil
+	case errors.Is(err, errNoHardLink):
+		// The file system or volume cannot link these two names: a separate
+		// file with the first name's metadata, counted.
+		res.Unlinked++
+		n, werr := writeRestoredFileFrom(root, rel, before, own, fetch, leadMe, pol, overwrite, res)
+		return n, false, werr
+	}
+	return 0, false, err
+}
+
+var errNoHardLink = errors.New("these two names cannot be hard links here")
+
+// linkToLeader makes rel a hard link of lead. The first name must be the file
+// this restore published, never something that was in the folder already, and
+// the new name is checked against it after the link: if the first name was
+// swapped in between, the new name is removed and the restore stops.
+func linkToLeader(root *os.Root, rel, lead string, before os.FileInfo, overwrite bool, res *RestoreResult) error {
+	name, leadName := filepath.FromSlash(rel), filepath.FromSlash(lead)
+	want, ok := res.publishedFile(root, leadName)
+	if !ok {
+		return fmt.Errorf("%s, its first name, is not the file this restore put there; nothing was linked", lead)
+	}
+	replacing := overwrite && before != nil
+	if replacing {
+		now, err := root.Lstat(name)
+		if err == nil && os.SameFile(now, want) {
+			res.note(root, name) // an earlier restore linked it, and the first name was written in place
+			return nil
+		}
+		if err != nil || !sameItem(before, now) {
+			return fmt.Errorf("it changed while the restore ran, and was left as it is")
+		}
+		if res.clashes(root, name) {
+			return errSameName
+		}
+	}
+	target := name
+	if replacing {
+		var b [8]byte
+		rand.Read(b[:])
+		target = filepath.Join(filepath.Dir(name), ".ebs-restore-"+hex.EncodeToString(b[:]))
+	}
+	if err := rootLink(root, leadName, target); err != nil {
+		switch {
+		case errors.Is(err, fs.ErrExist):
+			return fmt.Errorf("something appeared at this name while the restore ran, and was left as it is")
+		case linkUnsupported(err) || crossDevice(err):
+			return errNoHardLink
+		}
+		return err
+	}
+	got, err := root.Lstat(target)
+	if err != nil || !os.SameFile(got, want) {
+		root.Remove(target)
+		return fmt.Errorf("its first name %s changed while the restore ran; the new name was removed and the restore stopped", lead)
+	}
+	if replacing {
+		now, err := root.Lstat(name)
+		switch {
+		case err == nil && os.SameFile(now, want):
+			root.Remove(target) // already a name of this file: nothing to replace
+		case err != nil || !sameItem(before, now):
+			root.Remove(target)
+			return fmt.Errorf("it changed while the restore ran, and was left as it is")
+		default:
+			if err := root.Rename(target, name); err != nil {
+				root.Remove(target)
+				return err
+			}
+		}
+	}
+	res.note(root, name)
+	return nil
+}
