@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/config"
+	"github.com/imogenlabs/eightly-backup-server/internal/ownerfile"
 	"github.com/imogenlabs/eightly-backup-server/internal/tlspin"
 )
 
@@ -62,9 +63,8 @@ func TestAgentPrivateConnectionLearnsAndPersistsPin(t *testing.T) {
 	if strings.TrimSpace(string(data)) != c.Fingerprint {
 		t.Fatal("pin not persisted")
 	}
-	info, _ := os.Stat(path)
-	if info.Mode().Perm() != 0600 {
-		t.Fatal("pin is not mode 0600")
+	if err := ownerfile.Check(path); err != nil {
+		t.Fatalf("pin is not owner-only: %v", err)
 	}
 	again := newClient(host, port, "", "", true)
 	if err := again.getJSON("/", nil); err != nil {
