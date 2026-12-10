@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/ownerfile"
 )
 
 // KeyFile is the on-disk name of a datastore's master encryption key, stored
@@ -154,6 +156,12 @@ func writeKeyFile(path string, key []byte) error {
 		return fmt.Errorf("write master key: %w", err)
 	}
 	defer os.Remove(tmp)
+	// Owner-only before the key is written into it: mode 0600 is all Windows
+	// would otherwise get, and there it means nothing.
+	if err := ownerfile.Restrict(f); err != nil {
+		f.Close()
+		return fmt.Errorf("write master key: %w", err)
+	}
 	if _, err := f.Write(key); err != nil {
 		f.Close()
 		return fmt.Errorf("write master key: %w", err)
