@@ -13,6 +13,7 @@ import (
 
 	"github.com/imogenlabs/eightly-backup-server/internal/agent"
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
+	"github.com/imogenlabs/eightly-backup-server/internal/ownerfile"
 )
 
 // buildVersion is stamped by release.yml with -X main.buildVersion.
@@ -143,7 +144,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "write token: %v\n", err)
 			return 1
 		}
-		if err := f.Chmod(0600); err != nil {
+		if err := ownerfile.Restrict(f); err != nil {
 			f.Close()
 			fmt.Fprintf(stderr, "protect token: %v\n", err)
 			return 1
@@ -158,7 +159,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "write token: %v\n", closeErr)
 			return 1
 		}
-		fmt.Fprintf(stdout, "OK: enrolled; API token written to %s (mode 0600)\n", *out)
+		fmt.Fprintf(stdout, "OK: enrolled; API token written to %s (readable by this account only)\n", *out)
 	}
 	return 0
 }
