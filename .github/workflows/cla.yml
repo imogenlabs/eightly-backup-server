@@ -30,7 +30,22 @@ jobs:
        github.event.pull_request.author_association != 'MEMBER' &&
        github.event.pull_request.author_association != 'COLLABORATOR')
     steps:
+      # In a public repository GitHub reports a member whose membership is
+      # private as a plain contributor, so the check above lets their pull
+      # requests through. Ask GitHub instead whether the author can push here.
+      - name: Skip authors who can push to this repository
+        id: author
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUTHOR: ${{ github.event.pull_request.user.login || github.event.issue.user.login }}
+        run: |
+          perm=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$AUTHOR/permission" --jq .permission 2>/dev/null || echo none)
+          case "$perm" in
+            admin|maintain|write) echo "can_push=true" >> "$GITHUB_OUTPUT"; echo "The author can push to this repository; no agreement needed." ;;
+            *) echo "can_push=false" >> "$GITHUB_OUTPUT" ;;
+          esac
       - name: CLA check
+        if: steps.author.outputs.can_push != 'true'
         uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
