@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -40,6 +41,9 @@ func Restrict(f *os.File) error {
 			TrusteeValue: windows.TrusteeValueFromSID(sid),
 		},
 	}}, nil)
+	// TrusteeValueFromSID keeps only the address, which Go does not track;
+	// the buffer behind sid must live until the list is built.
+	runtime.KeepAlive(sid)
 	if err != nil {
 		return fmt.Errorf("build access list for %s: %w", f.Name(), err)
 	}
@@ -88,6 +92,12 @@ func Check(path string) error {
 		who := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 		if !who.Equals(sid) {
 			return fmt.Errorf("%s also grants %s", path, who.String())
+		}
+		// The owner must be able to read and write. Windows may store the
+		// generic right Restrict grants as is, or as the file rights it maps to.
+		const need = windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE
+		if ace.Mask&windows.GENERIC_ALL == 0 && ace.Mask&need != need {
+			return fmt.Errorf("%s does not let its owner read and write (rights %#x)", path, ace.Mask)
 		}
 	}
 	return nil

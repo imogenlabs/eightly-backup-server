@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/agent"
@@ -139,11 +140,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "enroll failed: %v\n", err)
 			return 1
 		}
-		f, err := os.OpenFile(*out, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+		// The token goes to a new file beside the destination, made owner-only
+		// before the token is written, and is renamed into place only once
+		// complete: a token file already there survives any failure here.
+		f, err := os.CreateTemp(filepath.Dir(*out), ".ebs-token-*")
 		if err != nil {
 			fmt.Fprintf(stderr, "write token: %v\n", err)
 			return 1
 		}
+		defer os.Remove(f.Name())
 		if err := ownerfile.Restrict(f); err != nil {
 			f.Close()
 			fmt.Fprintf(stderr, "protect token: %v\n", err)
@@ -157,6 +162,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		if closeErr != nil {
 			fmt.Fprintf(stderr, "write token: %v\n", closeErr)
+			return 1
+		}
+		if err := os.Rename(f.Name(), *out); err != nil {
+			fmt.Fprintf(stderr, "write token: %v\n", err)
 			return 1
 		}
 		fmt.Fprintf(stdout, "OK: enrolled; API token written to %s (readable by this account only)\n", *out)

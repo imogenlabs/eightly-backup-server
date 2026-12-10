@@ -15,6 +15,10 @@ func TestRestrictMakesAFileOwnerOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
+	// Set the mode itself: with a umask of 077 the file would start at 0600.
+	if err := f.Chmod(0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := Check(p); err == nil {
 		t.Fatal("Check passed a file that was never restricted")
 	}
