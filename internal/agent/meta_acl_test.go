@@ -2,6 +2,8 @@ package agent
 
 import (
 	"encoding/json"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -95,6 +97,44 @@ func TestMacACLPolicy(t *testing.T) {
 	} {
 		if p.macACLs {
 			t.Errorf("%s: access lists would be applied", name)
+		}
+	}
+}
+
+// AC5: a backup from the other kind of system (macOS on Linux or the reverse)
+// restores its files, leaves its access lists off, counts them, and says so.
+func TestAccessListsFromAnotherSystemAreLeftOffAndReported(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Unix only")
+	}
+	b := metaBackup{files: map[string]string{"d/f": "x"}}
+	mode := u32(0o640)
+	if runtime.GOOS == "linux" {
+		b.goos = "darwin"
+		b.meta = []metaEntry{{Path: "d", Kind: kindDir, Mode: u32(0o755)},
+			{Path: "d/f", Kind: kindFile, Mode: mode, ACL: strp("!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:read\n")}}
+	} else {
+		b.goos = "linux"
+		b.meta = []metaEntry{{Path: "d", Kind: kindDir, Mode: u32(0o755)},
+			{Path: "d/f", Kind: kindFile, Mode: mode, Xattrs: map[string][]byte{"system.posix_acl_access": posixACL(7, 7)}}}
+	}
+	cfg := newRestoreTest(t, b.server(t))
+	var said []string
+	dest := t.TempDir()
+	res, err := Restore(cfg, "2026-01-01T00:00:00Z", dest, func(s string) { said = append(said, s) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Files != 1 || res.WithheldAttrs != 1 {
+		t.Fatalf("files=%d withheld=%d, want 1 and 1", res.Files, res.WithheldAttrs)
+	}
+	if !strings.Contains(strings.Join(said, "\n"), "left off") {
+		t.Fatalf("the agent did not say what it left off: %q", said)
+	}
+	if runtime.GOOS == "darwin" {
+		out, _ := exec.Command("ls", "-led", filepath.Join(dest, "d", "f")).CombinedOutput()
+		if strings.Contains(string(out), "everyone") || strings.Contains(string(out), " 0:") {
+			t.Fatalf("an access list was applied: %s", out)
 		}
 	}
 }
