@@ -140,20 +140,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "enroll failed: %v\n", err)
 			return 1
 		}
-		// The token goes to a new file beside the destination, made owner-only
-		// before the token is written, and is renamed into place only once
-		// complete: a token file already there survives any failure here.
-		f, err := os.CreateTemp(filepath.Dir(*out), ".ebs-token-*")
+		// The token goes to a new file beside the destination, owner-only from
+		// the moment it exists, and is renamed into place only once complete:
+		// a token file already there survives any failure here.
+		f, err := ownerfile.CreateTemp(filepath.Dir(*out), ".ebs-token-")
 		if err != nil {
 			fmt.Fprintf(stderr, "write token: %v\n", err)
 			return 1
 		}
 		defer os.Remove(f.Name())
-		if err := ownerfile.Restrict(f); err != nil {
-			f.Close()
-			fmt.Fprintf(stderr, "protect token: %v\n", err)
-			return 1
-		}
 		_, err = fmt.Fprintln(f, apiTok)
 		closeErr := f.Close()
 		if err != nil {
