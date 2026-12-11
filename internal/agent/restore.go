@@ -55,6 +55,8 @@ type RestoreResult struct {
 	published map[string]map[string][]publishedItem // folder -> folded name
 	// groups maps a hard-linked file's first name to its other names.
 	groups     map[string][]string
+	idsKnown   bool // see idsSurviveRename
+	idsStable  bool
 	followerOf map[string]string      // a later name -> the first name of its file
 	before     map[string]os.FileInfo // what each name held when the restore started
 	// sameAsLeader says whether every other name of a hard-linked file has the
@@ -1083,7 +1085,13 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 			return 0, err
 		}
 	}
-	written, err := writeChunks(f, entries, fetch)
+	var out io.Writer = f
+	var sum *contentSum
+	if !res.idsSurviveRename(root) {
+		sum = newContentSum(f) // a drive whose file IDs change on rename (FAT, exFAT)
+		out = sum
+	}
+	written, err := writeChunks(out, entries, fetch)
 	if err != nil {
 		return 0, err
 	}
@@ -1130,8 +1138,9 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 		return 0, err
 	}
 	done = true
-	if now, lerr := root.Lstat(name); lerr != nil || !os.SameFile(now, wfi) {
-		return written, fmt.Errorf("it was replaced by something else while the restore ran")
+	afterPublish()
+	if err := checkPublished(root, name, wfi, sum); err != nil {
+		return written, err
 	}
 	return written, nil
 }
