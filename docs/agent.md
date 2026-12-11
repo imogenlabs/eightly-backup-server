@@ -96,8 +96,16 @@ It does not keep:
 
 - hard links: each name comes back as a separate file;
 - sockets and device files (skipped, and counted in the run's output);
-- macOS access lists, and Windows permissions; on Windows only folders and times are kept, and symbolic links are skipped and counted;
+- macOS access lists, and Windows folder permissions: on Windows a folder keeps only its name and modified time (folder owners, access lists and attributes are not kept yet), and symbolic links are skipped and counted;
 - extended attributes and access lists of a Docker volume read through Docker (always without root, and as root when the volume's folder cannot be read directly), because Docker does not pass them on. Run the agent as root so it can read the volume directly, and check the backup's output for "read through Docker", which means they were not kept.
+
+### Windows files
+
+On Windows a backup also keeps, for each file, its owner, group and access list, its attributes (read-only, hidden, system, archive, not content indexed) and its creation time. The audit list is not kept. A file the account may not read the permissions of is still backed up; the agent counts those and says how many in the run's output.
+
+A restore puts attributes and creation times back always (unless `-ignore-permissions`). It puts back owners and access lists only when all of these hold: the backup was checked with `-keyfile`, the restore runs at an administrator prompt, the backup was made on Windows, it was made on this same computer, and neither `-ignore-ownership` nor `-ignore-acls` is given. A backup restored on another computer, or without the key or administrator rights, leaves owners and access lists off and says so; its files then get the access of the folder they are restored into, so you can always read what you restored. Accounts are not mapped from one computer to another.
+
+On Linux and macOS these Windows details are ignored: contents, folders and times come back.
 
 A link inside a backed-up folder is stored as a link, never followed. A backup made by an agent before v0.2.0 holds file contents only and restores with default permissions.
 
@@ -126,7 +134,7 @@ Without it, the agent cannot prove the backup is genuine, so it leaves off what 
 
 A restore never writes over anything already in `-dest`. Before it writes, it checks every path; if any file or link is already there, it stops, names the first few, and writes nothing. Restore into an empty folder, or pass `-overwrite` to replace them. Folders that already exist are used as they are, and keep their own permissions.
 
-With `-overwrite`, each file is downloaded in full first and then put in place in one step, so a restore that stops part-way leaves the old file whole. The exception is a file the backup kept no permissions for (a backup made before v0.2.0, a backup from Windows, or `-ignore-permissions`): it is written into the existing file, as restores always did, so it keeps its own permissions and access list, and a restore that stops part-way can leave it partly written. A folder is never replaced by a file or link, even with `-overwrite`: the restore stops first. Only what was there when the restore started is replaced: the agent records every name before it downloads any file, so something that appears at a name later (while that file or an earlier one downloads) is left as it is, except in the instant between the final check and the replacement, which no file system call can close.
+With `-overwrite`, each file is downloaded in full first and then put in place in one step, so a restore that stops part-way leaves the old file whole. The exception is a file the backup kept no permissions for (a backup made before v0.2.0, a Windows backup made before the agent kept Windows file details, or `-ignore-permissions`): it is written into the existing file, as restores always did, so it keeps its own permissions and access list, and a restore that stops part-way can leave it partly written. A folder is never replaced by a file or link, even with `-overwrite`: the restore stops first. Only what was there when the restore started is replaced: the agent records every name before it downloads any file, so something that appears at a name later (while that file or an earlier one downloads) is left as it is, except in the instant between the final check and the replacement, which no file system call can close.
 
 Without `-overwrite`, a restore adds each file with a hard link, which never replaces anything. A file system without hard links (FAT and exFAT drives, some network shares) is refused; restore into an empty folder there with `-overwrite`.
 

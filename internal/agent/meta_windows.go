@@ -7,6 +7,8 @@ import (
 	"os"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // noFollow: os.Root on Windows already refuses links that leave the folder.
@@ -14,7 +16,8 @@ const noFollow = 0
 
 func fileOwner(os.FileInfo) (uid, gid int, ok bool) { return 0, 0, false }
 
-func isRoot() bool { return false }
+// isRoot is true when the process is elevated (an administrator prompt).
+func isRoot() bool { return windows.GetCurrentProcessToken().IsElevated() }
 
 func readXattrsFd(*os.File) (map[string][]byte, int) { return nil, 0 }
 

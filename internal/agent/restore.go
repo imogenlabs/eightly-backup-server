@@ -40,6 +40,12 @@ type RestoreResult struct {
 	SkippedLinks  int `json:"skipped_links,omitempty"`
 	SkippedAttrs  int `json:"skipped_attrs,omitempty"`
 	WithheldAttrs int `json:"withheld_attrs,omitempty"`
+	// Windows files given their attributes and creation time, given their
+	// owner and access list too, and files whose owner and access list were
+	// left off.
+	WinAttrs    int `json:"win_attrs,omitempty"`
+	WinPerms    int `json:"win_perms,omitempty"`
+	WinWithheld int `json:"win_withheld,omitempty"`
 
 	// published is what this restore put in each folder, so that with
 	// -overwrite a second backup name the file system treats as the same as
@@ -245,6 +251,12 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		}
 	}()
 	pol := newMetaPolicy(cfg, verified, hdr)
+	winRestoreNotes(meta, pol, logf)
+	if pol.winSD {
+		if err := winEnableRestorePrivilege(); err != nil {
+			logf("could not enable the right to set owners (%v); owners may not be restored", err)
+		}
+	}
 	// What root and the key can bring back here: access lists and file
 	// capabilities exist only on Linux, and only from a Linux backup.
 	privileged := "owners and setuid and setgid bits"
@@ -402,6 +414,7 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	if result.SkippedLinks > 0 {
 		logf("skipped %d symbolic links: Windows cannot create them without special rights", result.SkippedLinks)
 	}
+	winSummary(result, logf)
 	if result.SkippedAttrs > 0 {
 		logf("%d extended attributes could not be restored: this file system or user cannot set them", result.SkippedAttrs)
 	}
@@ -444,6 +457,11 @@ type metaPolicy struct {
 	acls    bool
 	xattrs  bool // ordinary extended attributes (user.* on Linux)
 	system  bool // file capabilities (security.capability)
+	// Windows: attributes and creation time of files; their owner, group and
+	// access list; and why the last were left off.
+	winAttrs bool
+	winSD    bool
+	winWhy   string
 }
 
 // newMetaPolicy applies owners, setuid/setgid, access lists and system
@@ -453,7 +471,7 @@ type metaPolicy struct {
 // system they came from.
 func newMetaPolicy(cfg Config, verified bool, h metaHeader) metaPolicy {
 	if runtime.GOOS == "windows" {
-		return metaPolicy{}
+		return newWinPolicy(cfg, verified, h, isRoot(), h.Machine != "" && h.Machine == machineID())
 	}
 	sameOS := h.OS == runtime.GOOS
 	p := metaPolicy{
@@ -897,7 +915,7 @@ func writeRestoredFile(root *os.Root, rel string, entries []chunkfmt.DynamicEntr
 // restore started (nil if nothing), recorded before any download.
 func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error), me *metaEntry, pol metaPolicy, overwrite bool, res *RestoreResult) (int64, error) {
 	name := filepath.FromSlash(rel)
-	kept := me != nil && me.Mode != nil && pol.perms
+	kept := (me != nil && me.Mode != nil && pol.perms) || winKept(me, pol)
 	if overwrite && !kept && before != nil && before.Mode().IsRegular() {
 		return writeInPlace(root, name, before, entries, fetch, me, pol, res)
 	}
@@ -922,6 +940,17 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 		if mode, modeSet, err = applyMeta(f, *me, pol, res); err != nil {
 			return 0, err
 		}
+	}
+	// A Windows file's owner, access list, attributes and creation time are
+	// set through a second handle on this same file, never by name. Its access
+	// is private until the kept list goes on, after the file is in place.
+	wf, err := openWinFile(f, me, pol)
+	if err != nil {
+		return 0, err
+	}
+	defer wf.close()
+	if err := wf.lock(); err != nil {
+		return 0, err
 	}
 	written, err := writeChunks(f, entries, fetch)
 	if err != nil {
@@ -960,12 +989,20 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 			return 0, fmt.Errorf("set its time: %w", err)
 		}
 	}
+	if err := wf.setCreation(); err != nil {
+		return 0, fmt.Errorf("set its creation time: %w", err)
+	}
 	// Only what was there before is replaced: a file that appears at the
 	// name while this one downloads is left as it is, even with -overwrite.
 	if err := publish(root, tmp, name, before, overwrite, res); err != nil {
 		return 0, err
 	}
 	done = true
+	// Last of all: the kept owner and access list, then the attributes, with
+	// read-only after everything else.
+	if err := wf.finish(me, pol, res); err != nil {
+		return written, fmt.Errorf("the file is in place, but %w", err)
+	}
 	return written, nil
 }
 
@@ -1051,6 +1088,10 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 		}
 		if res.clashes(root, name) {
 			return errSameName
+		}
+		// A read-only file cannot be replaced on Windows.
+		if err := clearReadOnly(root, name, before); err != nil {
+			return fmt.Errorf("could not clear read-only on the file being replaced: %w", err)
 		}
 		if err := root.Rename(tmp, name); err != nil {
 			return err
