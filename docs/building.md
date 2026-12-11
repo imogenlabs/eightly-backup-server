@@ -61,3 +61,9 @@ Conventions the code follows:
 ## Releases
 
 Pushing a `v*` tag builds the image, the Debian package and the agent binaries for five platforms, and publishes them to GitHub Releases and to `ghcr.io/imogenlabs/eightly-backup-server`.
+
+### The agent on macOS and Windows
+
+Every pull request checks the agent on all five platforms it ships for. CI builds and vets it, and compiles its tests, for Linux on ARM, macOS on Apple silicon and Intel, and Windows. It also runs the agent's tests on GitHub's own macOS and Windows machines. A few tests start the real server inside the test run, and the server does not build for Windows, so those tests run on Linux and macOS only.
+
+CI does not back up a real machine. Before tagging a release that changes the agent, prove it by hand on a real Mac and a real Windows PC: build the agent from a fresh clone at the commit you will tag, back up a folder that holds nested folders, a large file and a file open in another program, restore it to a new place, and compare the two copies. The tag then builds the published agent from that same commit.

@@ -1,3 +1,9 @@
+// This test runs the real server in the same process. The server is built for
+// Linux and does not compile for Windows, so the test is left out of the
+// Windows build; the other tests of this command still run there.
+
+//go:build !windows
+
 package main
 
 import (

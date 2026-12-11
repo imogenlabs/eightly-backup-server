@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/ownerfile"
 )
 
 func TestMasterKeySubkeysAreIndependent(t *testing.T) {
@@ -42,12 +44,8 @@ func TestLoadOrCreateMasterKeyPersistsWith0600(t *testing.T) {
 		t.Fatal("key file should exist after create")
 	}
 
-	info, err := os.Stat(filepath.Join(dir, KeyFile))
-	if err != nil {
-		t.Fatalf("stat key: %v", err)
-	}
-	if perm := info.Mode().Perm(); perm != 0600 {
-		t.Fatalf("key file perms = %o, want 0600", perm)
+	if err := ownerfile.Check(filepath.Join(dir, KeyFile)); err != nil {
+		t.Fatalf("key file is not owner-only: %v", err)
 	}
 
 	mk2, err := LoadOrCreateMasterKey(dir)

@@ -1,0 +1,3 @@
+- The server and the backup agent are built with a newer release of the language they are written in, which fixes three security flaws in how they connect to other servers, such as a sync remote or cloud storage.
+- On Windows, the backup agent's key, its saved login and its saved server fingerprint are now readable only by the account that runs the agent. Before, they took the permissions of their folder, which other accounts on the PC could often read. Files saved by an earlier agent keep their old permissions until the agent saves them again.
+- Enrolling an agent no longer clears an existing login file if saving the new one fails.

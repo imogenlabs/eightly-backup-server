@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/agent"
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
+	"github.com/imogenlabs/eightly-backup-server/internal/ownerfile"
 )
 
 // buildVersion is stamped by release.yml with -X main.buildVersion.
@@ -138,16 +140,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "enroll failed: %v\n", err)
 			return 1
 		}
-		f, err := os.OpenFile(*out, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+		// The token goes to a new file beside the destination, owner-only from
+		// the moment it exists, and is renamed into place only once complete:
+		// a token file already there survives any failure here.
+		f, err := ownerfile.CreateTemp(filepath.Dir(*out), ".ebs-token-")
 		if err != nil {
 			fmt.Fprintf(stderr, "write token: %v\n", err)
 			return 1
 		}
-		if err := f.Chmod(0600); err != nil {
-			f.Close()
-			fmt.Fprintf(stderr, "protect token: %v\n", err)
-			return 1
-		}
+		defer os.Remove(f.Name())
 		_, err = fmt.Fprintln(f, apiTok)
 		closeErr := f.Close()
 		if err != nil {
@@ -158,7 +159,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "write token: %v\n", closeErr)
 			return 1
 		}
-		fmt.Fprintf(stdout, "OK: enrolled; API token written to %s (mode 0600)\n", *out)
+		if err := os.Rename(f.Name(), *out); err != nil {
+			fmt.Fprintf(stderr, "write token: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "OK: enrolled; API token written to %s (readable by this account only)\n", *out)
 	}
 	return 0
 }

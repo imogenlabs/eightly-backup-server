@@ -139,6 +139,59 @@ jobs:
           GOMEMLIMIT: 1GiB
         run: go test -run='^$' -fuzz='^FuzzReadFixedIndex$' -fuzztime=30s -fuzzminimizetime=5s ./internal/backup/
 
+  # The agent runs on macOS and Windows too, but the jobs above build and test
+  # for Linux on Intel only. A change that breaks another platform's agent would
+  # otherwise surface only when a release tag builds it.
+  agent-cross:
+    name: Agent builds for ${{ matrix.target }}
+    # Public repositories and fork pull requests use GitHub-hosted runners.
+    runs-on: ${{ (github.event.repository.private == false || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every agent release.yml ships, other than linux/amd64 (built above).
+        target: [linux/arm64, darwin/arm64, darwin/amd64, windows/amd64]
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+      - name: Vet, build, and compile the tests of the agent and what it uses
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          export GOOS="${TARGET%/*}" GOARCH="${TARGET#*/}" CGO_ENABLED=0
+          mod="$(go list -m)"
+          pkgs="$(go list -deps ./cmd/ebs-agent | grep "^$mod/")"
+          go vet $pkgs
+          go build -o /dev/null ./cmd/ebs-agent
+          # -c takes one package at a time.
+          for p in $pkgs; do go test -c -o /dev/null "$p"; done
+
+  agent-native:
+    name: Agent tests on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+      - name: Test the agent and what it uses
+        run: |
+          mod="$(go list -m)"
+          go test -count=1 -timeout 600s $(go list -deps ./cmd/ebs-agent | grep "^$mod/")
+
   govulncheck:
     name: Vulnerability scan
     # Public repositories and fork pull requests use GitHub-hosted runners.
