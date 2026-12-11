@@ -52,6 +52,9 @@ type RestoreResult struct {
 	published map[string]map[string][]publishedItem // folder -> folded name
 	// groups maps a hard-linked file's first name to its other names.
 	groups map[string][]string
+	// sameAsLeader says whether every other name of a hard-linked file has the
+	// leader's index (set by Restore).
+	sameAsLeader func(lead string, leadIdx []chunkfmt.DynamicEntry) (bool, error)
 	// leftTemps lists temporary names that could not be removed after their
 	// file was put in place.
 	leftTemps []string
@@ -352,6 +355,25 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		}
 		return entries, nil
 	}
+	// Before a leader is written into an existing file with several names,
+	// every follower's index must be known to match (see inPlaceUnsafe).
+	result.sameAsLeader = func(lead string, leadIdx []chunkfmt.DynamicEntry) (bool, error) {
+		for _, name := range plan.groups[lead] {
+			for _, f := range files {
+				if f.rel != name {
+					continue
+				}
+				idx, err := getIndex(f)
+				if err != nil {
+					return false, err
+				}
+				if !sameChunks(idx, leadIdx) {
+					return false, nil
+				}
+			}
+		}
+		return true, nil
+	}
 	metaOf := func(rel string) *metaEntry {
 		if e, ok := meta[rel]; ok && e.Kind == kindFile {
 			return &e
@@ -386,7 +408,8 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 			return nil, err
 		}
 		lead := plan.leaderOf[f.rel]
-		n, linked, err := restoreFollower(root, f.rel, lead, plan.before[f.rel], entries, leaderIdx[lead], fetch, metaOf(f.rel), metaOf(lead), pol, cfg.Overwrite, result)
+		leadIdx, haveLead := leaderIdx[lead]
+		n, linked, err := restoreFollower(root, f.rel, lead, plan.before[f.rel], entries, leadIdx, haveLead, fetch, metaOf(f.rel), metaOf(lead), pol, cfg.Overwrite, result)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", f.rel, err)
 		}
@@ -955,7 +978,7 @@ func writeRestoredFile(root *os.Root, rel string, entries []chunkfmt.DynamicEntr
 func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error), me *metaEntry, pol metaPolicy, overwrite bool, res *RestoreResult) (int64, error) {
 	name := filepath.FromSlash(rel)
 	kept := me != nil && me.Mode != nil && pol.perms
-	if overwrite && !kept && before != nil && before.Mode().IsRegular() {
+	if overwrite && !kept && before != nil && before.Mode().IsRegular() && !res.inPlaceUnsafe(root, rel, name, entries) {
 		return writeInPlace(root, name, before, entries, fetch, me, pol, res)
 	}
 	perm := os.FileMode(0o666) // as os.Create: umask and default ACLs apply

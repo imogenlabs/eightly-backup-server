@@ -11,9 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
@@ -519,5 +521,159 @@ func TestHardLinkNameKeepsNonUTF8Bytes(t *testing.T) {
 	}
 	if got := w.fromWire(); got.Hard != "a\xff" || got.HardB != nil {
 		t.Fatalf("back %+v", got)
+	}
+}
+
+// -overwrite onto names that were linked, when the backup has two different
+// contents for them and the first is written in place: no name may end with
+// contents other than its own index.
+func TestOverwriteInPlaceNeverLeavesAFollowerWithTheLeadersContents(t *testing.T) {
+	for _, withMode := range []bool{false, true} {
+		dest := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dest, "a"), []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.Join(dest, "a"), filepath.Join(dest, "b")); err != nil {
+			t.Skip("hard links not available")
+		}
+		m := func(p, h string) metaEntry {
+			e := metaEntry{Path: p, Kind: kindFile, Hard: h}
+			if withMode {
+				e.Mode = u32(0o600)
+			}
+			return e
+		}
+		b := metaBackup{files: map[string]string{"a": "first", "b": "second"}, meta: []metaEntry{m("a", ""), m("b", "a")}}
+		cfg := newRestoreTest(t, b.server(t))
+		cfg.Overwrite, cfg.IgnorePermissions = true, true
+		if _, err := Restore(cfg, "2026-01-01T00:00:00Z", dest, nil); err != nil {
+			t.Fatalf("withMode=%v: %v", withMode, err)
+		}
+		for n, want := range map[string]string{"a": "first", "b": "second"} {
+			if got, _ := os.ReadFile(filepath.Join(dest, n)); string(got) != want {
+				t.Fatalf("withMode=%v: %s = %q, want %q", withMode, n, got, want)
+			}
+		}
+	}
+}
+
+// Identical empty files (an index with no chunks) link like any others.
+func TestEmptyFollowersAreLinked(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "d")
+	os.MkdirAll(src, 0o755)
+	os.WriteFile(filepath.Join(src, "e1"), nil, 0o644)
+	if err := os.Link(filepath.Join(src, "e1"), filepath.Join(src, "e2")); err != nil {
+		t.Skip("hard links not available")
+	}
+	_, cfg := newLoop(t)
+	cfg.Paths = []string{src}
+	br, err := Backup(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := t.TempDir()
+	res, err := Restore(cfg, br.Timestamp, dest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.HardLinks != 1 || !sameFileAt(t, filepath.Join(dest, "d/e1"), filepath.Join(dest, "d/e2")) {
+		t.Fatalf("result %+v", res)
+	}
+}
+
+// Two planned names that reach one directory entry through an alias folder
+// are not counted twice: an unplanned name would otherwise go unnoticed.
+func TestInPlaceCountsDirectoryEntriesNotPaths(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symbolic links")
+	}
+	dir, outside := t.TempDir(), t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "d"), 0o755)
+	os.WriteFile(filepath.Join(dir, "lead"), []byte("x"), 0o600)
+	if err := os.Link(filepath.Join(dir, "lead"), filepath.Join(dir, "d", "b")); err != nil {
+		t.Skip("hard links not available")
+	}
+	if err := os.Link(filepath.Join(dir, "lead"), filepath.Join(outside, "stranger")); err != nil {
+		t.Skip("hard links across these folders not available")
+	}
+	if err := os.Symlink("d", filepath.Join(dir, "alias")); err != nil {
+		t.Skip(err)
+	}
+	root := openTestRoot(t, dir)
+	fi, _ := root.Lstat("lead")
+	res := &RestoreResult{groups: map[string][]string{"lead": {"d/b", "alias/b"}}}
+	if res.othersAreFollowers(root, "lead", fi, 3) {
+		t.Fatal("a name outside the folder was missed")
+	}
+	// Control: with a real second name instead of the alias, a full group passes.
+	os.MkdirAll(filepath.Join(dir, "e"), 0o755)
+	os.Link(filepath.Join(dir, "lead"), filepath.Join(dir, "e", "b"))
+	res = &RestoreResult{groups: map[string][]string{"lead": {"d/b", "e/b", "f/none"}}}
+	if res.othersAreFollowers(root, "lead", fi, 4) {
+		t.Fatal("a missing name was accepted")
+	}
+	res = &RestoreResult{groups: map[string][]string{"lead": {"d/b", "e/b"}}}
+	os.Remove(filepath.Join(outside, "stranger"))
+	if !res.othersAreFollowers(root, "lead", fi, 3) {
+		t.Fatal("a full group was refused")
+	}
+}
+
+// A temporary link that cannot be removed is reported, not ignored.
+func TestFailedTemporaryLinkRemovalIsReported(t *testing.T) {
+	if runtime.GOOS == "windows" || isRoot() {
+		t.Skip("needs a folder this user cannot write to after the link")
+	}
+	dir := t.TempDir()
+	root := openTestRoot(t, dir)
+	res := &RestoreResult{}
+	if _, err := writeRestoredFile(root, "lead", []chunkfmt.DynamicEntry{{EndOffset: 3}}, abc, nil, metaPolicy{}, false, res); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, "name"), []byte("old"), 0o600)
+	before, _ := root.Lstat("name")
+	saved := rootLink
+	t.Cleanup(func() { rootLink = saved; os.Chmod(dir, 0o700) })
+	rootLink = func(r *os.Root, oldname, newname string) error {
+		if err := saved(r, oldname, newname); err != nil {
+			return err
+		}
+		// Someone links the name to the first name meanwhile, and the folder
+		// closes: the temporary name cannot be removed.
+		os.Remove(filepath.Join(dir, "name"))
+		os.Link(filepath.Join(dir, oldname), filepath.Join(dir, "name"))
+		return os.Chmod(dir, 0o500)
+	}
+	if err := linkToLeader(root, "name", "lead", before, true, res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.leftTemps) != 1 || !strings.Contains(res.leftTemps[0], ".ebs-restore-") {
+		t.Fatalf("leftTemps = %v", res.leftTemps)
+	}
+}
+
+// A long chain of names is resolved in one pass.
+func TestLongHardLinkChainIsResolvedOnce(t *testing.T) {
+	const n = 60000
+	meta := make(map[string]metaEntry, n)
+	p := &restorePlan{kinds: map[string]string{}}
+	for i := 0; i < n; i++ {
+		name := "f" + strconv.Itoa(i)
+		e := metaEntry{Path: name, Kind: kindFile}
+		if i > 0 {
+			e.Hard = "f" + strconv.Itoa(i-1)
+		}
+		meta[name] = e
+		p.kinds[name] = kindFile
+	}
+	start := time.Now()
+	if err := p.planHardLinks(meta); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("took %v", d)
+	}
+	if p.leaderOf["f59999"] != "f0" || len(p.groups["f0"]) != n-1 {
+		t.Fatal("chain not resolved to the first name")
 	}
 }
