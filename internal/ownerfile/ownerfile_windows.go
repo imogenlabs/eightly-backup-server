@@ -49,7 +49,15 @@ func CreateNew(path string) (*os.File, error) {
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
-	return os.NewFile(uintptr(h), path), nil
+	f := os.NewFile(uintptr(h), path)
+	// A drive without access lists (FAT, exFAT) takes the file and drops the
+	// list without an error. Nothing secret may be written there.
+	if err := Check(path); err != nil {
+		f.Close()
+		os.Remove(path)
+		return nil, fmt.Errorf("cannot keep %s private on this drive: %w", path, err)
+	}
+	return f, nil
 }
 
 // Check returns nil when the file at path has a protected access list whose
