@@ -40,6 +40,15 @@ type RestoreResult struct {
 	SkippedLinks  int `json:"skipped_links,omitempty"`
 	SkippedAttrs  int `json:"skipped_attrs,omitempty"`
 	WithheldAttrs int `json:"withheld_attrs,omitempty"`
+	// Windows files given their attributes and creation time, given their
+	// owner and access list too, and files whose owner and access list were
+	// left off.
+	WinAttrs    int `json:"win_attrs,omitempty"`
+	WinPerms    int `json:"win_perms,omitempty"`
+	WinWithheld int `json:"win_withheld,omitempty"`
+	// ReadOnlyNotRestored lists files whose read-only attribute was cleared
+	// for a replacement that then failed, and could not be set again.
+	ReadOnlyNotRestored []string `json:"read_only_not_restored,omitempty"`
 	// HardLinks counts names restored as hard links of another name; Unlinked
 	// those that had to be separate files because the file system could not
 	// link them.
@@ -264,11 +273,20 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		if len(result.ACLsLeftOff) > 0 {
 			logf("%d saved access lists could not be read back on this Mac and were left off, so these items are more open than they were: %s", len(result.ACLsLeftOff), strings.Join(result.ACLsLeftOff, ", "))
 		}
+		if len(result.ReadOnlyNotRestored) > 0 {
+			logf("the replacement failed and read-only could not be put back on: %s", strings.Join(result.ReadOnlyNotRestored, ", "))
+		}
 		if len(result.leftTemps) > 0 {
 			logf("these temporary names could not be removed after their files were restored; each is a second name for the file beside it, safe to delete: %s", strings.Join(result.leftTemps, ", "))
 		}
 	}()
 	pol := newMetaPolicy(cfg, verified, hdr)
+	if pol.winSD {
+		if err := winEnableRestorePrivilege(); err != nil {
+			pol = winNoRestoreRight(pol, err)
+		}
+	}
+	winRestoreNotes(meta, pol, logf)
 	// What root and the key can bring back here: access lists and file
 	// capabilities exist only on Linux, and only from a Linux backup.
 	privileged := "owners and setuid and setgid bits"
@@ -492,6 +510,7 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	if result.SkippedLinks > 0 {
 		logf("skipped %d symbolic links: Windows cannot create them without special rights", result.SkippedLinks)
 	}
+	winSummary(result, logf)
 	if result.Unlinked > 0 {
 		logf("%d names were hard links in the backup but this file system could not link them: each was restored as a separate file", result.Unlinked)
 	}
@@ -537,8 +556,13 @@ type metaPolicy struct {
 	acls    bool
 	xattrs  bool // ordinary extended attributes (user.* on Linux)
 	system  bool // file capabilities (security.capability)
-	macACLs bool // macOS access lists, from a macOS backup restored on a Mac
-	keepACL bool // a file written in place keeps the access list it has
+	// Windows: attributes and creation time of files; their owner, group and
+	// access list; and why the last were left off.
+	winAttrs bool
+	winSD    bool
+	winWhy   string
+	macACLs  bool // macOS access lists, from a macOS backup restored on a Mac
+	keepACL  bool // a file written in place keeps the access list it has
 }
 
 // newMetaPolicy applies owners, setuid/setgid, access lists and system
@@ -548,7 +572,7 @@ type metaPolicy struct {
 // system they came from.
 func newMetaPolicy(cfg Config, verified bool, h metaHeader) metaPolicy {
 	if runtime.GOOS == "windows" {
-		return metaPolicy{}
+		return newWinPolicy(cfg, verified, h, isRoot(), h.Machine != "" && h.Machine == machineID())
 	}
 	sameOS := h.OS == runtime.GOOS
 	p := metaPolicy{
@@ -1049,7 +1073,11 @@ func writeRestoredFile(root *os.Root, rel string, entries []chunkfmt.DynamicEntr
 // restore started (nil if nothing), recorded before any download.
 func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error), me *metaEntry, pol metaPolicy, overwrite bool, res *RestoreResult) (int64, error) {
 	name := filepath.FromSlash(rel)
-	kept := me != nil && me.Mode != nil && pol.perms
+	// A Windows file is built and renamed in only when a saved owner and
+	// access list will go on it; otherwise a file already there is written
+	// in place and keeps the owner and access list it has.
+	res.countWinWithheld(me, pol)
+	kept := (me != nil && me.Mode != nil && pol.perms) || winReplaces(me, pol)
 	perm := os.FileMode(0o666) // as os.Create: umask and default ACLs apply
 	if kept {
 		perm = 0o600
@@ -1066,7 +1094,18 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 		// replaces (the umask can only close it further).
 		perm = before.Mode().Perm()
 	}
-	tmp, f, err := createRestoreTemp(root, path.Dir(rel), perm)
+	var (
+		tmp string
+		f   *os.File
+		err error
+	)
+	if winReplaces(me, pol) {
+		// A saved owner and access list will go on this file: it is created
+		// owner-only, so nothing is readable meanwhile.
+		tmp, f, err = createRestoreTempPrivate(root, path.Dir(rel))
+	} else {
+		tmp, f, err = createRestoreTemp(root, path.Dir(rel), perm)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -1084,6 +1123,15 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 			return 0, err
 		}
 	}
+	// A Windows file's owner, access list, attributes and creation time are
+	// set through a second handle on this same file, never by name. Its access
+	// is private (it was created so) until the kept list goes on, after the
+	// file is in place.
+	wf, err := openWinFile(f, me, pol)
+	if err != nil {
+		return 0, err
+	}
+	defer wf.close()
 	var out io.Writer = f
 	var sum *contentSum
 	if !res.idsSurviveRename(root, path.Dir(rel)) {
@@ -1131,6 +1179,9 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 			return 0, fmt.Errorf("set its time: %w", err)
 		}
 	}
+	if err := wf.setCreation(); err != nil {
+		return 0, fmt.Errorf("set its creation time: %w", err)
+	}
 	// Only what was there before is replaced: a file that appears at the
 	// name while this one downloads is left as it is, even with -overwrite.
 	if err := publish(root, tmp, name, before, overwrite, res); err != nil {
@@ -1140,6 +1191,11 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 	afterPublish()
 	if err := checkPublished(root, name, wfi, sum); err != nil {
 		return written, err
+	}
+	// Last of all: the kept owner and access list, then the attributes, with
+	// read-only after everything else.
+	if err := wf.finish(me, pol, res); err != nil {
+		return written, fmt.Errorf("the file is in place, but %w", err)
 	}
 	return written, nil
 }
@@ -1177,6 +1233,14 @@ func writeInPlace(root *os.Root, name string, before os.FileInfo, entries []chun
 		f.Close()
 		return 0, fmt.Errorf("it has %d names (hard links), so writing into it would change the others too; remove it or restore into an empty folder", n)
 	}
+	// Windows attributes and creation time go on through a second handle on
+	// this file; its owner and access list stay as they are.
+	wf, err := openWinFile(f, me, pol)
+	if err != nil {
+		f.Close()
+		return 0, err
+	}
+	defer wf.close()
 	if err := f.Truncate(0); err != nil {
 		f.Close()
 		return 0, err
@@ -1211,6 +1275,12 @@ func writeInPlace(root *os.Root, name string, before os.FileInfo, entries []chun
 		return written, fmt.Errorf("it was replaced by something else while the restore ran")
 	}
 	res.noteInfo(root, name, now) // the file just checked, not a new lookup
+	if err := wf.setCreation(); err != nil {
+		return written, fmt.Errorf("set its creation time: %w", err)
+	}
+	if err := wf.finish(me, pol, res); err != nil {
+		return written, fmt.Errorf("the file is written, but %w", err)
+	}
 	return written, nil
 }
 
@@ -1234,9 +1304,19 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 		if res.clashes(root, name) {
 			return errSameName
 		}
+		// A read-only file cannot be replaced on Windows. If the replacement
+		// then fails, read-only goes back on.
+		undo, err := clearReadOnly(root, name, before)
+		if err != nil {
+			return fmt.Errorf("could not clear read-only on the file being replaced: %w", err)
+		}
 		if err := root.Rename(tmp, name); err != nil {
+			if uerr := undo(true); uerr != nil {
+				res.ReadOnlyNotRestored = append(res.ReadOnlyNotRestored, filepath.ToSlash(name))
+			}
 			return err
 		}
+		undo(false)
 		res.note(root, name)
 		return nil
 	}

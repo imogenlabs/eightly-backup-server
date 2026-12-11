@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -17,7 +18,7 @@ func TestHashFileDoesNotWaitOnAFifo(t *testing.T) {
 	}
 	root := openTestRoot(t, dir)
 	done := make(chan bool, 1)
-	go func() { _, ok := hashFile(root, "f"); done <- ok }()
+	go func() { _, ok, _ := hashFile(root, "f"); done <- ok }()
 	select {
 	case ok := <-done:
 		if ok {
@@ -25,5 +26,23 @@ func TestHashFileDoesNotWaitOnAFifo(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("hashFile is waiting on a FIFO")
+	}
+}
+
+// A file whose saved mode lets its owner only write (0200) cannot be read
+// back, and is not mistaken for a replaced file.
+func TestUnreadableRestoredFileIsNotReportedAsReplaced(t *testing.T) {
+	if isRoot() {
+		t.Skip("root can read it")
+	}
+	dir := existing(t)
+	withHooks(t, func(a, b os.FileInfo) bool { return false }, nil)
+	root := openTestRoot(t, dir)
+	me := &metaEntry{Path: "f", Kind: kindFile, Mode: u32(0o200)}
+	if _, err := writeRestoredFile(root, "f", oneAbc, abc, me, metaPolicy{perms: true}, true, &RestoreResult{}); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if m := mode(t, filepath.Join(dir, "f")); m.Perm() != 0o200 {
+		t.Fatalf("mode %v, want 0200", m)
 	}
 }

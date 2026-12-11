@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -105,7 +106,16 @@ func checkPublished(root *os.Root, name string, wfi os.FileInfo, sum *contentSum
 	if !now.Mode().IsRegular() || now.Size() != wfi.Size() {
 		return replaced
 	}
-	got, ok := hashFile(root, name)
+	got, ok, denied := hashFile(root, name)
+	if denied {
+		// A saved mode with no owner read (0200) leaves nothing to read back
+		// with. The file is then known by what the name says about it: a
+		// regular file of the size and mode that was written.
+		if now.Mode() != wfi.Mode() {
+			return replaced
+		}
+		return nil
+	}
 	if !ok {
 		return replaced
 	}
@@ -117,19 +127,20 @@ func checkPublished(root *os.Root, name string, wfi os.FileInfo, sum *contentSum
 
 // hashFile reads the regular file at name and returns its SHA-256. It is opened
 // without waiting (a FIFO swapped in would block a plain open) and never
-// through a link; anything that is not a regular file gives false.
-func hashFile(root *os.Root, name string) ([]byte, bool) {
+// through a link; anything that is not a regular file gives ok false. denied
+// is true when the file may not be read by this user.
+func hashFile(root *os.Root, name string) (sum []byte, ok, denied bool) {
 	f, err := root.OpenFile(filepath.Clean(name), os.O_RDONLY|noFollow, 0)
 	if err != nil {
-		return nil, false
+		return nil, false, errors.Is(err, fs.ErrPermission)
 	}
 	defer f.Close()
 	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
-		return nil, false
+		return nil, false, false
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil && !errors.Is(err, io.EOF) {
-		return nil, false
+		return nil, false, false
 	}
-	return h.Sum(nil), true
+	return h.Sum(nil), true, false
 }

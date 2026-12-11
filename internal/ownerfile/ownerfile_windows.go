@@ -72,6 +72,24 @@ func Check(path string) error {
 	if err != nil {
 		return fmt.Errorf("read access list of %s: %w", path, err)
 	}
+	return checkDescriptor(sd, sid, path)
+}
+
+// CheckHandle is Check for a file that is already open, read through its
+// handle: the same test, on the file the handle is open on.
+func CheckHandle(h windows.Handle, name string) error {
+	sid, err := currentUser()
+	if err != nil {
+		return err
+	}
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("read access list of %s: %w", name, err)
+	}
+	return checkDescriptor(sd, sid, name)
+}
+
+func checkDescriptor(sd *windows.SECURITY_DESCRIPTOR, sid *windows.SID, path string) error {
 	control, _, err := sd.Control()
 	if err != nil {
 		return err
