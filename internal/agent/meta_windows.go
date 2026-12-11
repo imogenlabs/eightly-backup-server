@@ -48,3 +48,23 @@ func linkUnsupported(err error) bool {
 }
 
 func setLinkTime(*os.Root, string, time.Time) error { return nil }
+
+// fileIdentity names the open file: its volume and file index, and how many
+// names it has. ok is false when the volume gives no stable file index.
+func fileIdentity(f *os.File) (id fileID, links uint64, ok bool) {
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(syscall.Handle(f.Fd()), &info); err != nil {
+		return fileID{}, 0, false
+	}
+	idx := uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow)
+	if idx == 0 {
+		return fileID{}, 0, false
+	}
+	return fileID{dev: uint64(info.VolumeSerialNumber), ino: idx}, uint64(info.NumberOfLinks), true
+}
+
+// crossDevice reports a hard link refused because the two names are on
+// different volumes (ERROR_NOT_SAME_DEVICE).
+func crossDevice(err error) bool {
+	return errors.Is(err, syscall.Errno(17)) || errors.Is(err, syscall.EXDEV)
+}

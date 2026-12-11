@@ -244,6 +244,7 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 	if rec.conflict != nil {
 		return nil, rec.conflict
 	}
+	rec.settleHardLinks()
 	parts, err := encodeMetaWith(metaHeader{OS: runtime.GOOS, NoAttrs: rec.noAttrs}, rec.entries)
 	if err != nil {
 		return nil, err
@@ -525,21 +526,19 @@ func backupOpenFile(c *client, sessionID string, fh *os.File, rel string, rec *m
 	if rec != nil {
 		rec.unreadAttrs += dropped
 	}
-	if err := backupStream(c, sessionID, fh, rel, result, logf); err != nil {
+	entries, err := backupStreamIndex(c, sessionID, fh, rel, result, logf)
+	if err != nil {
 		return err
+	}
+	if id, links, ok := fileIdentity(fh); ok {
+		rec.noteHardLink(rel, id, links, entries)
 	}
 	rec.add(e)
 	return nil
 }
 
-// backupStream chunks one file's contents from r and uploads what the server
-// lacks, then its index under rel.
-func backupStream(c *client, sessionID string, f io.Reader, rel string, result *BackupResult, logf func(string, ...interface{})) error {
-	_, err := backupStreamIndex(c, sessionID, f, rel, result, logf)
-	return err
-}
-
-// backupStreamIndex is backupStream that also returns the file's chunk list.
+// backupStreamIndex chunks one file's contents from r and uploads what the
+// server lacks, then its index under rel. It returns the file's chunk list.
 func backupStreamIndex(c *client, sessionID string, f io.Reader, rel string, result *BackupResult, logf func(string, ...interface{})) ([]chunkfmt.DynamicEntry, error) {
 	var entries []chunkfmt.DynamicEntry
 	var end uint64
