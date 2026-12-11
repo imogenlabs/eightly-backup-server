@@ -51,7 +51,8 @@ type RestoreResult struct {
 	// the first (a case-insensitive folder) is caught instead of replacing it.
 	published map[string]map[string][]publishedItem // folder -> folded name
 	// groups maps a hard-linked file's first name to its other names.
-	groups map[string][]string
+	groups     map[string][]string
+	followerOf map[string]string // a later name -> the first name of its file
 	// sameAsLeader says whether every other name of a hard-linked file has the
 	// leader's index (set by Restore).
 	sameAsLeader func(lead string, leadIdx []chunkfmt.DynamicEntry) (bool, error)
@@ -336,7 +337,7 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		}
 		return data, nil
 	}
-	result.groups = plan.groups
+	result.groups, result.followerOf = plan.groups, plan.leaderOf
 	// Each file's own index is read once. Names that are hard links of another
 	// are restored after their first name, once it is in place.
 	getIndex := func(f restoreFile) ([]chunkfmt.DynamicEntry, error) {
@@ -1029,6 +1030,10 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 	if err := f.Sync(); err != nil {
 		return 0, err
 	}
+	wfi, err := f.Stat() // the file as written: what the name must be afterwards
+	if err != nil {
+		return 0, err
+	}
 	if err := f.Close(); err != nil {
 		return 0, err
 	}
@@ -1046,6 +1051,9 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 		return 0, err
 	}
 	done = true
+	if now, lerr := root.Lstat(name); lerr != nil || !os.SameFile(now, wfi) {
+		return written, fmt.Errorf("it was replaced by something else while the restore ran")
+	}
 	return written, nil
 }
 
@@ -1107,6 +1115,9 @@ func writeInPlace(root *os.Root, name string, before os.FileInfo, entries []chun
 		if err := root.Chtimes(name, t, t); err != nil {
 			return written, fmt.Errorf("set its time: %w", err)
 		}
+	}
+	if now, lerr := root.Lstat(name); lerr != nil || !os.SameFile(now, fi) {
+		return written, fmt.Errorf("it was replaced by something else while the restore ran")
 	}
 	res.note(root, name)
 	return written, nil

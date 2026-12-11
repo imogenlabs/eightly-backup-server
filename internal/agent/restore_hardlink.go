@@ -119,12 +119,12 @@ func (r *RestoreResult) othersAreFollowers(root *os.Root, name string, fi os.Fil
 		return entry{dir, filepath.Base(p)}, true
 	}
 	same := func(a, b entry) bool { return a.base == b.base && os.SameFile(a.dir, b.dir) }
-	seen := []entry{}
-	if lead, ok := entryOf(name); ok {
-		seen = append(seen, lead)
-	} else {
+	seen := map[string][]entry{} // by name, so a large group is not compared pairwise
+	lead, ok := entryOf(name)
+	if !ok {
 		return false
 	}
+	seen[lead.base] = append(seen[lead.base], lead)
 	count := uint64(0)
 	for _, other := range r.groups[filepath.ToSlash(name)] {
 		p := filepath.FromSlash(other)
@@ -136,12 +136,12 @@ func (r *RestoreResult) othersAreFollowers(root *os.Root, name string, fi os.Fil
 		if !ok {
 			return false
 		}
-		for _, s := range seen {
+		for _, s := range seen[en.base] {
 			if same(s, en) {
 				return false // two names reach one entry: they cannot be told apart
 			}
 		}
-		seen = append(seen, en)
+		seen[en.base] = append(seen[en.base], en)
 		count++
 	}
 	return count > 0 && count == links-1
@@ -153,17 +153,26 @@ func (r *RestoreResult) othersAreFollowers(root *os.Root, name string, fi os.Fil
 // first name is then put in place as a new file, and the other names are
 // restored from their own indexes.
 func (r *RestoreResult) inPlaceUnsafe(root *os.Root, rel, name string, entries []chunkfmt.DynamicEntry) bool {
-	if len(r.groups[rel]) == 0 {
+	_, follower := r.followerOf[rel]
+	if len(r.groups[rel]) == 0 && !follower {
 		return false
 	}
 	f, err := root.Open(name)
 	if err != nil {
-		return false // writeInPlace reports it
+		return true // cannot tell how many names it has: a new file is the safe way
 	}
 	n, err := linkCount(f)
 	f.Close()
-	if err != nil || n <= 1 {
+	if err != nil {
+		return true
+	}
+	if n <= 1 {
 		return false
+	}
+	if follower {
+		// A name restored on its own (its index differs, or it could not be
+		// linked) must not be written through a file that has other names.
+		return true
 	}
 	if r.sameAsLeader == nil {
 		return true

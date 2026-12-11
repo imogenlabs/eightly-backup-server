@@ -131,7 +131,7 @@ With `-overwrite`, each file is downloaded in full first and then put in place i
 
 Without `-overwrite`, a restore adds each file with a hard link, which never replaces anything. A file system without hard links (FAT and exFAT drives, some network shares) is refused; restore into an empty folder there with `-overwrite`.
 
-Names that were hard links in the backup are linked to the first name the restore wrote, never to a file that was already in `-dest`. If the folder cannot hold the link (a file system without hard links, or the two names land on different file systems), each such name is restored as a separate file and the agent says how many. With `-overwrite`, names already linked to the first name are left as they are, and others are replaced by a link in one step.
+Names that were hard links in the backup are linked to the first name the restore wrote, never to a file that was already in `-dest`. If the folder cannot hold the link (a file system without hard links, or the two names land on different file systems), each such name is restored as a separate file and the agent says how many. With `-overwrite`, names already linked to the first name are left as they are, and others are replaced by a link in one step. A folder restored with links cannot later be restored in place, with `-ignore-permissions`, from a backup that holds those names as separate files that are not marked as links: the restore stops rather than write through the shared file. Restore into a new folder, or remove those names first.
 
 A restore never writes or changes anything outside `-dest`, even if a backup were tampered with or a link inside `-dest` points elsewhere.
 

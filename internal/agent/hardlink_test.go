@@ -677,3 +677,53 @@ func TestLongHardLinkChainIsResolvedOnce(t *testing.T) {
 		t.Fatal("chain not resolved to the first name")
 	}
 }
+
+// Names a, b, c linked, backup holds three different contents with b and c
+// marked as links of a: each name ends with its own contents.
+func TestTwoDifferingFollowersOfAnExistingGroup(t *testing.T) {
+	dest := t.TempDir()
+	os.WriteFile(filepath.Join(dest, "a"), []byte("old"), 0o600)
+	if err := os.Link(filepath.Join(dest, "a"), filepath.Join(dest, "b")); err != nil {
+		t.Skip("hard links not available")
+	}
+	os.Link(filepath.Join(dest, "a"), filepath.Join(dest, "c"))
+	k := func(p, h string) metaEntry { return metaEntry{Path: p, Kind: kindFile, Hard: h} }
+	b := metaBackup{files: map[string]string{"a": "first", "b": "second", "c": "third"}, meta: []metaEntry{k("a", ""), k("b", "a"), k("c", "a")}}
+	cfg := newRestoreTest(t, b.server(t))
+	cfg.Overwrite, cfg.IgnorePermissions = true, true
+	if _, err := Restore(cfg, "2026-01-01T00:00:00Z", dest, nil); err != nil {
+		t.Fatal(err)
+	}
+	for n, want := range map[string]string{"a": "first", "b": "second", "c": "third"} {
+		if got, _ := os.ReadFile(filepath.Join(dest, n)); string(got) != want {
+			t.Fatalf("%s = %q, want %q", n, got, want)
+		}
+	}
+}
+
+// A first name this user cannot read still gets the follower check: the
+// follower is not written with the leader's contents.
+func TestUnreadableFirstNameStillChecksFollowers(t *testing.T) {
+	if runtime.GOOS == "windows" || isRoot() {
+		t.Skip("needs a file this user cannot read")
+	}
+	dest := t.TempDir()
+	os.WriteFile(filepath.Join(dest, "a"), []byte("old"), 0o200)
+	if err := os.Link(filepath.Join(dest, "a"), filepath.Join(dest, "b")); err != nil {
+		t.Skip("hard links not available")
+	}
+	k := func(p, h string) metaEntry { return metaEntry{Path: p, Kind: kindFile, Hard: h} }
+	b := metaBackup{files: map[string]string{"a": "first", "b": "second"}, meta: []metaEntry{k("a", ""), k("b", "a")}}
+	cfg := newRestoreTest(t, b.server(t))
+	cfg.Overwrite, cfg.IgnorePermissions = true, true
+	if _, err := Restore(cfg, "2026-01-01T00:00:00Z", dest, nil); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(filepath.Join(dest, "b"), 0o600)
+	os.Chmod(filepath.Join(dest, "a"), 0o600)
+	for n, want := range map[string]string{"a": "first", "b": "second"} {
+		if got, _ := os.ReadFile(filepath.Join(dest, n)); string(got) != want {
+			t.Fatalf("%s = %q, want %q", n, got, want)
+		}
+	}
+}
