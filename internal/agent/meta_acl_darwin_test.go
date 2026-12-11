@@ -249,3 +249,26 @@ func TestMacACLNamingADeletedAccountIsStillApplied(t *testing.T) {
 		t.Fatalf("the entry was not kept: %v", g)
 	}
 }
+
+// -ignore-permissions leaves modes alone, not access lists: a new file whose
+// backup had none loses the list it inherited, and one written in place keeps
+// its own.
+func TestMacACLEmptyListIsClearedEvenWhenPermissionsAreIgnored(t *testing.T) {
+	dir := t.TempDir()
+	chmodACL(t, dir, "everyone allow read,write,file_inherit")
+	p := filepath.Join(dir, "f")
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if lsACL(t, p) == "" {
+		t.Skip("the folder's list was not inherited here")
+	}
+	if _, _, err := applyMeta(f, metaEntry{Path: "f", Kind: kindFile, ACL: strp("")}, metaPolicy{macACLs: true}, &RestoreResult{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := lsACL(t, p); got != "" {
+		t.Fatalf("the inherited list stayed: %q", got)
+	}
+}

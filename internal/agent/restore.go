@@ -243,6 +243,9 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	result := &RestoreResult{HasMetadata: meta != nil, Verified: verified}
 	// Reported whether the restore finishes or stops part-way.
 	defer func() {
+		if len(result.ACLsLeftOff) > 0 {
+			logf("%d saved access lists could not be read back on this Mac and were left off, so these items are more open than they were: %s", len(result.ACLsLeftOff), strings.Join(result.ACLsLeftOff, ", "))
+		}
 		if len(result.leftTemps) > 0 {
 			logf("these temporary names could not be removed after their files were restored; each is a second name for the file beside it, safe to delete: %s", strings.Join(result.leftTemps, ", "))
 		}
@@ -411,9 +414,6 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	if result.SkippedAttrs > 0 {
 		logf("%d extended attributes could not be restored: this file system or user cannot set them", result.SkippedAttrs)
 	}
-	if len(result.ACLsLeftOff) > 0 {
-		logf("%d saved access lists could not be read back on this Mac and were left off, so these items are more open than they were: %s", len(result.ACLsLeftOff), strings.Join(result.ACLsLeftOff, ", "))
-	}
 	if result.WithheldAttrs > 0 {
 		logf("%d extended attributes were left off (access lists and system attributes need -keyfile and root, and a backup from the same kind of system; security labels belong to this system; or an -ignore flag)", result.WithheldAttrs)
 	}
@@ -454,6 +454,7 @@ type metaPolicy struct {
 	xattrs  bool // ordinary extended attributes (user.* on Linux)
 	system  bool // file capabilities (security.capability)
 	macACLs bool // macOS access lists, from a macOS backup restored on a Mac
+	keepACL bool // a file written in place keeps the access list it has
 }
 
 // newMetaPolicy applies owners, setuid/setgid, access lists and system
@@ -593,21 +594,23 @@ func applyMeta(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (os.
 	if err != nil {
 		return 0, false, err
 	}
-	if pol.perms && e.Mode != nil {
-		// A macOS item whose list was read but not applied (or had none) loses
-		// any list it took from its folder, so it is no more open than it was.
-		if runtime.GOOS == "darwin" && e.ACL != nil && !macApplied {
-			if err := clearACL(f); err != nil {
-				// With lists withheld (-ignore-acls among the reasons) a
-				// library that will not load must not stop the restore:
-				// that flag is the way out. Counted, not hidden.
-				if !pol.macACLs && errors.Is(err, errACLUnavailable) {
-					res.SkippedAttrs++
-				} else {
-					return 0, false, fmt.Errorf("remove an inherited access list: %w", err)
-				}
+	// A macOS item whose list was read but not applied (or had none) loses any
+	// list it took from its folder, so it is no more open than it was. This
+	// does not depend on -ignore-permissions: that flag leaves modes alone, not
+	// access lists.
+	if runtime.GOOS == "darwin" && e.ACL != nil && !macApplied && !pol.keepACL {
+		if err := clearACL(f); err != nil {
+			// With lists withheld (-ignore-acls among the reasons) a library
+			// that will not load must not stop the restore: that flag is the
+			// way out. Counted, not hidden.
+			if !pol.macACLs && errors.Is(err, errACLUnavailable) {
+				res.SkippedAttrs++
+			} else {
+				return 0, false, fmt.Errorf("remove an inherited access list: %w", err)
 			}
 		}
+	}
+	if pol.perms && e.Mode != nil {
 		// An item given the backup's own permissions gets exactly those: any
 		// access list it inherited from the folder it was made in is removed,
 		// or setting the group bits below would open its entries.
@@ -636,8 +639,8 @@ func applyMeta(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (os.
 // out); one that names a user or group missing on this Mac is left off, counted
 // and reported by path, because a restore onto a new Mac must not stop for it.
 func applyMacACL(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (bool, error) {
-	if e.ACL == nil {
-		return false, nil // not read: nothing to put back, nothing to clear
+	if e.ACL == nil || pol.keepACL {
+		return false, nil // not read, or kept as it is: nothing to put back
 	}
 	if runtime.GOOS != "darwin" || !pol.macACLs {
 		if *e.ACL != "" {
@@ -1067,7 +1070,7 @@ func writeInPlace(root *os.Root, name string, before os.FileInfo, entries []chun
 	if me != nil {
 		// The file keeps the access list it has: a macOS list is never put
 		// on a file written in place.
-		pol.macACLs = false
+		pol.keepACL = true
 		if _, _, err := applyMeta(f, *me, pol, res); err != nil {
 			f.Close()
 			return 0, err
