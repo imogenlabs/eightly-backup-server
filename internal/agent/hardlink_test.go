@@ -772,3 +772,24 @@ func TestUnreadableSingleNameFirstNameStaysInPlace(t *testing.T) {
 		t.Fatalf("a was replaced or changed mode: %v", after.Mode())
 	}
 }
+
+// A name linked to the first name after the restore started is not counted as
+// part of the group, so the shared write is refused.
+func TestNameLinkedAfterTheStartIsNotCounted(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "lead"), []byte("x"), 0o600)
+	if err := os.Link(filepath.Join(dir, "lead"), filepath.Join(dir, "late")); err != nil {
+		t.Skip("hard links not available")
+	}
+	root := openTestRoot(t, dir)
+	fi, _ := root.Lstat("lead")
+	res := &RestoreResult{groups: map[string][]string{"lead": {"late"}}, before: map[string]os.FileInfo{}}
+	if res.othersAreFollowers(root, "lead", fi, 2) {
+		t.Fatal("a name that was not there at the start was counted")
+	}
+	late, _ := root.Lstat("late")
+	res.before["late"] = late
+	if !res.othersAreFollowers(root, "lead", fi, 2) {
+		t.Fatal("a name that was there at the start was refused")
+	}
+}

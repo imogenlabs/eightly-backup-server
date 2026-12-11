@@ -127,6 +127,11 @@ func (r *RestoreResult) othersAreFollowers(root *os.Root, name string, fi os.Fil
 	seen[lead.base] = append(seen[lead.base], lead)
 	count := uint64(0)
 	for _, other := range r.groups[filepath.ToSlash(name)] {
+		// Only a name that was there when the restore started counts: one linked
+		// in meanwhile is not part of what was checked.
+		if r.before != nil && r.before[other] == nil {
+			continue
+		}
 		p := filepath.FromSlash(other)
 		ofi, err := root.Lstat(p)
 		if err != nil || !os.SameFile(ofi, fi) {

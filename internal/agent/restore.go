@@ -55,7 +55,8 @@ type RestoreResult struct {
 	published map[string]map[string][]publishedItem // folder -> folded name
 	// groups maps a hard-linked file's first name to its other names.
 	groups     map[string][]string
-	followerOf map[string]string // a later name -> the first name of its file
+	followerOf map[string]string      // a later name -> the first name of its file
+	before     map[string]os.FileInfo // what each name held when the restore started
 	// sameAsLeader says whether every other name of a hard-linked file has the
 	// leader's index (set by Restore).
 	sameAsLeader func(lead string, leadIdx []chunkfmt.DynamicEntry) (bool, error)
@@ -351,7 +352,7 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		}
 		return data, nil
 	}
-	result.groups, result.followerOf = plan.groups, plan.leaderOf
+	result.groups, result.followerOf, result.before = plan.groups, plan.leaderOf, plan.before
 	// Each file's own index is read once. Names that are hard links of another
 	// are restored after their first name, once it is in place.
 	getIndex := func(f restoreFile) ([]chunkfmt.DynamicEntry, error) {
