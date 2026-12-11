@@ -151,17 +151,13 @@ func writeKeyFile(path string, key []byte) error {
 		return err
 	}
 	tmp := path + ".tmp." + hex.EncodeToString(b[:])
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	// Owner-only from the moment it exists: mode 0600 is all Windows would
+	// otherwise get, and there it means nothing.
+	f, err := ownerfile.CreateNew(tmp)
 	if err != nil {
 		return fmt.Errorf("write master key: %w", err)
 	}
 	defer os.Remove(tmp)
-	// Owner-only before the key is written into it: mode 0600 is all Windows
-	// would otherwise get, and there it means nothing.
-	if err := ownerfile.Restrict(f); err != nil {
-		f.Close()
-		return fmt.Errorf("write master key: %w", err)
-	}
 	if _, err := f.Write(key); err != nil {
 		f.Close()
 		return fmt.Errorf("write master key: %w", err)
