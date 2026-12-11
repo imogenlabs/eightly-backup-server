@@ -46,6 +46,9 @@ type RestoreResult struct {
 	WinAttrs    int `json:"win_attrs,omitempty"`
 	WinPerms    int `json:"win_perms,omitempty"`
 	WinWithheld int `json:"win_withheld,omitempty"`
+	// ReadOnlyNotRestored lists files whose read-only attribute was cleared
+	// for a replacement that then failed, and could not be set again.
+	ReadOnlyNotRestored []string `json:"read_only_not_restored,omitempty"`
 	// HardLinks counts names restored as hard links of another name; Unlinked
 	// those that had to be separate files because the file system could not
 	// link them.
@@ -268,6 +271,9 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	defer func() {
 		if len(result.ACLsLeftOff) > 0 {
 			logf("%d saved access lists could not be read back on this Mac and were left off, so these items are more open than they were: %s", len(result.ACLsLeftOff), strings.Join(result.ACLsLeftOff, ", "))
+		}
+		if len(result.ReadOnlyNotRestored) > 0 {
+			logf("the replacement failed and read-only could not be put back on: %s", strings.Join(result.ReadOnlyNotRestored, ", "))
 		}
 		if len(result.leftTemps) > 0 {
 			logf("these temporary names could not be removed after their files were restored; each is a second name for the file beside it, safe to delete: %s", strings.Join(result.leftTemps, ", "))
@@ -1087,7 +1093,18 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 		// replaces (the umask can only close it further).
 		perm = before.Mode().Perm()
 	}
-	tmp, f, err := createRestoreTemp(root, path.Dir(rel), perm)
+	var (
+		tmp string
+		f   *os.File
+		err error
+	)
+	if winReplaces(me, pol) {
+		// A saved owner and access list will go on this file: it is created
+		// owner-only, so nothing is readable meanwhile.
+		tmp, f, err = createRestoreTempPrivate(root, path.Dir(rel))
+	} else {
+		tmp, f, err = createRestoreTemp(root, path.Dir(rel), perm)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -1107,15 +1124,13 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 	}
 	// A Windows file's owner, access list, attributes and creation time are
 	// set through a second handle on this same file, never by name. Its access
-	// is private until the kept list goes on, after the file is in place.
+	// is private (it was created so) until the kept list goes on, after the
+	// file is in place.
 	wf, err := openWinFile(f, me, pol)
 	if err != nil {
 		return 0, err
 	}
 	defer wf.close()
-	if err := wf.lock(); err != nil {
-		return 0, err
-	}
 	written, err := writeChunks(f, entries, fetch)
 	if err != nil {
 		return 0, err
@@ -1288,7 +1303,9 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 			return fmt.Errorf("could not clear read-only on the file being replaced: %w", err)
 		}
 		if err := root.Rename(tmp, name); err != nil {
-			undo(true)
+			if uerr := undo(true); uerr != nil {
+				res.ReadOnlyNotRestored = append(res.ReadOnlyNotRestored, filepath.ToSlash(name))
+			}
 			return err
 		}
 		undo(false)

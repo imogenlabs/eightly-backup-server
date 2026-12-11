@@ -154,31 +154,6 @@ func (w *winFile) close() {
 	}
 }
 
-// lock makes the file private to this account until its kept access list goes
-// on, so its contents are never more open than the original's.
-func (w *winFile) lock() error {
-	if w == nil || !w.sd {
-		return nil
-	}
-	u, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return fmt.Errorf("read this account's identity: %w", err)
-	}
-	d, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + u.User.Sid.String() + ")")
-	if err != nil {
-		return err
-	}
-	acl, _, err := d.DACL()
-	if err != nil {
-		return err
-	}
-	if err := windows.SetSecurityInfo(w.h, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
-		return fmt.Errorf("make it private while it is written: %w", err)
-	}
-	return nil
-}
-
 type fileBasicInfo struct {
 	Creation, Access, Write, Change int64
 	Attrs                           uint32
@@ -276,8 +251,8 @@ func (w *winFile) applySD(b []byte) error {
 // restore checked (never a link's target), reads the attribute from the open
 // handle, and refuses a file with other names, whose other names would change
 // too. The returned function puts read-only back when the replacement fails.
-func clearReadOnly(root *os.Root, name string, before os.FileInfo) (func(bool), error) {
-	nothing := func(bool) {}
+func clearReadOnly(root *os.Root, name string, before os.FileInfo) (func(bool) error, error) {
+	nothing := func(bool) error { return nil }
 	if before.Mode()&os.ModeSymlink != 0 {
 		return nothing, nil // a link is replaced as it is; its target is not touched
 	}
@@ -303,29 +278,24 @@ func clearReadOnly(root *os.Root, name string, before os.FileInfo) (func(bool), 
 	if err != nil {
 		return nothing, err
 	}
-	defer windows.CloseHandle(h)
-	if err := setAttrsOn(h, info.FileAttributes&^faReadOnly); err != nil {
+	if err := setAttrsOnFn(h, info.FileAttributes&^faReadOnly); err != nil {
+		windows.CloseHandle(h)
 		return nothing, err
 	}
-	return func(failed bool) {
+	// The handle stays open through the replacement, so putting read-only
+	// back reaches the very file that was changed, never what the name holds
+	// by then. It shares delete, so the rename is not blocked.
+	return func(failed bool) error {
+		defer windows.CloseHandle(h)
 		if !failed {
-			return
+			return nil
 		}
-		// Put read-only back on the same file, if it is still at the name.
-		g, err := root.Open(name)
-		if err != nil {
-			return
-		}
-		defer g.Close()
-		if st, err := g.Stat(); err != nil || !os.SameFile(before, st) {
-			return
-		}
-		if h, err := reopen(g, windows.FILE_READ_ATTRIBUTES|windows.FILE_WRITE_ATTRIBUTES); err == nil {
-			setAttrsOn(h, info.FileAttributes)
-			windows.CloseHandle(h)
-		}
+		return setAttrsOnFn(h, info.FileAttributes)
 	}, nil
 }
+
+// setAttrsOnFn is a seam so a test can make putting read-only back fail.
+var setAttrsOnFn = setAttrsOn
 
 // setAttrsOn sets a file's attributes through a handle, keeping only the bits
 // a restore may set; none left means normal.

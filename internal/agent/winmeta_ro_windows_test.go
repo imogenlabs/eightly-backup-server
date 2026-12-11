@@ -78,7 +78,9 @@ func TestClearReadOnlyCanBePutBack(t *testing.T) {
 	if fileAttrs(t, p)&faReadOnly != 0 {
 		t.Fatal("not cleared")
 	}
-	undo(true)
+	if err := undo(true); err != nil {
+		t.Fatal(err)
+	}
 	if fileAttrs(t, p)&faReadOnly == 0 {
 		t.Fatal("read-only was not put back")
 	}
@@ -102,5 +104,47 @@ func TestClearReadOnlyNeverFollowsALink(t *testing.T) {
 	}
 	if fileAttrs(t, target)&faReadOnly == 0 {
 		t.Fatal("the link's target lost read-only")
+	}
+}
+
+// Review: the handle is kept through the replacement; when the replacement
+// fails read-only goes back on, and when it cannot be put back the result
+// says which file.
+func TestFailedReplacementPutsReadOnlyBackOrReportsIt(t *testing.T) {
+	for _, breakIt := range []bool{false, true} {
+		dir := t.TempDir()
+		p, _ := roFile(t, dir, "f")
+		setAttrs(t, p, windows.FILE_ATTRIBUTE_READONLY)
+		t.Cleanup(func() { clearAttrs(p) })
+		before, _ := os.Lstat(p)
+		root, _ := os.OpenRoot(dir)
+		defer root.Close()
+		if breakIt {
+			saved := setAttrsOnFn
+			calls := 0
+			setAttrsOnFn = func(h windows.Handle, fa uint32) error {
+				calls++
+				if calls > 1 { // the first call clears; the put-back fails
+					return os.ErrPermission
+				}
+				return saved(h, fa)
+			}
+			t.Cleanup(func() { setAttrsOnFn = saved })
+		}
+		res := &RestoreResult{}
+		// The temporary file is missing, so the rename after the clear fails.
+		err := publish(root, ".ebs-restore-missing", "f", before, true, res)
+		if err == nil {
+			t.Fatal("the replacement should have failed")
+		}
+		if breakIt {
+			if len(res.ReadOnlyNotRestored) != 1 || res.ReadOnlyNotRestored[0] != "f" {
+				t.Fatalf("not reported: %+v", res.ReadOnlyNotRestored)
+			}
+		} else {
+			if len(res.ReadOnlyNotRestored) != 0 || fileAttrs(t, p)&faReadOnly == 0 {
+				t.Fatalf("read-only not back (reported %v)", res.ReadOnlyNotRestored)
+			}
+		}
 	}
 }
