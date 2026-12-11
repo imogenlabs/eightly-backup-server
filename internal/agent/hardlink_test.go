@@ -727,3 +727,48 @@ func TestUnreadableFirstNameStillChecksFollowers(t *testing.T) {
 		}
 	}
 }
+
+// A first name put in place as a new file (because a linked name has other
+// contents) is no more open than the file it replaces.
+func TestReplacedFirstNameKeepsItsClosedMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permissions")
+	}
+	dest := t.TempDir()
+	os.WriteFile(filepath.Join(dest, "a"), []byte("old"), 0o600)
+	if err := os.Link(filepath.Join(dest, "a"), filepath.Join(dest, "b")); err != nil {
+		t.Skip("hard links not available")
+	}
+	k := func(p, h string) metaEntry { return metaEntry{Path: p, Kind: kindFile, Hard: h} }
+	b := metaBackup{files: map[string]string{"a": "first", "b": "second"}, meta: []metaEntry{k("a", ""), k("b", "a")}}
+	cfg := newRestoreTest(t, b.server(t))
+	cfg.Overwrite, cfg.IgnorePermissions = true, true
+	if _, err := Restore(cfg, "2026-01-01T00:00:00Z", dest, nil); err != nil {
+		t.Fatal(err)
+	}
+	if m := mode(t, filepath.Join(dest, "a")); m&0o077 != 0 {
+		t.Fatalf("a is now %v, more open than the 0600 file it replaced", m)
+	}
+}
+
+// A grouped first name with one name and a mode that refuses reading is still
+// written in place, so it keeps its mode.
+func TestUnreadableSingleNameFirstNameStaysInPlace(t *testing.T) {
+	if runtime.GOOS == "windows" || isRoot() {
+		t.Skip("needs a file this user cannot read")
+	}
+	dest := t.TempDir()
+	os.WriteFile(filepath.Join(dest, "a"), []byte("old"), 0o200)
+	before, _ := os.Stat(filepath.Join(dest, "a"))
+	k := func(p, h string) metaEntry { return metaEntry{Path: p, Kind: kindFile, Hard: h} }
+	b := metaBackup{files: map[string]string{"a": "first", "b": "first"}, meta: []metaEntry{k("a", ""), k("b", "a")}}
+	cfg := newRestoreTest(t, b.server(t))
+	cfg.Overwrite, cfg.IgnorePermissions = true, true
+	if _, err := Restore(cfg, "2026-01-01T00:00:00Z", dest, nil); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.Stat(filepath.Join(dest, "a"))
+	if !os.SameFile(before, after) || after.Mode().Perm() != 0o200 {
+		t.Fatalf("a was replaced or changed mode: %v", after.Mode())
+	}
+}

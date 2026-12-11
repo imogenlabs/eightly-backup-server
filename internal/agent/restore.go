@@ -74,6 +74,11 @@ func (r *RestoreResult) note(root *os.Root, name string) {
 	if err != nil {
 		return
 	}
+	r.noteInfo(root, name, fi)
+}
+
+// noteInfo records fi as what this restore put at name.
+func (r *RestoreResult) noteInfo(root *os.Root, name string, fi os.FileInfo) {
 	if r.published == nil {
 		r.published = map[string]map[string][]publishedItem{}
 	}
@@ -367,19 +372,22 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	}
 	// Before a leader is written into an existing file with several names,
 	// every follower's index must be known to match (see inPlaceUnsafe).
+	byRel := make(map[string]restoreFile, len(files))
+	for _, f := range files {
+		byRel[f.rel] = f
+	}
 	result.sameAsLeader = func(lead string, leadIdx []chunkfmt.DynamicEntry) (bool, error) {
 		for _, name := range plan.groups[lead] {
-			for _, f := range files {
-				if f.rel != name {
-					continue
-				}
-				idx, err := getIndex(f)
-				if err != nil {
-					return false, err
-				}
-				if !sameChunks(idx, leadIdx) {
-					return false, nil
-				}
+			f, ok := byRel[name]
+			if !ok {
+				continue
+			}
+			idx, err := getIndex(f)
+			if err != nil {
+				return false, err
+			}
+			if !sameChunks(idx, leadIdx) {
+				return false, nil
 			}
 		}
 		return true, nil
@@ -1040,12 +1048,21 @@ func writeRestoredFile(root *os.Root, rel string, entries []chunkfmt.DynamicEntr
 func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error), me *metaEntry, pol metaPolicy, overwrite bool, res *RestoreResult) (int64, error) {
 	name := filepath.FromSlash(rel)
 	kept := me != nil && me.Mode != nil && pol.perms
-	if overwrite && !kept && before != nil && before.Mode().IsRegular() && !res.inPlaceUnsafe(root, rel, name, entries) {
-		return writeInPlace(root, name, before, entries, fetch, me, pol, res)
-	}
 	perm := os.FileMode(0o666) // as os.Create: umask and default ACLs apply
 	if kept {
 		perm = 0o600
+	}
+	if overwrite && !kept && before != nil && before.Mode().IsRegular() {
+		unsafe, err := res.inPlaceUnsafe(root, rel, name, entries)
+		if err != nil {
+			return 0, err
+		}
+		if !unsafe {
+			return writeInPlace(root, name, before, entries, fetch, me, pol, res)
+		}
+		// Put in place as a new file that is no more open than the one it
+		// replaces (the umask can only close it further).
+		perm = before.Mode().Perm()
 	}
 	tmp, f, err := createRestoreTemp(root, path.Dir(rel), perm)
 	if err != nil {
@@ -1180,10 +1197,11 @@ func writeInPlace(root *os.Root, name string, before os.FileInfo, entries []chun
 			return written, fmt.Errorf("set its time: %w", err)
 		}
 	}
-	if now, lerr := root.Lstat(name); lerr != nil || !os.SameFile(now, fi) {
+	now, lerr := root.Lstat(name)
+	if lerr != nil || !os.SameFile(now, fi) {
 		return written, fmt.Errorf("it was replaced by something else while the restore ran")
 	}
-	res.note(root, name)
+	res.noteInfo(root, name, now) // the file just checked, not a new lookup
 	return written, nil
 }
 

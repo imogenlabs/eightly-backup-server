@@ -152,33 +152,40 @@ func (r *RestoreResult) othersAreFollowers(root *os.Root, name string, fi os.Fil
 // writing the first name would change that name's contents under it. The
 // first name is then put in place as a new file, and the other names are
 // restored from their own indexes.
-func (r *RestoreResult) inPlaceUnsafe(root *os.Root, rel, name string, entries []chunkfmt.DynamicEntry) bool {
+func (r *RestoreResult) inPlaceUnsafe(root *os.Root, rel, name string, entries []chunkfmt.DynamicEntry) (bool, error) {
 	_, follower := r.followerOf[rel]
 	if len(r.groups[rel]) == 0 && !follower {
-		return false
+		return false, nil
 	}
 	f, err := root.Open(name)
 	if err != nil {
-		return true // cannot tell how many names it has: a new file is the safe way
+		// Reading is refused for a file such as mode 0200; writeInPlace opens
+		// it for writing, so the link count is read the same way.
+		if f, err = root.OpenFile(name, os.O_WRONLY|noFollow, 0); err != nil {
+			return true, nil // cannot tell how many names it has: a new file is the safe way
+		}
 	}
 	n, err := linkCount(f)
 	f.Close()
 	if err != nil {
-		return true
+		return true, nil
 	}
 	if n <= 1 {
-		return false
+		return false, nil
 	}
 	if follower {
 		// A name restored on its own (its index differs, or it could not be
 		// linked) must not be written through a file that has other names.
-		return true
+		return true, nil
 	}
 	if r.sameAsLeader == nil {
-		return true
+		return true, nil
 	}
 	ok, err := r.sameAsLeader(rel, entries)
-	return err != nil || !ok
+	if err != nil {
+		return false, err // a failed download stops the restore; nothing is replaced on a guess
+	}
+	return !ok, nil
 }
 
 // removeTemp removes a temporary name made for a link. One that cannot be
