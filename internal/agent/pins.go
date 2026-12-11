@@ -57,15 +57,11 @@ func storePin(path, fp string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".pin-*")
+	f, err := ownerfile.CreateTemp(filepath.Dir(path), ".pin-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if err := ownerfile.Restrict(f); err != nil {
-		f.Close()
-		return err
-	}
 	_, writeErr := f.WriteString(fp + "\n")
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return err
