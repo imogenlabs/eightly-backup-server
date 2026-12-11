@@ -4,12 +4,15 @@ package agent
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/ownerfile"
 )
 
 // createPrivateFile creates the file name in the folder parent (a handle from
@@ -64,5 +67,22 @@ func createPrivateFile(parent *os.File, name string) (*os.File, error) {
 		}
 		return nil, &os.PathError{Op: "create", Path: name, Err: err}
 	}
+	// A drive without access lists (FAT, exFAT) takes the file and drops the
+	// list without an error. Look before anything is written; if the list is
+	// not what was asked for, delete the file through its handle and stop.
+	if cerr := ownerOnlyCheck(h, name); cerr != nil {
+		del := struct{ DeleteFile uint32 }{1}
+		windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, (*byte)(unsafe.Pointer(&del)), uint32(unsafe.Sizeof(del)))
+		windows.CloseHandle(h)
+		return nil, fmt.Errorf("%w: %v", errCannotKeepList, cerr)
+	}
 	return os.NewFile(uintptr(h), name), nil
 }
+
+// ownerOnlyCheck is a seam so a test can stand in for a drive that drops
+// access lists.
+var ownerOnlyCheck = func(h windows.Handle, name string) error { return ownerfile.CheckHandle(h, name) }
+
+// errCannotKeepList is what a restore stops with when the destination cannot
+// keep the saved access list.
+var errCannotKeepList = errors.New("the destination drive cannot keep the saved access list (a FAT or exFAT drive, or a share without access lists); restore onto an NTFS drive, or pass -ignore-acls to restore without owners and access lists")

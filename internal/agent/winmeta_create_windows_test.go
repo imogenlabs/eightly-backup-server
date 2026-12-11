@@ -10,6 +10,10 @@ import (
 	"path/filepath"
 	"testing"
 
+	"strings"
+
+	"golang.org/x/sys/windows"
+
 	"github.com/imogenlabs/eightly-backup-server/internal/ownerfile"
 )
 
@@ -111,5 +115,43 @@ func TestPrivateCreateNeverFollowsOrReplacesAnExistingName(t *testing.T) {
 	}
 	if fi, err := os.Lstat(filepath.Join(dir, "junction")); err != nil || fi.Mode()&os.ModeIrregular == 0 && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() == false {
 		t.Logf("junction state: %v %v", fi, err)
+	}
+}
+
+// Review: a drive that drops the list given at creation stops the restore
+// before any data is written, nothing is left behind, and the error names
+// -ignore-acls; with -ignore-acls the same restore goes through.
+func TestRestoreStopsWhereTheDriveDropsTheSavedAccessList(t *testing.T) {
+	saved := ownerOnlyCheck
+	ownerOnlyCheck = func(windows.Handle, string) error { return errors.New("it inherits its folder's access list") }
+	t.Cleanup(func() { ownerOnlyCheck = saved })
+
+	e := metaEntry{Path: "docs/a.txt", Kind: kindFile, SD: tinySDWithOwner(t)}
+	fa := uint32(0)
+	e.FA = &fa
+	s := winBackup(t, map[string]string{e.Path: "secret"}, []metaEntry{{Path: "docs", Kind: kindDir}, e}, machineID())
+	key := signedManifest(t, s.manifest)
+	if !isRoot() {
+		t.Skip("the saved descriptor is applied only at an administrator prompt")
+	}
+	dest := t.TempDir()
+	cfg := newRestoreTest(t, s)
+	cfg.MasterKey = key
+	_, err := Restore(cfg, "2026-01-01T00:00:00Z", dest, nil)
+	if err == nil || !strings.Contains(err.Error(), "-ignore-acls") {
+		t.Fatalf("the restore should stop and name -ignore-acls: %v", err)
+	}
+	es, _ := os.ReadDir(filepath.Join(dest, "docs"))
+	if len(es) != 0 {
+		t.Fatalf("files left behind: %v", es)
+	}
+	// -ignore-acls: no list to keep, so no private creation, and it restores.
+	cfg.IgnoreACLs = true
+	dest2 := t.TempDir()
+	if _, err := Restore(cfg, "2026-01-01T00:00:00Z", dest2, nil); err != nil {
+		t.Fatalf("with -ignore-acls: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dest2, "docs", "a.txt")); string(b) != "secret" {
+		t.Fatalf("contents %q", b)
 	}
 }
