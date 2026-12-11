@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
@@ -39,7 +41,13 @@ func (r *RestoreResult) idsSurviveRename(root *os.Root) bool {
 	}
 	f.Close()
 	defer root.Remove(a)
-	b, g, err := createRestoreTemp(root, ".", 0o600)
+	// The target has a short name and the temporary file a long one, as in a
+	// restore: on FAT and exFAT the file's ID follows its directory entry, and
+	// a name of another length takes another entry.
+	var rnd [3]byte
+	rand.Read(rnd[:])
+	b := ".i" + hex.EncodeToString(rnd[:])
+	g, err := root.OpenFile(b, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return false
 	}
