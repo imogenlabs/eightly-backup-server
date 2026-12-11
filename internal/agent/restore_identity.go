@@ -26,16 +26,24 @@ var publishedSameFile = os.SameFile
 // it to swap the file at that moment.
 var afterPublish = func() {}
 
-// idsSurviveRename reports, once per restore, whether this drive keeps a
-// file's ID through a rename. When it cannot tell, it says no.
-func (r *RestoreResult) idsSurviveRename(root *os.Root) bool {
-	if r.idsKnown {
-		return r.idsStable
+// idsSurviveRename reports, once per folder, whether files in dir (a path in
+// the restore folder, "." for its top) keep their ID through a rename. When it
+// cannot tell, it says no.
+func (r *RestoreResult) idsSurviveRename(root *os.Root, dir string) bool {
+	if v, ok := r.idsByDir[dir]; ok {
+		return v
 	}
-	r.idsKnown = true
+	if r.idsByDir == nil {
+		r.idsByDir = map[string]bool{}
+	}
+	r.idsByDir[dir] = r.probeIDs(root, dir)
+	return r.idsByDir[dir]
+}
+
+func (r *RestoreResult) probeIDs(root *os.Root, dir string) bool {
 	// The way a file is put in place over an existing name: rename one file
 	// over another and see whether it kept its ID.
-	a, f, err := createRestoreTemp(root, ".", 0o600)
+	a, f, err := createRestoreTemp(root, dir, 0o600)
 	if err != nil {
 		return false
 	}
@@ -46,7 +54,7 @@ func (r *RestoreResult) idsSurviveRename(root *os.Root) bool {
 	// a name of another length takes another entry.
 	var rnd [3]byte
 	rand.Read(rnd[:])
-	b := ".i" + hex.EncodeToString(rnd[:])
+	b := filepath.Join(filepath.FromSlash(dir), ".i"+hex.EncodeToString(rnd[:]))
 	g, err := root.OpenFile(b, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return false
@@ -64,8 +72,7 @@ func (r *RestoreResult) idsSurviveRename(root *os.Root) bool {
 	if err != nil {
 		return false
 	}
-	r.idsStable = publishedSameFile(before, after)
-	return r.idsStable
+	return publishedSameFile(before, after)
 }
 
 // contentSum hashes what is written through it.
@@ -98,17 +105,31 @@ func checkPublished(root *os.Root, name string, wfi os.FileInfo, sum *contentSum
 	if !now.Mode().IsRegular() || now.Size() != wfi.Size() {
 		return replaced
 	}
-	f, err := root.Open(filepath.Clean(name))
-	if err != nil {
+	got, ok := hashFile(root, name)
+	if !ok {
 		return replaced
 	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil && !errors.Is(err, io.EOF) {
-		return replaced
-	}
-	if string(h.Sum(nil)) != string(sum.h.Sum(nil)) {
+	if string(got) != string(sum.h.Sum(nil)) {
 		return replaced
 	}
 	return nil
+}
+
+// hashFile reads the regular file at name and returns its SHA-256. It is opened
+// without waiting (a FIFO swapped in would block a plain open) and never
+// through a link; anything that is not a regular file gives false.
+func hashFile(root *os.Root, name string) ([]byte, bool) {
+	f, err := root.OpenFile(filepath.Clean(name), os.O_RDONLY|noFollow, 0)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return nil, false
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil && !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	return h.Sum(nil), true
 }

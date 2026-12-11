@@ -86,7 +86,7 @@ func TestSwapIsCaughtOnAnyDrive(t *testing.T) {
 // a file with the same contents is accepted: there is nothing to catch.
 func TestSameContentsSwapDependsOnTheDrive(t *testing.T) {
 	dir := existing(t)
-	stable := (&RestoreResult{}).idsSurviveRename(openTestRoot(t, dir))
+	stable := (&RestoreResult{}).idsSurviveRename(openTestRoot(t, dir), ".")
 	withHooks(t, nil, func() {
 		os.WriteFile(filepath.Join(dir, "other"), []byte("abc"), 0o600)
 		os.Rename(filepath.Join(dir, "other"), filepath.Join(dir, "f"))
@@ -143,5 +143,29 @@ func TestOverwriteRestoreRoundTrip(t *testing.T) {
 				t.Fatalf("pass %d: %s = %q, %v", pass, n, got, err)
 			}
 		}
+	}
+}
+
+// The answer is kept per folder: a drive can differ between folders, and a
+// folder that could not be probed must not decide for the others.
+func TestIdProbeIsPerFolder(t *testing.T) {
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "a"), 0o755)
+	os.MkdirAll(filepath.Join(dir, "b"), 0o755)
+	root := openTestRoot(t, dir)
+	res := &RestoreResult{}
+	withHooks(t, func(a, b os.FileInfo) bool { return false }, nil)
+	if res.idsSurviveRename(root, "a") {
+		t.Fatal("a: IDs reported stable")
+	}
+	publishedSameFile = os.SameFile
+	if !res.idsSurviveRename(root, "b") {
+		t.Fatal("b: decided by a")
+	}
+	if res.idsSurviveRename(root, "a") {
+		t.Fatal("a: answer not kept")
+	}
+	if res.idsSurviveRename(root, "missing") {
+		t.Fatal("a folder that cannot be probed must say no")
 	}
 }
