@@ -39,6 +39,7 @@ const (
 	maxMetaParts     = 9999
 	maxLinkTarget    = 4096
 	maxXattrsPerItem = 1 << 20
+	maxMacACL        = 64 << 10 // one macOS access list, as text
 )
 
 // metaHeader is the first line of the metadata. OS is where the backup was
@@ -83,6 +84,12 @@ type metaEntry struct {
 	SD []byte  `json:"sd,omitempty"`
 	FA *uint32 `json:"fa,omitempty"`
 	CT int64   `json:"ct,omitempty"`
+	// ACL is a macOS access list as the system writes it as text. Absent: it
+	// was not read, so a restore never clears anything on that evidence. An
+	// empty string: it was read and the item had none. Not kept in Xattrs: an
+	// older agent would apply every attribute name on a Mac, but ignores a
+	// field it does not know.
+	ACL *string `json:"ma,omitempty"`
 }
 
 func (e metaEntry) toWire() metaEntry {
@@ -189,6 +196,10 @@ func (r *metaRecorder) add(e metaEntry) {
 	r.seen[e.Path] = e.Kind
 	if e.Kind != kindFile {
 		e.SD, e.FA, e.CT = nil, nil, 0 // only files keep Windows fields
+	}
+	if e.ACL != nil && (len(*e.ACL) > maxMacACL || strings.ContainsRune(*e.ACL, 0) || !utf8.ValidString(*e.ACL)) {
+		e.ACL = nil
+		r.droppedAttrs++
 	}
 	for k := range e.Xattrs {
 		if !utf8.ValidString(k) {
@@ -418,6 +429,9 @@ func checkMetaEntry(e metaEntry) error {
 		if err := checkSD(e.SD); err != nil {
 			return fmt.Errorf("%q: %w", e.Path, err)
 		}
+	}
+	if e.ACL != nil && (len(*e.ACL) > maxMacACL || strings.ContainsRune(*e.ACL, 0)) {
+		return fmt.Errorf("%q: bad access list", e.Path)
 	}
 	size := 0
 	for k, v := range e.Xattrs {
