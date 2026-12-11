@@ -400,3 +400,111 @@ func TestWindowsRestoreKeepsInheritedAccessListEntries(t *testing.T) {
 		t.Errorf("inherited entries did not come back\n got %s\nwant %s", g, w)
 	}
 }
+
+func curUserSID(t *testing.T) string {
+	t.Helper()
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u.User.Sid.String()
+}
+
+// setProtectedACL gives path a protected access list from SDDL entries.
+func setProtectedACL(t *testing.T, path, entries string) {
+	t.Helper()
+	sd, err := windows.SecurityDescriptorFromString("D:P" + entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setAttrs(t *testing.T, path string, a uint32) {
+	t.Helper()
+	p, _ := windows.UTF16PtrFromString(path)
+	if err := windows.SetFileAttributes(p, a); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Review: with -overwrite and no descriptor to apply, the file already there
+// keeps its own owner and access list (it is written in place), while the
+// attributes and creation time still come back.
+func TestWindowsOverwriteWithoutADescriptorKeepsTheExistingAccessList(t *testing.T) {
+	fa := uint32(faHidden)
+	e := metaEntry{Path: "docs/a.txt", Kind: kindFile, FA: &fa, CT: time.Date(2003, 3, 3, 3, 3, 3, 0, time.UTC).UnixNano(), SD: tinySDWithOwner(t)}
+	s := winBackup(t, map[string]string{e.Path: "new"}, []metaEntry{{Path: "docs", Kind: kindDir}, e}, machineID())
+	dest := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dest, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got := filepath.Join(dest, "docs", "a.txt")
+	if err := os.WriteFile(got, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedACL(t, got, "(A;;FA;;;"+curUserSID(t)+")(A;;FA;;;SY)")
+	t.Cleanup(func() { clearAttrs(got) })
+	want := sddl(t, got)
+	res, log := restoreWin(t, s, nil, dest, true, false) // no key: no descriptor is applied
+	if b, _ := os.ReadFile(got); string(b) != "new" {
+		t.Fatalf("contents %q\n%s", b, log)
+	}
+	if g := sddl(t, got); g != want {
+		t.Errorf("the existing access list was replaced\n got %s\nwant %s", g, want)
+	}
+	if fileAttrs(t, got)&faHidden == 0 || creationTime(t, got).UnixNano() != e.CT {
+		t.Errorf("attributes %#x, creation %v", fileAttrs(t, got), creationTime(t, got))
+	}
+	if res.WinWithheld != 1 {
+		t.Errorf("withheld %d, want 1", res.WinWithheld)
+	}
+}
+
+// tinySDWithOwner is a real descriptor from this machine, so the entry has one
+// to leave off.
+func tinySDWithOwner(t *testing.T) []byte {
+	t.Helper()
+	return sdBytes(t, "O:BAG:BAD:P(A;;FA;;;BA)")
+}
+
+// Review: -ignore-permissions leaves the descriptor off, and says so in the count.
+func TestWindowsIgnorePermissionsCountsTheLeftOffDescriptor(t *testing.T) {
+	fa := uint32(faHidden)
+	e := metaEntry{Path: "a.txt", Kind: kindFile, FA: &fa, SD: tinySDWithOwner(t)}
+	s := winBackup(t, map[string]string{e.Path: "x"}, []metaEntry{e}, machineID())
+	res, _ := restoreWin(t, s, signedManifest(t, s.manifest), t.TempDir(), false, true)
+	if res.WinWithheld != 1 {
+		t.Fatalf("withheld %d, want 1", res.WinWithheld)
+	}
+}
+
+// Review: after -overwrite replaces a file, its creation time is the saved
+// one, not the replaced file's (NTFS can carry a removed name's creation time
+// onto a new file at that name).
+func TestWindowsOverwriteGivesTheSavedCreationTime(t *testing.T) {
+	saved := time.Date(2003, 3, 3, 3, 3, 3, 0, time.UTC)
+	fa := uint32(0)
+	e := metaEntry{Path: "a.txt", Kind: kindFile, FA: &fa, CT: saved.UnixNano(), SD: tinySDWithOwner(t)}
+	s := winBackup(t, map[string]string{e.Path: "new"}, []metaEntry{e}, machineID())
+	dest := t.TempDir()
+	got := filepath.Join(dest, "a.txt")
+	if err := os.WriteFile(got, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setCreationTime(t, got, time.Date(1999, 9, 9, 9, 9, 9, 0, time.UTC))
+	if !isRoot() {
+		t.Skip("the saved descriptor needs an administrator prompt to apply")
+	}
+	restoreWin(t, s, signedManifest(t, s.manifest), dest, true, false)
+	if g := creationTime(t, got); g.UnixNano() != saved.UnixNano() {
+		t.Fatalf("creation time %v, want %v", g, saved)
+	}
+}

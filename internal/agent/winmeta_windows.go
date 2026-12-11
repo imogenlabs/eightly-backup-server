@@ -210,9 +210,6 @@ func (w *winFile) finish(me *metaEntry, pol metaPolicy, res *RestoreResult) erro
 	if w == nil {
 		return nil
 	}
-	if len(me.SD) > 0 && !w.sd {
-		res.WinWithheld++
-	}
 	if w.sd {
 		if err := w.applySD(me.SD); err != nil {
 			return err
@@ -275,32 +272,66 @@ func (w *winFile) applySD(b []byte) error {
 }
 
 // clearReadOnly clears read-only on the file about to be replaced, which
-// Windows would otherwise refuse to replace. It opens the file through root and
-// changes it through that handle.
-func clearReadOnly(root *os.Root, name string, before os.FileInfo) error {
-	if before.Mode().Perm()&0o222 != 0 {
-		return nil
+// Windows would otherwise refuse to replace. It opens the very file the
+// restore checked (never a link's target), reads the attribute from the open
+// handle, and refuses a file with other names, whose other names would change
+// too. The returned function puts read-only back when the replacement fails.
+func clearReadOnly(root *os.Root, name string, before os.FileInfo) (func(bool), error) {
+	nothing := func(bool) {}
+	if before.Mode()&os.ModeSymlink != 0 {
+		return nothing, nil // a link is replaced as it is; its target is not touched
 	}
 	f, err := root.Open(name)
 	if err != nil {
-		return err
+		return nothing, err
 	}
 	defer f.Close()
+	if st, err := f.Stat(); err != nil || !os.SameFile(before, st) {
+		return nothing, fmt.Errorf("it changed while the restore ran, and was left as it is")
+	}
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &info); err != nil {
-		return err
+		return nothing, err
 	}
 	if info.FileAttributes&faReadOnly == 0 {
-		return nil
+		return nothing, nil
+	}
+	if info.NumberOfLinks > 1 {
+		return nothing, fmt.Errorf("it is read-only and has %d names (hard links), so clearing read-only would change the others too; remove it or restore into an empty folder", info.NumberOfLinks)
 	}
 	h, err := reopen(f, windows.FILE_READ_ATTRIBUTES|windows.FILE_WRITE_ATTRIBUTES)
 	if err != nil {
-		return err
+		return nothing, err
 	}
 	defer windows.CloseHandle(h)
-	fa := info.FileAttributes &^ faReadOnly
-	fa &= faKeptBits | faNormal // attributes this call may set
-	if fa&^faNormal == 0 {
+	if err := setAttrsOn(h, info.FileAttributes&^faReadOnly); err != nil {
+		return nothing, err
+	}
+	return func(failed bool) {
+		if !failed {
+			return
+		}
+		// Put read-only back on the same file, if it is still at the name.
+		g, err := root.Open(name)
+		if err != nil {
+			return
+		}
+		defer g.Close()
+		if st, err := g.Stat(); err != nil || !os.SameFile(before, st) {
+			return
+		}
+		if h, err := reopen(g, windows.FILE_READ_ATTRIBUTES|windows.FILE_WRITE_ATTRIBUTES); err == nil {
+			setAttrsOn(h, info.FileAttributes)
+			windows.CloseHandle(h)
+		}
+	}, nil
+}
+
+// setAttrsOn sets a file's attributes through a handle, keeping only the bits
+// a restore may set; none left means normal.
+func setAttrsOn(h windows.Handle, fa uint32) error {
+	fa &= faKeptBits
+	if fa == 0 {
 		fa = faNormal
 	}
 	bi := fileBasicInfo{Attrs: fa}

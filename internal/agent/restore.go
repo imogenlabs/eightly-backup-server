@@ -1066,7 +1066,11 @@ func writeRestoredFile(root *os.Root, rel string, entries []chunkfmt.DynamicEntr
 // restore started (nil if nothing), recorded before any download.
 func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error), me *metaEntry, pol metaPolicy, overwrite bool, res *RestoreResult) (int64, error) {
 	name := filepath.FromSlash(rel)
-	kept := (me != nil && me.Mode != nil && pol.perms) || winKept(me, pol)
+	// A Windows file is built and renamed in only when a saved owner and
+	// access list will go on it; otherwise a file already there is written
+	// in place and keeps the owner and access list it has.
+	res.countWinWithheld(me, pol)
+	kept := (me != nil && me.Mode != nil && pol.perms) || winReplaces(me, pol)
 	perm := os.FileMode(0o666) // as os.Create: umask and default ACLs apply
 	if kept {
 		perm = 0o600
@@ -1206,6 +1210,14 @@ func writeInPlace(root *os.Root, name string, before os.FileInfo, entries []chun
 		f.Close()
 		return 0, fmt.Errorf("it has %d names (hard links), so writing into it would change the others too; remove it or restore into an empty folder", n)
 	}
+	// Windows attributes and creation time go on through a second handle on
+	// this file; its owner and access list stay as they are.
+	wf, err := openWinFile(f, me, pol)
+	if err != nil {
+		f.Close()
+		return 0, err
+	}
+	defer wf.close()
 	if err := f.Truncate(0); err != nil {
 		f.Close()
 		return 0, err
@@ -1240,6 +1252,12 @@ func writeInPlace(root *os.Root, name string, before os.FileInfo, entries []chun
 		return written, fmt.Errorf("it was replaced by something else while the restore ran")
 	}
 	res.noteInfo(root, name, now) // the file just checked, not a new lookup
+	if err := wf.setCreation(); err != nil {
+		return written, fmt.Errorf("set its creation time: %w", err)
+	}
+	if err := wf.finish(me, pol, res); err != nil {
+		return written, fmt.Errorf("the file is written, but %w", err)
+	}
 	return written, nil
 }
 
@@ -1263,13 +1281,17 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 		if res.clashes(root, name) {
 			return errSameName
 		}
-		// A read-only file cannot be replaced on Windows.
-		if err := clearReadOnly(root, name, before); err != nil {
+		// A read-only file cannot be replaced on Windows. If the replacement
+		// then fails, read-only goes back on.
+		undo, err := clearReadOnly(root, name, before)
+		if err != nil {
 			return fmt.Errorf("could not clear read-only on the file being replaced: %w", err)
 		}
 		if err := root.Rename(tmp, name); err != nil {
+			undo(true)
 			return err
 		}
+		undo(false)
 		res.note(root, name)
 		return nil
 	}

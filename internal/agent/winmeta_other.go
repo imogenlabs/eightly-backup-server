@@ -21,4 +21,4 @@ func (*winFile) setCreation() error                                  { return ni
 func (*winFile) finish(*metaEntry, metaPolicy, *RestoreResult) error { return nil }
 func (*winFile) close()                                              {}
 
-func clearReadOnly(*os.Root, string, os.FileInfo) error { return nil }
+func clearReadOnly(*os.Root, string, os.FileInfo) (func(bool), error) { return func(bool) {}, nil }

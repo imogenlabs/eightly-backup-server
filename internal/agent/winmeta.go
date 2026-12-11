@@ -132,3 +132,17 @@ func winNoRestoreRight(p metaPolicy, err error) metaPolicy {
 	p.winWhy = "this account cannot set owners (" + err.Error() + ")"
 	return p
 }
+
+// winReplaces says a Windows file is built and renamed into place, because a
+// saved owner and access list will be put on it.
+func winReplaces(e *metaEntry, pol metaPolicy) bool {
+	return winKept(e, pol) && pol.winSD && len(e.SD) > 0
+}
+
+// countWinWithheld counts a Windows file whose saved owner and access list are
+// left off by the policy.
+func (r *RestoreResult) countWinWithheld(e *metaEntry, pol metaPolicy) {
+	if runtime.GOOS == "windows" && e != nil && e.Kind == kindFile && len(e.SD) > 0 && !pol.winSD {
+		r.WinWithheld++
+	}
+}
