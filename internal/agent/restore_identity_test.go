@@ -158,7 +158,7 @@ func TestIdProbeIsPerFolder(t *testing.T) {
 	if res.idsSurviveRename(root, "a") {
 		t.Fatal("a: IDs reported stable")
 	}
-	publishedSameFile = os.SameFile
+	publishedSameFile = func(a, b os.FileInfo) bool { return true } // a drive that keeps IDs, whatever this one does
 	if !res.idsSurviveRename(root, "b") {
 		t.Fatal("b: decided by a")
 	}
