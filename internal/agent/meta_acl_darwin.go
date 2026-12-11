@@ -33,19 +33,24 @@ var (
 )
 
 // errACLText means the saved access list could not be read back as text on
-// this Mac, most often because it names a user or group that is not here.
-var errACLText = errors.New("its access list names a user or group this Mac does not have, or is not valid")
+// this Mac (not a valid list, or a name that cannot be resolved). A list that
+// names a user or group by its saved id still reads back when the account is
+// gone: it is applied and matches nobody.
+var errACLText = errors.New("its saved access list could not be read back on this Mac")
+
+// errACLUnavailable means the system library could not be loaded.
+var errACLUnavailable = errors.New("the system's access list functions are not available")
 
 func loadACL() error {
 	aclOnce.Do(func() {
 		lib, err := purego.Dlopen("/usr/lib/libSystem.B.dylib", purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err != nil {
-			aclLoadErr = fmt.Errorf("load the system library: %w", err)
+			aclLoadErr = fmt.Errorf("%w: load the system library: %v", errACLUnavailable, err)
 			return
 		}
 		defer func() {
 			if r := recover(); r != nil {
-				aclLoadErr = fmt.Errorf("find the access list functions: %v", r)
+				aclLoadErr = fmt.Errorf("%w: find the access list functions: %v", errACLUnavailable, r)
 			}
 		}()
 		purego.RegisterLibFunc(&aclGetFd, lib, "acl_get_fd_np")

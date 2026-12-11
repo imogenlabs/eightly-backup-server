@@ -255,7 +255,7 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 	}
 	result.Links, result.Folders = rec.links, rec.dirs
 	if rec.droppedAttrs > 0 {
-		logf("left out %d extended attributes (over 1 MiB per item, or named with characters that are not UTF-8)", rec.droppedAttrs)
+		logf("left out %d extended attributes or access lists (an attribute over 1 MiB per item or named with characters that are not UTF-8; an access list over 64 KiB, holding a NUL byte or characters that are not UTF-8)", rec.droppedAttrs)
 	}
 	if rec.unreadAttrs > 0 {
 		logf("could not read %d extended attributes or access lists (this user or file system refused them); they are not kept", rec.unreadAttrs)

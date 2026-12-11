@@ -12,6 +12,8 @@ import (
 
 var errACLText = errors.New("access lists of this kind are not supported here")
 
+var errACLUnavailable = errors.New("access lists of this kind are not supported here")
+
 func readACLFd(*os.File) (*string, int) { return nil, 0 }
 
 func readACLPath(string) (*string, int) { return nil, 0 }

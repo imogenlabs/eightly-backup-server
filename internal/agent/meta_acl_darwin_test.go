@@ -2,10 +2,12 @@ package agent
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -175,5 +177,75 @@ func TestMacACLInheritedIsClearedWhenTheBackupHadNone(t *testing.T) {
 	}
 	if lsACL(t, p) == "" {
 		t.Error("an item whose list was never read lost the inherited one")
+	}
+}
+
+// A file written over in place (-overwrite with -ignore-permissions) keeps the
+// access list it has, even from a verified root restore.
+func TestMacACLInPlaceOverwriteKeepsTheDestinationList(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "f")
+	if err := os.WriteFile(p, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	chmodACL(t, p, "group:everyone allow read")
+	want := lsACL(t, p)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	before, _ := root.Lstat("f")
+	me := metaEntry{Path: "f", Kind: kindFile, ACL: strp("!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:read\n")}
+	if _, err := writeInPlace(root, "f", before, nil, nil, &me, metaPolicy{macACLs: true}, &RestoreResult{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := lsACL(t, p); got != want {
+		t.Fatalf("the destination's list changed:\n%s\nwant\n%s", got, want)
+	}
+}
+
+// With lists withheld, a library that will not load must not stop the restore;
+// with lists wanted it does, and the error names the way out.
+func TestMacACLUnavailableLibraryNeverBlocksIgnoreACLs(t *testing.T) {
+	aclOnce.Do(func() {})
+	aclLoadErr = fmt.Errorf("%w: test", errACLUnavailable)
+	t.Cleanup(func() { aclOnce, aclLoadErr = sync.Once{}, nil })
+	p := filepath.Join(t.TempDir(), "f")
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	mode := uint32(0o644)
+	e := metaEntry{Path: "f", Kind: kindFile, Mode: &mode, ACL: strp("")}
+	res := &RestoreResult{}
+	if _, _, err := applyMeta(f, e, metaPolicy{perms: true}, res); err != nil || res.SkippedAttrs != 1 {
+		t.Fatalf("lists withheld: err=%v skipped=%d, want carry on and count it", err, res.SkippedAttrs)
+	}
+	if _, _, err := applyMeta(f, e, metaPolicy{perms: true, macACLs: true}, &RestoreResult{}); err == nil {
+		t.Fatal("lists wanted but the library is missing: the restore went on")
+	}
+}
+
+// A full saved list naming an account this Mac does not have is applied by its
+// saved id, not left off: it matches nobody.
+func TestMacACLNamingADeletedAccountIsStillApplied(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f")
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	t.Cleanup(func() { exec.Command("chmod", "-N", p).Run() })
+	mode := uint32(0o644)
+	e := metaEntry{Path: "f", Kind: kindFile, Mode: &mode,
+		ACL: strp("!#acl 1\nuser:ABCDEF00-0000-0000-0000-00000000DEAD:ghostxyz:99999:allow:read\n")}
+	res := &RestoreResult{}
+	if _, _, err := applyMeta(f, e, metaPolicy{perms: true, macACLs: true}, res); err != nil || len(res.ACLsLeftOff) != 0 {
+		t.Fatalf("err=%v left off=%v", err, res.ACLsLeftOff)
+	}
+	if g, _ := readACLFd(f); g == nil || !strings.Contains(*g, "ABCDEF00-0000-0000-0000-00000000DEAD") {
+		t.Fatalf("the entry was not kept: %v", g)
 	}
 }

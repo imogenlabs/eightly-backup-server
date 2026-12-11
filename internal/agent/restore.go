@@ -40,8 +40,8 @@ type RestoreResult struct {
 	SkippedLinks  int `json:"skipped_links,omitempty"`
 	SkippedAttrs  int `json:"skipped_attrs,omitempty"`
 	WithheldAttrs int `json:"withheld_attrs,omitempty"`
-	// ACLsLeftOff lists the items whose macOS access list names a user or
-	// group this Mac does not have, so it was left off.
+	// ACLsLeftOff lists the items whose saved macOS access list could not be
+	// read back on this Mac, so it was left off.
 	ACLsLeftOff []string `json:"acls_left_off,omitempty"`
 
 	// published is what this restore put in each folder, so that with
@@ -412,11 +412,7 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		logf("%d extended attributes could not be restored: this file system or user cannot set them", result.SkippedAttrs)
 	}
 	if len(result.ACLsLeftOff) > 0 {
-		shown := result.ACLsLeftOff
-		if len(shown) > 10 {
-			shown = shown[:10]
-		}
-		logf("%d access lists were left off because they name a user or group this Mac does not have, so the item is more open than it was: %s", len(result.ACLsLeftOff), strings.Join(shown, ", "))
+		logf("%d saved access lists could not be read back on this Mac and were left off, so these items are more open than they were: %s", len(result.ACLsLeftOff), strings.Join(result.ACLsLeftOff, ", "))
 	}
 	if result.WithheldAttrs > 0 {
 		logf("%d extended attributes were left off (access lists and system attributes need -keyfile and root, and a backup from the same kind of system; security labels belong to this system; or an -ignore flag)", result.WithheldAttrs)
@@ -602,7 +598,14 @@ func applyMeta(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (os.
 		// any list it took from its folder, so it is no more open than it was.
 		if runtime.GOOS == "darwin" && e.ACL != nil && !macApplied {
 			if err := clearACL(f); err != nil {
-				return 0, false, fmt.Errorf("remove an inherited access list: %w", err)
+				// With lists withheld (-ignore-acls among the reasons) a
+				// library that will not load must not stop the restore:
+				// that flag is the way out. Counted, not hidden.
+				if !pol.macACLs && errors.Is(err, errACLUnavailable) {
+					res.SkippedAttrs++
+				} else {
+					return 0, false, fmt.Errorf("remove an inherited access list: %w", err)
+				}
 			}
 		}
 		// An item given the backup's own permissions gets exactly those: any
@@ -1062,6 +1065,9 @@ func writeInPlace(root *os.Root, name string, before os.FileInfo, entries []chun
 		return 0, err
 	}
 	if me != nil {
+		// The file keeps the access list it has: a macOS list is never put
+		// on a file written in place.
+		pol.macACLs = false
 		if _, _, err := applyMeta(f, *me, pol, res); err != nil {
 			f.Close()
 			return 0, err
