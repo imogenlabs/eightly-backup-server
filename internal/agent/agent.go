@@ -245,7 +245,7 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 		return nil, rec.conflict
 	}
 	rec.settleHardLinks()
-	parts, err := encodeMetaWith(metaHeader{OS: runtime.GOOS, NoAttrs: rec.noAttrs}, rec.entries)
+	parts, err := encodeMetaWith(metaHeader{OS: runtime.GOOS, NoAttrs: rec.noAttrs, Machine: machineID()}, rec.entries)
 	if err != nil {
 		return nil, err
 	}
@@ -262,7 +262,11 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 		logf("could not read %d extended attributes or access lists (this user or file system refused them); they are not kept", rec.unreadAttrs)
 	}
 	if runtime.GOOS == "windows" {
-		logf("kept %d folders, with their times", rec.dirs)
+		logf("kept %d folders, with their times; folder owners, access lists and attributes are not kept yet", rec.dirs)
+		logf("kept %d files with their attributes and creation times, %d of them with owners and access lists", rec.winFiles, rec.winPerms)
+		if rec.unreadWin > 0 {
+			logf("could not read the attributes, owner or access list of %d files (this account was not allowed to); what could not be read is not kept", rec.unreadWin)
+		}
 	} else {
 		logf("kept %d symbolic links and %d folders, with permissions, owners and times", rec.links, rec.dirs)
 	}
@@ -521,6 +525,7 @@ func backupOpenFile(c *client, sessionID string, fh *os.File, rel string, rec *m
 	e.Xattrs, dropped = readXattrsFd(fh)
 	if rec != nil {
 		rec.unreadAttrs += dropped
+		captureWin(fh, &e, rec)
 	}
 	e.ACL, dropped = readACLFd(fh)
 	if rec != nil {

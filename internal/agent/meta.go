@@ -51,6 +51,10 @@ type metaHeader struct {
 	// Docker) whose extended attributes and access lists were not kept, so a
 	// restore can say so.
 	NoAttrs []string `json:"na,omitempty"`
+	// Machine is the identity of the Windows computer the backup was made on
+	// (its computer SID). An owner and access list only mean something on
+	// that same machine.
+	Machine string `json:"mid,omitempty"`
 	// SkippedLinks counts links left out on read because their names cannot
 	// exist on this system (Windows skips links anyway).
 	SkippedLinks int `json:"-"`
@@ -73,6 +77,13 @@ type metaEntry struct {
 	Target  string            `json:"l,omitempty"` // a link's target, as text
 	TargetB []byte            `json:"lb,omitempty"`
 	Xattrs  map[string][]byte `json:"x,omitempty"`
+	// Windows, files only: the security descriptor in self-relative form
+	// (owner, group and access list; never the audit list), the attribute
+	// bits and the creation time (Unix nanoseconds). Older agents and other
+	// systems ignore them.
+	SD []byte  `json:"sd,omitempty"`
+	FA *uint32 `json:"fa,omitempty"`
+	CT int64   `json:"ct,omitempty"`
 	// Hard is the path of the first name of the same file in this backup, on a
 	// file that had several names. Every name keeps its own index, so an agent
 	// that does not know this field restores each name as a separate file.
@@ -164,6 +175,9 @@ type metaRecorder struct {
 	// unreadAttrs counts extended attributes this user or file system would
 	// not let the backup read.
 	unreadAttrs int
+	// Windows files kept with their attributes, and with an owner and access
+	// list; and files whose attributes or access list could not be read.
+	winFiles, winPerms, unreadWin int
 	// noAttrs lists the parts read without their attributes.
 	noAttrs []string
 	// hard tracks files with several names (see hardlink.go).
@@ -193,6 +207,9 @@ func (r *metaRecorder) add(e metaEntry) {
 		return
 	}
 	r.seen[e.Path] = e.Kind
+	if e.Kind != kindFile {
+		e.SD, e.FA, e.CT = nil, nil, 0 // only files keep Windows fields
+	}
 	if e.ACL != nil && (len(*e.ACL) > maxMacACL || strings.ContainsRune(*e.ACL, 0) || !utf8.ValidString(*e.ACL)) {
 		e.ACL = nil
 		r.droppedAttrs++
@@ -351,6 +368,9 @@ func decodeMeta(r io.Reader) (metaHeader, map[string]metaEntry, error) {
 			return h, nil, err
 		}
 		e = e.fromWire()
+		if e.Kind != kindFile {
+			e.SD, e.FA, e.CT = nil, nil, 0 // folders and links never carry Windows fields
+		}
 		if err := checkMetaEntry(e); err != nil {
 			if e.Kind == kindLink && runtime.GOOS == "windows" {
 				h.SkippedLinks++
@@ -425,6 +445,11 @@ func checkMetaEntry(e metaEntry) error {
 	}
 	if (e.UID != nil && *e.UID < 0) || (e.GID != nil && *e.GID < 0) {
 		return fmt.Errorf("%q: bad owner", e.Path)
+	}
+	if len(e.SD) > 0 {
+		if err := checkSD(e.SD); err != nil {
+			return fmt.Errorf("%q: %w", e.Path, err)
+		}
 	}
 	if e.ACL != nil && (len(*e.ACL) > maxMacACL || strings.ContainsRune(*e.ACL, 0)) {
 		return fmt.Errorf("%q: bad access list", e.Path)
