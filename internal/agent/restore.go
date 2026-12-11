@@ -64,6 +64,7 @@ type RestoreResult struct {
 	published map[string]map[string][]publishedItem // folder -> folded name
 	// groups maps a hard-linked file's first name to its other names.
 	groups     map[string][]string
+	idsByDir   map[string]bool        // see idsSurviveRename
 	followerOf map[string]string      // a later name -> the first name of its file
 	before     map[string]os.FileInfo // what each name held when the restore started
 	// sameAsLeader says whether every other name of a hard-linked file has the
@@ -1117,8 +1118,20 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 	}()
 	var mode os.FileMode
 	modeSet := false
+	// On a drive whose file IDs change on rename the file is read back after
+	// it is published (checkPublished). A saved mode with no owner read would
+	// stop that, so the file keeps owner read until it has been checked, and
+	// then gets the saved mode.
+	byContents := !res.idsSurviveRename(root, path.Dir(rel))
+	closeAfterCheck := false
 	if me != nil {
-		if mode, modeSet, err = applyMeta(f, *me, pol, res); err != nil {
+		apply := *me
+		if byContents && apply.Mode != nil && pol.perms && *apply.Mode&0o400 == 0 {
+			m := *apply.Mode | 0o400
+			apply.Mode = &m
+			closeAfterCheck = true
+		}
+		if mode, modeSet, err = applyMeta(f, apply, pol, res); err != nil {
 			return 0, err
 		}
 	}
@@ -1131,7 +1144,13 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 		return 0, err
 	}
 	defer wf.close()
-	written, err := writeChunks(f, entries, fetch)
+	var out io.Writer = f
+	var sum *contentSum
+	if byContents {
+		sum = newContentSum(f) // a drive whose file IDs change on rename (FAT, exFAT)
+		out = sum
+	}
+	written, err := writeChunks(out, entries, fetch)
 	if err != nil {
 		return 0, err
 	}
@@ -1181,8 +1200,16 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 		return 0, err
 	}
 	done = true
-	if now, lerr := root.Lstat(name); lerr != nil || !os.SameFile(now, wfi) {
-		return written, fmt.Errorf("it was replaced by something else while the restore ran")
+	afterPublish()
+	if err := checkPublished(root, name, wfi, sum); err != nil {
+		return written, err
+	}
+	if closeAfterCheck {
+		if now, lerr := root.Lstat(name); lerr == nil && now.Mode().IsRegular() {
+			if err := root.Chmod(name, now.Mode()&^0o400); err != nil {
+				return written, fmt.Errorf("the file is in place, but its permissions could not be set: %w", err)
+			}
+		}
 	}
 	// Last of all: the kept owner and access list, then the attributes, with
 	// read-only after everything else.
