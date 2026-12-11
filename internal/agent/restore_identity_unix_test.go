@@ -5,6 +5,7 @@ package agent
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -18,7 +19,7 @@ func TestHashFileDoesNotWaitOnAFifo(t *testing.T) {
 	}
 	root := openTestRoot(t, dir)
 	done := make(chan bool, 1)
-	go func() { _, ok, _ := hashFile(root, "f"); done <- ok }()
+	go func() { _, ok := hashFile(root, "f"); done <- ok }()
 	select {
 	case ok := <-done:
 		if ok {
@@ -44,5 +45,26 @@ func TestUnreadableRestoredFileIsNotReportedAsReplaced(t *testing.T) {
 	}
 	if m := mode(t, filepath.Join(dir, "f")); m.Perm() != 0o200 {
 		t.Fatalf("mode %v, want 0200", m)
+	}
+}
+
+// On a drive checked by contents, a different unreadable file of the same size
+// and mode put at the name after publishing is refused: the content check is
+// not given up for a file whose saved mode removes owner read.
+func TestUnreadableSwapIsRefused(t *testing.T) {
+	if isRoot() {
+		t.Skip("root can read anything")
+	}
+	dir := existing(t)
+	withHooks(t, func(a, b os.FileInfo) bool { return false }, func() {
+		p := filepath.Join(dir, "other")
+		os.WriteFile(p, []byte("xyz"), 0o200) // same size, same saved mode
+		os.Rename(p, filepath.Join(dir, "f"))
+	})
+	root := openTestRoot(t, dir)
+	me := &metaEntry{Path: "f", Kind: kindFile, Mode: u32(0o200)}
+	_, err := writeRestoredFile(root, "f", oneAbc, abc, me, metaPolicy{perms: true}, true, &RestoreResult{})
+	if err == nil || !strings.Contains(err.Error(), "replaced by something else") {
+		t.Fatalf("err = %v", err)
 	}
 }

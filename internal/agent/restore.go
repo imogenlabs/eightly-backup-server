@@ -1118,8 +1118,20 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 	}()
 	var mode os.FileMode
 	modeSet := false
+	// On a drive whose file IDs change on rename the file is read back after
+	// it is published (checkPublished). A saved mode with no owner read would
+	// stop that, so the file keeps owner read until it has been checked, and
+	// then gets the saved mode.
+	byContents := !res.idsSurviveRename(root, path.Dir(rel))
+	closeAfterCheck := false
 	if me != nil {
-		if mode, modeSet, err = applyMeta(f, *me, pol, res); err != nil {
+		apply := *me
+		if byContents && apply.Mode != nil && pol.perms && *apply.Mode&0o400 == 0 {
+			m := *apply.Mode | 0o400
+			apply.Mode = &m
+			closeAfterCheck = true
+		}
+		if mode, modeSet, err = applyMeta(f, apply, pol, res); err != nil {
 			return 0, err
 		}
 	}
@@ -1134,7 +1146,7 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 	defer wf.close()
 	var out io.Writer = f
 	var sum *contentSum
-	if !res.idsSurviveRename(root, path.Dir(rel)) {
+	if byContents {
 		sum = newContentSum(f) // a drive whose file IDs change on rename (FAT, exFAT)
 		out = sum
 	}
@@ -1191,6 +1203,13 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 	afterPublish()
 	if err := checkPublished(root, name, wfi, sum); err != nil {
 		return written, err
+	}
+	if closeAfterCheck {
+		if now, lerr := root.Lstat(name); lerr == nil && now.Mode().IsRegular() {
+			if err := root.Chmod(name, now.Mode()&^0o400); err != nil {
+				return written, fmt.Errorf("the file is in place, but its permissions could not be set: %w", err)
+			}
+		}
 	}
 	// Last of all: the kept owner and access list, then the attributes, with
 	// read-only after everything else.
