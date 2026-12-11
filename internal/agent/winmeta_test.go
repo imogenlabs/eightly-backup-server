@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -169,5 +170,19 @@ func TestWindowsFieldsAreInvisibleToOlderReaders(t *testing.T) {
 	}
 	if winKept(&cur, metaPolicy{winAttrs: true}) {
 		t.Fatal("an old entry counts as having Windows fields")
+	}
+}
+
+// An account that cannot get the right to set owners still restores
+// attributes and times, and says why the rest was left off.
+func TestAnAccountWithoutTheRestoreRightLeavesOffOwners(t *testing.T) {
+	win := metaHeader{OS: "windows", Machine: "m"}
+	p := newWinPolicy(Config{}, true, win, true, true)
+	if !p.winSD {
+		t.Fatal("setup: expected owners to be applied")
+	}
+	p = winNoRestoreRight(p, errors.New("no right"))
+	if p.winSD || !p.winAttrs || !strings.Contains(p.winWhy, "no right") {
+		t.Fatalf("policy %+v", p)
 	}
 }

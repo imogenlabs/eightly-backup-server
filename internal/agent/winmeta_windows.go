@@ -104,7 +104,20 @@ func winEnableRestorePrivilege() error {
 	if err := windows.AdjustTokenPrivileges(tok, false, &tp, 0, nil, nil); err != nil {
 		return err
 	}
-	return windows.GetLastError() // ERROR_NOT_ALL_ASSIGNED when the account lacks it
+	// AdjustTokenPrivileges succeeds even when the account does not hold the
+	// right, so look at the token itself.
+	var n uint32
+	windows.GetTokenInformation(tok, windows.TokenPrivileges, nil, 0, &n)
+	buf := make([]byte, n)
+	if err := windows.GetTokenInformation(tok, windows.TokenPrivileges, &buf[0], n, &n); err != nil {
+		return err
+	}
+	for _, p := range (*windows.Tokenprivileges)(unsafe.Pointer(&buf[0])).AllPrivileges() {
+		if p.Luid == luid && p.Attributes&windows.SE_PRIVILEGE_ENABLED != 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("this account does not hold the right to set owners")
 }
 
 // winFile is a second handle on a file being restored, with the rights to set

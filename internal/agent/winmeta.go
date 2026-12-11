@@ -123,3 +123,12 @@ func winSummary(res *RestoreResult, logf func(string, ...interface{})) {
 	}
 	logf("%s", strings.Join(parts, "; "))
 }
+
+// winNoRestoreRight is the policy when the account cannot get the right to
+// set owners: attributes and times still come back, owners and access lists
+// are left off and the reason says why.
+func winNoRestoreRight(p metaPolicy, err error) metaPolicy {
+	p.winSD = false
+	p.winWhy = "this account cannot set owners (" + err.Error() + ")"
+	return p
+}

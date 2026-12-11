@@ -251,12 +251,12 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		}
 	}()
 	pol := newMetaPolicy(cfg, verified, hdr)
-	winRestoreNotes(meta, pol, logf)
 	if pol.winSD {
 		if err := winEnableRestorePrivilege(); err != nil {
-			logf("could not enable the right to set owners (%v); owners may not be restored", err)
+			pol = winNoRestoreRight(pol, err)
 		}
 	}
+	winRestoreNotes(meta, pol, logf)
 	// What root and the key can bring back here: access lists and file
 	// capabilities exist only on Linux, and only from a Linux backup.
 	privileged := "owners and setuid and setgid bits"
