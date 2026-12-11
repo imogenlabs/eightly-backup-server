@@ -255,10 +255,10 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 	}
 	result.Links, result.Folders = rec.links, rec.dirs
 	if rec.droppedAttrs > 0 {
-		logf("left out %d extended attributes (over 1 MiB per item, or named with characters that are not UTF-8)", rec.droppedAttrs)
+		logf("left out %d extended attributes or access lists (an attribute over 1 MiB per item or named with characters that are not UTF-8; an access list over 64 KiB, holding a NUL byte or characters that are not UTF-8)", rec.droppedAttrs)
 	}
 	if rec.unreadAttrs > 0 {
-		logf("could not read %d extended attributes (this user or file system refused them); they are not kept", rec.unreadAttrs)
+		logf("could not read %d extended attributes or access lists (this user or file system refused them); they are not kept", rec.unreadAttrs)
 	}
 	if runtime.GOOS == "windows" {
 		logf("kept %d folders, with their times", rec.dirs)
@@ -401,6 +401,8 @@ func walkTree(root, prefix string, rec *metaRecorder) ([]fileEntry, int, error) 
 				var dropped int
 				e.Xattrs, dropped = readXattrsPath(path)
 				rec.unreadAttrs += dropped
+				e.ACL, dropped = readACLPath(path)
+				rec.unreadAttrs += dropped
 				rec.add(e)
 			}
 		case fi.Mode().IsRegular():
@@ -516,6 +518,10 @@ func backupOpenFile(c *client, sessionID string, fh *os.File, rel string, rec *m
 	e := infoEntry(rel, kindFile, fi)
 	var dropped int
 	e.Xattrs, dropped = readXattrsFd(fh)
+	if rec != nil {
+		rec.unreadAttrs += dropped
+	}
+	e.ACL, dropped = readACLFd(fh)
 	if rec != nil {
 		rec.unreadAttrs += dropped
 	}
