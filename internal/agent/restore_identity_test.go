@@ -67,17 +67,36 @@ func TestSwapIsCaughtOnADriveWhoseFileIdsChangeOnRename(t *testing.T) {
 	}
 }
 
-// Where IDs are stable the ID is the check: a different file renamed over the
-// name is refused, even with the same contents.
-func TestSwapIsCaughtWhereFileIdsAreStable(t *testing.T) {
+// A different file renamed over the name right after publishing is refused on
+// any drive: by file ID where IDs survive a rename, by contents where not.
+func TestSwapIsCaughtOnAnyDrive(t *testing.T) {
 	dir := existing(t)
 	withHooks(t, nil, func() {
-		os.WriteFile(filepath.Join(dir, "other"), []byte("abc"), 0o600)
+		os.WriteFile(filepath.Join(dir, "other"), []byte("xyz"), 0o600)
 		os.Rename(filepath.Join(dir, "other"), filepath.Join(dir, "f"))
 	})
 	err := restoreOver(t, dir)
 	if err == nil || !strings.Contains(err.Error(), "replaced by something else") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A different file with the same contents is refused where file IDs survive a
+// rename (the ID is the check). Where they do not, contents are the check, and
+// a file with the same contents is accepted: there is nothing to catch.
+func TestSameContentsSwapDependsOnTheDrive(t *testing.T) {
+	dir := existing(t)
+	stable := (&RestoreResult{}).idsSurviveRename(openTestRoot(t, dir))
+	withHooks(t, nil, func() {
+		os.WriteFile(filepath.Join(dir, "other"), []byte("abc"), 0o600)
+		os.Rename(filepath.Join(dir, "other"), filepath.Join(dir, "f"))
+	})
+	err := restoreOver(t, dir)
+	if stable && (err == nil || !strings.Contains(err.Error(), "replaced by something else")) {
+		t.Fatalf("stable IDs: err = %v, want a refusal", err)
+	}
+	if !stable && err != nil {
+		t.Fatalf("IDs change on rename, same contents: err = %v, want none", err)
 	}
 }
 
