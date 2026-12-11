@@ -31,13 +31,20 @@ func (r *RestoreResult) idsSurviveRename(root *os.Root) bool {
 		return r.idsStable
 	}
 	r.idsKnown = true
+	// The way a file is put in place over an existing name: rename one file
+	// over another and see whether it kept its ID.
 	a, f, err := createRestoreTemp(root, ".", 0o600)
 	if err != nil {
 		return false
 	}
 	f.Close()
-	b := a + "-r"
 	defer root.Remove(a)
+	b, g, err := createRestoreTemp(root, ".", 0o600)
+	if err != nil {
+		return false
+	}
+	g.Close()
+	defer root.Remove(b)
 	before, err := root.Lstat(a)
 	if err != nil {
 		return false
@@ -45,7 +52,6 @@ func (r *RestoreResult) idsSurviveRename(root *os.Root) bool {
 	if err := root.Rename(a, b); err != nil {
 		return false
 	}
-	defer root.Remove(b)
 	after, err := root.Lstat(b)
 	if err != nil {
 		return false
