@@ -91,3 +91,38 @@ func TestOverwriteWhereFileIdsAreStable(t *testing.T) {
 		t.Fatalf("f = %q", got)
 	}
 }
+
+// A real backup restored twice with -overwrite (the first time onto an empty
+// folder, where a drive without hard links puts each file in place by rename)
+// matches the source. Run it with TMP on a FAT or exFAT drive to prove those.
+func TestOverwriteRestoreRoundTrip(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(filepath.Join(src, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{"one": "first file", "sub/two": "second file", "empty": ""}
+	for n, body := range files {
+		if err := os.WriteFile(filepath.Join(src, filepath.FromSlash(n)), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, cfg := newLoop(t)
+	cfg.Paths = []string{src}
+	br, err := Backup(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Overwrite = true
+	dest := t.TempDir()
+	for pass := 1; pass <= 2; pass++ {
+		if _, err := Restore(cfg, br.Timestamp, dest, nil); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		for n, body := range files {
+			got, err := os.ReadFile(filepath.Join(dest, "data", filepath.FromSlash(n)))
+			if err != nil || string(got) != body {
+				t.Fatalf("pass %d: %s = %q, %v", pass, n, got, err)
+			}
+		}
+	}
+}
