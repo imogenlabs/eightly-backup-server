@@ -202,3 +202,39 @@ func TestFileIDProbeNeverReplacesAnotherFile(t *testing.T) {
 		t.Fatalf("the file that took the probe's name was replaced or removed: %q %v", got, err)
 	}
 }
+
+// Both drive probes work inside a folder of their own, never on a name in the
+// restore folder itself, and leave the restore folder as they found it.
+func TestDriveProbesStayInAFolderOfTheirOwn(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "keep"), []byte("theirs"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root := openTestRoot(t, dir)
+	saved := beforeProbeRename
+	t.Cleanup(func() { beforeProbeRename = saved })
+	calls := 0
+	beforeProbeRename = func(name string) {
+		calls++
+		if filepath.Dir(name) == "." {
+			t.Errorf("the probe renames onto %s, a name in the restore folder itself", name)
+		}
+	}
+	(&RestoreResult{}).idsSurviveRename(root, ".")
+	noHardLinks(t)
+	canAddWithoutReplacing(root)
+	if calls == 0 {
+		t.Fatal("the probe never reached its rename")
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ents) != 1 || ents[0].Name() != "keep" {
+		var names []string
+		for _, e := range ents {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("the restore folder holds %v after the probes", names)
+	}
+}
