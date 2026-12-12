@@ -108,3 +108,23 @@ func TestWindowsRefuseReplacedFolder(t *testing.T) {
 		})
 	}
 }
+
+func TestWindowsExistingFolderKeepsItsDescriptor(t *testing.T) {
+	parent := savedFolder(t, "docs")
+	child := savedFolder(t, "docs/new")
+	s := winBackup(t, nil, []metaEntry{parent, child}, machineID())
+	dest := t.TempDir()
+	p := filepath.Join(dest, "docs")
+	if err := os.Mkdir(p, 0755); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedACL(t, p, "(A;;FA;;;"+curUserSID(t)+")")
+	before, attrs, ct := sddl(t, p), fileAttrs(t, p), creationTime(t, p)
+	res, _ := restoreWin(t, s, signedManifest(t, s.manifest), dest, true, false)
+	if sddl(t, p) != before || fileAttrs(t, p) != attrs || !creationTime(t, p).Equal(ct) {
+		t.Error("existing folder changed")
+	}
+	if res.WinPerms != 1 || sddl(t, filepath.Join(p, "new")) != sddl2(t, child.SD) {
+		t.Error("only the new folder should receive its saved descriptor")
+	}
+}
