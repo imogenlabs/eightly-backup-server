@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,24 @@ func noHardLinks(t *testing.T) {
 	publishLink = func(*os.Root, string, string) error {
 		return &os.LinkError{Op: "link", Err: syscall.ENOSYS}
 	}
+}
+
+// hasRenameNoReplace reports whether the drive under root has a rename that
+// refuses a taken name.
+func hasRenameNoReplace(t *testing.T, root *os.Root) bool {
+	t.Helper()
+	f, err := root.Create(".probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	err = renameNoReplace(root, ".probe", ".probe-2")
+	root.Remove(".probe")
+	root.Remove(".probe-2")
+	if err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatal(err)
+	}
+	return err == nil
 }
 
 func leftTemps(t *testing.T, dir string) []string {
@@ -115,6 +134,20 @@ func TestWithoutOverwriteOrHardLinksAddsButNeverReplaces(t *testing.T) {
 	noHardLinks(t)
 	dir := t.TempDir()
 	root := openTestRoot(t, dir)
+	if !hasRenameNoReplace(t, root) {
+		// Such a drive (FAT on macOS) is still refused, and nothing is added.
+		if err := canAddWithoutReplacing(root); err == nil {
+			t.Fatal("a drive with neither hard links nor a rename that refuses a taken name was accepted")
+		}
+		_, err := writeRestoredFileFrom(root, "new", nil, []chunkfmt.DynamicEntry{{EndOffset: 3}}, abc, nil, metaPolicy{perms: true}, false, &RestoreResult{})
+		if err == nil || !strings.Contains(err.Error(), "cannot add a file without a chance of replacing one") {
+			t.Fatalf("err = %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "new")); err == nil {
+			t.Fatal("a file was added on a drive that cannot add without replacing")
+		}
+		return
+	}
 	if err := canAddWithoutReplacing(root); err != nil {
 		t.Fatalf("a drive with a rename that refuses a taken name was refused: %v", err)
 	}
