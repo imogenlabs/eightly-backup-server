@@ -1234,17 +1234,10 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 	}
 	done = true
 	afterPublish()
-	if err := checkPublished(root, name, wfi, sum); err != nil {
+	if err := checkPublished(root, name, wfi, sum, closeAfterCheck); err != nil {
 		return written, err
 	}
 	afterCheck()
-	if closeAfterCheck {
-		if now, lerr := root.Lstat(name); lerr == nil && now.Mode().IsRegular() {
-			if err := root.Chmod(name, now.Mode()&^0o400); err != nil {
-				return written, fmt.Errorf("the file is in place, but its permissions could not be set: %w", err)
-			}
-		}
-	}
 	// Last of all: the kept owner and access list, then the attributes, with
 	// read-only after everything else.
 	if err := wf.finish(me, pol, res); err != nil {
