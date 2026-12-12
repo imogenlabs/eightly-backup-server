@@ -1316,8 +1316,8 @@ var errSameName = errors.New("another name in the backup is the same name in thi
 // before is what was at the name when this file was planned (nil if
 // nothing); with -overwrite (overwrite) exactly that item may be replaced, and
 // if something else is there now it is left as it is. A name that was empty is
-// added without replacing; only a file system without hard links falls back to
-// a rename.
+// added without replacing; a file system without hard links uses a rename that
+// refuses a name that is taken (addByRename).
 func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool, res *RestoreResult) error {
 	if overwrite && before != nil {
 		now, err := root.Lstat(name)
@@ -1359,7 +1359,10 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 		if res.clashes(root, name) {
 			return errSameName
 		}
-		if err := root.Rename(tmp, name); err != nil {
+		if err := addByRename(root, tmp, name); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				return fmt.Errorf("something appeared at this name while the restore ran, and was left as it is")
+			}
 			return err
 		}
 		res.note(root, name)
@@ -1367,6 +1370,23 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 	default:
 		return fmt.Errorf("this file system cannot add a file without a chance of replacing one (%v); restore into an empty folder and pass -overwrite", err)
 	}
+}
+
+// addByRename puts tmp at the empty name name without replacing anything that
+// has appeared there: the rename itself refuses a name that is taken. Only a
+// file system that offers no such rename is looked at first and then renamed
+// onto, which leaves the moment between the two.
+func addByRename(root *os.Root, tmp, name string) error {
+	err := renameNoReplace(root, tmp, name)
+	if !errors.Is(err, errors.ErrUnsupported) {
+		return err
+	}
+	if _, lerr := root.Lstat(name); lerr == nil {
+		return fs.ErrExist
+	} else if !errors.Is(lerr, fs.ErrNotExist) {
+		return lerr
+	}
+	return root.Rename(tmp, name)
 }
 
 // restoreLink makes a symbolic link with the target the backup kept, written
