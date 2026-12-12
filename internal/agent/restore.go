@@ -1109,6 +1109,7 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 	if kept {
 		perm = 0o600
 	}
+	splitWin := false
 	if overwrite && !kept && before != nil && before.Mode().IsRegular() {
 		unsafe, err := res.inPlaceUnsafe(root, rel, name, entries)
 		if err != nil {
@@ -1117,24 +1118,21 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 		if !unsafe {
 			return writeInPlace(root, name, before, entries, fetch, me, pol, res)
 		}
-		if runtime.GOOS == "windows" {
-			// A new file would get its folder's access list, which can be
-			// wider than the one of the file it replaces, and no saved list
-			// goes on it: refused before anything is written.
-			return 0, fmt.Errorf("it has other names (hard links) and must be restored as a separate file, which would not keep its access list; restore into an empty folder, or as administrator with the key so its saved access list goes on it")
-		}
 		// Put in place as a new file that is no more open than the one it
-		// replaces (the umask can only close it further).
+		// replaces (the umask can only close it further; on Windows it is
+		// made private and given the replaced file's own access list).
 		perm = before.Mode().Perm()
+		splitWin = runtime.GOOS == "windows"
 	}
 	var (
 		tmp string
 		f   *os.File
 		err error
 	)
-	if winReplaces(me, pol) {
-		// A saved owner and access list will go on this file: it is created
-		// owner-only, so nothing is readable meanwhile.
+	if winReplaces(me, pol) || splitWin {
+		// A saved owner and access list will go on this file, or the replaced
+		// file's own list will: it is created owner-only, so nothing is
+		// readable meanwhile.
 		tmp, f, err = createRestoreTempPrivate(root, path.Dir(rel))
 	} else {
 		tmp, f, err = createRestoreTemp(root, path.Dir(rel), perm)
@@ -1149,6 +1147,11 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 			root.Remove(tmp)
 		}
 	}()
+	if splitWin {
+		if err := copyAccessListFrom(root, name, before, f); err != nil {
+			return 0, fmt.Errorf("it has other names (hard links) and is restored as a separate file, but the access list of the file it replaces could not be carried over (%v); restore into an empty folder", err)
+		}
+	}
 	var mode os.FileMode
 	modeSet := false
 	// On a drive whose file IDs change on rename the file is read back after
