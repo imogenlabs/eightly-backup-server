@@ -1,0 +1,109 @@
+package agent
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
+)
+
+// noHardLinks makes publish see a file system without hard links (FAT,
+// exFAT), as a real one reports it.
+func noHardLinks(t *testing.T) {
+	t.Helper()
+	saved := publishLink
+	t.Cleanup(func() { publishLink = saved })
+	publishLink = func(*os.Root, string, string) error {
+		return &os.LinkError{Op: "link", Err: syscall.ENOSYS}
+	}
+}
+
+func leftTemps(t *testing.T, dir string) []string {
+	t.Helper()
+	var left []string
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), ".ebs-restore-") {
+			left = append(left, e.Name())
+		}
+	}
+	return left
+}
+
+// On a drive without hard links, -overwrite still never replaces a file that
+// appears at an empty name while the restore runs.
+func TestOverwriteWithoutHardLinksLeavesAFileThatAppearsMeanwhile(t *testing.T) {
+	noHardLinks(t)
+	dir := t.TempDir()
+	out := filepath.Join(dir, "secret.key")
+	fetch := func(d string) ([]byte, error) {
+		if _, err := os.Stat(out); err != nil {
+			if err := os.WriteFile(out, []byte("theirs"), 0o600); err != nil {
+				return nil, err
+			}
+		}
+		return abc(d)
+	}
+	_, err := writeRestoredFile(openTestRoot(t, dir), "secret.key", []chunkfmt.DynamicEntry{{EndOffset: 3}}, fetch, nil, metaPolicy{perms: true}, true, &RestoreResult{})
+	if err == nil || !strings.Contains(err.Error(), "appeared") {
+		t.Fatalf("err = %v", err)
+	}
+	if got, _ := os.ReadFile(out); string(got) != "theirs" {
+		t.Fatalf("the file that appeared was replaced: %q", got)
+	}
+	if left := leftTemps(t, dir); len(left) != 0 {
+		t.Fatalf("temporary files left behind: %v", left)
+	}
+}
+
+// The same when the file appeared before this file's turn came.
+func TestOverwriteWithoutHardLinksLeavesAFileCreatedDuringAnEarlierDownload(t *testing.T) {
+	noHardLinks(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "late"), []byte("theirs"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := writeRestoredFileFrom(openTestRoot(t, dir), "late", nil, []chunkfmt.DynamicEntry{{EndOffset: 3}}, abc, nil, metaPolicy{perms: true}, true, &RestoreResult{})
+	if err == nil || !strings.Contains(err.Error(), "appeared") {
+		t.Fatalf("err = %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "late")); string(got) != "theirs" {
+		t.Fatalf("the file that appeared was replaced: %q", got)
+	}
+}
+
+// On a drive without hard links, -overwrite still adds a file at an empty
+// name, and still replaces the file that was at the name when it was checked.
+func TestOverwriteWithoutHardLinksAddsAndReplaces(t *testing.T) {
+	noHardLinks(t)
+	dir := t.TempDir()
+	root := openTestRoot(t, dir)
+	if _, err := writeRestoredFileFrom(root, "new", nil, []chunkfmt.DynamicEntry{{EndOffset: 3}}, abc, nil, metaPolicy{perms: true}, true, &RestoreResult{}); err != nil {
+		t.Fatalf("adding at an empty name: %v", err)
+	}
+	old := filepath.Join(dir, "old")
+	if err := os.WriteFile(old, []byte("before"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeRestoredFileFrom(root, "old", before, []chunkfmt.DynamicEntry{{EndOffset: 3}}, abc, nil, metaPolicy{perms: true}, true, &RestoreResult{}); err != nil {
+		t.Fatalf("replacing the file that was checked: %v", err)
+	}
+	for _, n := range []string{"new", "old"} {
+		if got, _ := os.ReadFile(filepath.Join(dir, n)); string(got) != "abc" {
+			t.Fatalf("%s holds %q", n, got)
+		}
+	}
+	if left := leftTemps(t, dir); len(left) != 0 {
+		t.Fatalf("temporary files left behind: %v", left)
+	}
+}

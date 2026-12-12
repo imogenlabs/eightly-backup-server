@@ -1303,6 +1303,10 @@ func writeInPlace(root *os.Root, name string, before os.FileInfo, entries []chun
 	return written, nil
 }
 
+// publishLink adds the finished file at its name; tests replace it to stand in
+// for a file system without hard links.
+var publishLink = func(root *os.Root, oldname, newname string) error { return root.Link(oldname, newname) }
+
 var errSameName = errors.New("another name in the backup is the same name in this folder on this file system; restore onto one that tells them apart")
 
 // publish puts a finished temporary file at name. Without overwrite it never
@@ -1339,7 +1343,7 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 		res.note(root, name)
 		return nil
 	}
-	err := root.Link(tmp, name)
+	err := publishLink(root, tmp, name)
 	switch {
 	case err == nil:
 		res.note(root, name)
