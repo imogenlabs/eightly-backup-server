@@ -61,9 +61,9 @@ type RestoreResult struct {
 	// published is what this restore put in each folder, so that with
 	// -overwrite a second backup name the file system treats as the same as
 	// the first (a case-insensitive folder) is caught instead of replacing it.
-	published     map[string]map[string][]publishedItem // folder -> folded name
-	winFolders    map[string]fileID                     // identity at creation, checked before applying metadata
-	winIgnoreACLs bool
+	published  map[string]map[string][]publishedItem // folder -> folded name
+	winFolders map[string]fileID                     // identity at creation, checked before applying metadata
+	winPrivate map[string]bool                       // folders made owner-only: their saved access list goes back
 	// groups maps a hard-linked file's first name to its other names.
 	groups     map[string][]string
 	idsByDir   map[string]bool        // see idsSurviveRename
@@ -331,8 +331,7 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	if err := precheck(root, plan, dest, cfg.Overwrite); err != nil {
 		return nil, err
 	}
-	result.winIgnoreACLs = cfg.IgnoreACLs
-	if err := probeWinLists(root, plan, meta, pol, cfg.IgnoreACLs); err != nil {
+	if err := probeWinLists(root, plan, meta, pol); err != nil {
 		return nil, err
 	}
 	if err := checkCollisions(root, plan); err != nil {
@@ -353,6 +352,17 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	kept := func(d string) bool {
 		e, ok := meta[d]
 		return ok && e.Kind == kindDir && ((pol.perms && e.Mode != nil) || winKept(&e, pol))
+	}
+	// As for files, a Windows folder is made owner-only only when its saved
+	// access list will go on it; otherwise it gets the access a new folder
+	// gets there.
+	for _, d := range plan.dirs {
+		if e, ok := meta[d]; ok && e.Kind == kindDir && winReplaces(&e, pol) {
+			if result.winPrivate == nil {
+				result.winPrivate = map[string]bool{}
+			}
+			result.winPrivate[d] = true
+		}
 	}
 	created, err := makeFolders(root, plan.dirs, kept, result)
 	finished := false

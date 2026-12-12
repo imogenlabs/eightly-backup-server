@@ -56,30 +56,14 @@ func sdControl(b []byte) uint16 { return binary.LittleEndian.Uint16(b[2:]) }
 
 const sdDACLProtected = 0x1000
 
-// Links never carry Windows fields. Other systems still ignore them on
-// folders. A missing descriptor is fine, but an empty descriptor with
-// no owner, group or lists is not a folder capture.
+// filterWinFields drops Windows fields where they do not belong: links never
+// carry them, and on other systems folders do not either (only Windows puts
+// a folder's back).
 func (e *metaEntry) filterWinFields() {
-	if e.Kind == kindFile {
-		return
-	}
-	if e.Kind == kindDir && runtime.GOOS == "windows" && !emptyDescriptor(e.SD) {
+	if e.Kind == kindFile || (e.Kind == kindDir && runtime.GOOS == "windows") {
 		return
 	}
 	e.SD, e.FA, e.CT = nil, nil, 0
-}
-
-func emptyDescriptor(sd []byte) bool {
-	// Leave malformed descriptors for checkMetaEntry to reject.
-	if len(sd) == 0 || checkSD(sd) != nil {
-		return false
-	}
-	for i := 4; i < 20; i += 4 {
-		if binary.LittleEndian.Uint32(sd[i:]) != 0 {
-			return false
-		}
-	}
-	return true
 }
 
 func hasWinFields(e *metaEntry) bool {

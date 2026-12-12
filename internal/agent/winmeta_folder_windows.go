@@ -20,18 +20,18 @@ func captureWinFolder(path string, e *metaEntry, rec *metaRecorder) {
 	captureWin(f, e, rec)
 }
 
-// Check before even an ordinary parent folder is made. Remove the probe
-// through its handle so a replacement at its name is never deleted.
-func probeWinLists(root *os.Root, plan *restorePlan, meta map[string]metaEntry, pol metaPolicy, ignore bool) error {
-	if ignore || !pol.winAttrs {
-		return nil
-	}
+// probeWinLists refuses, before anything is made, a destination drive that
+// cannot hold an access list (FAT, exFAT), when this restore would put a saved
+// access list on a file or folder it makes. A restore that puts back only
+// attributes and times (no key, -ignore-acls, ...) is not checked. The probe
+// is removed through its handle so a replacement at its name is never deleted.
+func probeWinLists(root *os.Root, plan *restorePlan, meta map[string]metaEntry, pol metaPolicy) error {
 	for name, kind := range plan.kinds {
 		if kind == kindDir && plan.before[name] != nil {
 			continue
 		}
 		e := meta[name]
-		if !winKept(&e, pol) {
+		if !winReplaces(&e, pol) {
 			continue
 		}
 		_, f, err := createRestoreTempPrivate(root, ".")
@@ -55,9 +55,10 @@ func makeWinFolder(root *os.Root, d string, res *RestoreResult) error {
 	}
 	defer parent.Close()
 	var f *os.File
-	if res.winIgnoreACLs {
-		// Keep the drive's default access, but still record the identity from
-		// the creating handle before restoring times and attributes.
+	if !res.winPrivate[d] {
+		// No saved access list goes on it: it keeps the access a new folder
+		// gets there, but its identity is still recorded from the creating
+		// handle, for putting back its attributes and times.
 		h, err := openRelative(parent, filepath.Base(name), windows.FILE_READ_ATTRIBUTES, windows.FILE_CREATE, windows.FILE_DIRECTORY_FILE, nil)
 		if err != nil {
 			return err
