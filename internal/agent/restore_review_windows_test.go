@@ -41,3 +41,22 @@ func TestSplittingALinkedFileNeverWidensItsAccess(t *testing.T) {
 		t.Fatalf("contents changed: %q", b)
 	}
 }
+
+// A file whose saved access list shuts the restoring account out (only
+// SYSTEM) still gets its other names linked: the check that the first name is
+// the file this restore made reads only its attributes, which the folder
+// this restore made lets it read.
+func TestRestrictiveSavedListDoesNotStopLinkingTheOtherNames(t *testing.T) {
+	if !isRoot() || machineID() == "" {
+		t.Skip("restoring the saved owner needs an administrator prompt and machine identity")
+	}
+	lead := metaEntry{Path: "data/one", Kind: kindFile, SD: sdBytes(t, "O:BAG:SYD:P(A;;FA;;;SY)"), FA: u32(faArchive), CT: oldTime.UnixNano()}
+	follow := metaEntry{Path: "data/two", Kind: kindFile, Hard: "data/one", SD: lead.SD, FA: lead.FA, CT: lead.CT}
+	s := winBackup(t, map[string]string{"data/one": "same", "data/two": "same"}, []metaEntry{{Path: "data", Kind: kindDir}, lead, follow}, machineID())
+	dest := t.TempDir()
+	res, log := restoreWin(t, s, signedManifest(t, s.manifest), dest, false, false)
+	if res.HardLinks != 1 {
+		t.Fatalf("hard links %d, want 1:\n%s", res.HardLinks, log)
+	}
+	assertOneFile(t, dest, "data/one", "data/two")
+}
