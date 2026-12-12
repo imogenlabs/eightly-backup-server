@@ -1117,6 +1117,12 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 		if !unsafe {
 			return writeInPlace(root, name, before, entries, fetch, me, pol, res)
 		}
+		if runtime.GOOS == "windows" {
+			// A new file would get its folder's access list, which can be
+			// wider than the one of the file it replaces, and no saved list
+			// goes on it: refused before anything is written.
+			return 0, fmt.Errorf("it has other names (hard links) and must be restored as a separate file, which would not keep its access list; restore into an empty folder, or as administrator with the key so its saved access list goes on it")
+		}
 		// Put in place as a new file that is no more open than the one it
 		// replaces (the umask can only close it further).
 		perm = before.Mode().Perm()
