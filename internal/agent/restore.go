@@ -1489,26 +1489,30 @@ func foldName(s string) string {
 // canAddWithoutReplacing reports whether dest's file system can add a name
 // without a chance of replacing one, which a restore without -overwrite
 // needs: with a hard link, or else a rename that refuses a taken name.
+// It works in a new folder of its own, so no name in the restore folder is
+// ever touched.
 func canAddWithoutReplacing(root *os.Root) error {
-	var b [6]byte
-	rand.Read(b[:])
-	a := ".ebs-link-" + hex.EncodeToString(b[:])
+	pd, err := makeProbeDir(root, ".")
+	if err != nil {
+		return err
+	}
+	defer root.Remove(pd) // only once empty: anything else put there stays
+	a, b := filepath.Join(pd, "a"), filepath.Join(pd, "b")
 	f, err := root.OpenFile(a, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
 	f.Close()
-	err = publishLink(root, a, a+"-2")
+	defer root.Remove(a)
+	err = publishLink(root, a, b)
 	if err != nil && linkUnsupported(err) {
-		if err = renameNoReplace(root, a, a+"-2"); err == nil {
-			return root.Remove(a + "-2")
-		}
+		beforeProbeRename(b)
+		err = renameNoReplace(root, a, b)
 	}
-	root.Remove(a)
 	if err != nil {
 		return err
 	}
-	return root.Remove(a + "-2")
+	return root.Remove(b)
 }
 
 // sameItem reports whether two Lstat results are the same unchanged item. The
