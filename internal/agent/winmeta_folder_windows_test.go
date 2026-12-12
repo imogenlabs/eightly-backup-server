@@ -4,7 +4,9 @@ package agent
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -53,5 +55,56 @@ func TestWindowsRestoreFolderFields(t *testing.T) {
 	}
 	if fi, err := os.Stat(p); err != nil || fi.ModTime().UnixNano() != e.MTime {
 		t.Errorf("modified time after restoring children: %v %v", fi, err)
+	}
+}
+
+func TestWindowsRefuseReplacedFolder(t *testing.T) {
+	for _, kind := range []string{"junction", "folder"} {
+		t.Run(kind, func(t *testing.T) {
+			e := savedFolder(t, "docs")
+			s := winBackup(t, map[string]string{"trigger": "data"}, []metaEntry{e}, machineID())
+			cfg := newRestoreTest(t, s)
+			cfg.MasterKey = signedManifest(t, s.manifest)
+			dest := t.TempDir()
+			p := filepath.Join(dest, e.Path)
+			target := filepath.Join(dest, "target")
+			if err := os.Mkdir(target, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(target, "keep"), []byte("safe"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			before := sddl(t, target)
+			swapped := false
+			withHooks(t, nil, func() {
+				if !strings.Contains(sddl(t, p), "D:P(A;;FA;;;"+curUserSID(t)+")") {
+					t.Error("new folder was not private")
+				}
+				if err := os.Rename(p, p+"-old"); err != nil {
+					t.Fatal(err)
+				}
+				if kind == "junction" {
+					if out, err := exec.Command("cmd", "/c", "mklink", "/J", p, target).CombinedOutput(); err != nil {
+						t.Fatalf("junction: %v %s", err, out)
+					}
+				} else {
+					if err := os.Rename(target, p); err != nil {
+						t.Fatal(err)
+					}
+					target = p
+				}
+				swapped = true
+			})
+			_, err := Restore(cfg, "2026-01-01T00:00:00Z", dest, nil)
+			if !swapped || err == nil || !strings.Contains(err.Error(), e.Path) {
+				t.Fatalf("swap=%v restore=%v", swapped, err)
+			}
+			if sddl(t, target) != before || fileAttrs(t, target)&faHidden != 0 {
+				t.Error("replacement metadata changed")
+			}
+			if b, err := os.ReadFile(filepath.Join(target, "keep")); err != nil || string(b) != "safe" {
+				t.Fatalf("contents %q %v", b, err)
+			}
+		})
 	}
 }
