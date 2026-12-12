@@ -40,8 +40,8 @@ type RestoreResult struct {
 	SkippedLinks  int `json:"skipped_links,omitempty"`
 	SkippedAttrs  int `json:"skipped_attrs,omitempty"`
 	WithheldAttrs int `json:"withheld_attrs,omitempty"`
-	// Windows files given their attributes and creation time, given their
-	// owner and access list too, and files whose owner and access list were
+	// Windows items given their attributes and creation time, given their
+	// owner and access list too, and items whose owner and access list were
 	// left off.
 	WinAttrs    int `json:"win_attrs,omitempty"`
 	WinPerms    int `json:"win_perms,omitempty"`
@@ -61,7 +61,9 @@ type RestoreResult struct {
 	// published is what this restore put in each folder, so that with
 	// -overwrite a second backup name the file system treats as the same as
 	// the first (a case-insensitive folder) is caught instead of replacing it.
-	published map[string]map[string][]publishedItem // folder -> folded name
+	published  map[string]map[string][]publishedItem // folder -> folded name
+	winFolders map[string]fileID                     // identity at creation, checked before applying metadata
+	winPrivate map[string]bool                       // folders made owner-only: their saved access list goes back
 	// groups maps a hard-linked file's first name to its other names.
 	groups     map[string][]string
 	idsByDir   map[string]bool        // see idsSurviveRename
@@ -329,6 +331,9 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	if err := precheck(root, plan, dest, cfg.Overwrite); err != nil {
 		return nil, err
 	}
+	if err := probeWinLists(root, plan, meta, pol); err != nil {
+		return nil, err
+	}
 	if err := checkCollisions(root, plan); err != nil {
 		return nil, err
 	}
@@ -346,7 +351,18 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	// always made them (0755, less the umask, with any default ACL).
 	kept := func(d string) bool {
 		e, ok := meta[d]
-		return ok && e.Kind == kindDir && pol.perms && e.Mode != nil
+		return ok && e.Kind == kindDir && ((pol.perms && e.Mode != nil) || winKept(&e, pol))
+	}
+	// As for files, a Windows folder is made owner-only only when its saved
+	// access list will go on it; otherwise it gets the access a new folder
+	// gets there.
+	for _, d := range plan.dirs {
+		if e, ok := meta[d]; ok && e.Kind == kindDir && winReplaces(&e, pol) {
+			if result.winPrivate == nil {
+				result.winPrivate = map[string]bool{}
+			}
+			result.winPrivate[d] = true
+		}
 	}
 	created, err := makeFolders(root, plan.dirs, kept, result)
 	finished := false
@@ -556,7 +572,7 @@ type metaPolicy struct {
 	acls    bool
 	xattrs  bool // ordinary extended attributes (user.* on Linux)
 	system  bool // file capabilities (security.capability)
-	// Windows: attributes and creation time of files; their owner, group and
+	// Windows: attributes and creation time of files and folders; their owner, group and
 	// access list; and why the last were left off.
 	winAttrs bool
 	winSD    bool
@@ -978,12 +994,16 @@ func precheck(root *os.Root, p *restorePlan, dest string, overwrite bool) error 
 func makeFolders(root *os.Root, dirs []string, kept func(string) bool, res *RestoreResult) ([]string, error) {
 	var created []string
 	for _, d := range dirs {
-		perm := os.FileMode(0o755)
-		if kept(d) {
-			perm = 0o700
-		}
 		name := filepath.FromSlash(d)
-		err := root.Mkdir(name, perm)
+		var err error
+		switch {
+		case !kept(d):
+			err = root.Mkdir(name, 0o755)
+		case runtime.GOOS == "windows":
+			err = makeWinFolder(root, d, res)
+		default:
+			err = root.Mkdir(name, 0o700)
+		}
 		if err == nil {
 			created = append(created, d)
 			res.note(root, name)
@@ -1018,6 +1038,13 @@ func finishFolders(root *os.Root, created []string, meta map[string]metaEntry, p
 		d := created[i]
 		e, has := meta[d]
 		has = has && e.Kind == kindDir
+		if has {
+			res.countWinWithheld(&e, pol)
+			if winKept(&e, pol) {
+				keep(wrap(d, finishWinFolder(root, d, e, pol, res)))
+				continue
+			}
+		}
 		f, err := root.Open(filepath.FromSlash(d))
 		if err != nil {
 			keep(fmt.Errorf("%s: %w", d, err))

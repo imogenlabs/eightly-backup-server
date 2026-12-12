@@ -77,7 +77,7 @@ type metaEntry struct {
 	Target  string            `json:"l,omitempty"` // a link's target, as text
 	TargetB []byte            `json:"lb,omitempty"`
 	Xattrs  map[string][]byte `json:"x,omitempty"`
-	// Windows, files only: the security descriptor in self-relative form
+	// Windows files and folders: the security descriptor in self-relative form
 	// (owner, group and access list; never the audit list), the attribute
 	// bits and the creation time (Unix nanoseconds). Older agents and other
 	// systems ignore them.
@@ -175,7 +175,7 @@ type metaRecorder struct {
 	// unreadAttrs counts extended attributes this user or file system would
 	// not let the backup read.
 	unreadAttrs int
-	// Windows files kept with their attributes, and with an owner and access
+	// Windows items kept with their attributes, and with an owner and access
 	// list; and files whose attributes or access list could not be read.
 	winFiles, winPerms, unreadWin int
 	// noAttrs lists the parts read without their attributes.
@@ -207,9 +207,7 @@ func (r *metaRecorder) add(e metaEntry) {
 		return
 	}
 	r.seen[e.Path] = e.Kind
-	if e.Kind != kindFile {
-		e.SD, e.FA, e.CT = nil, nil, 0 // only files keep Windows fields
-	}
+	e.filterWinFields()
 	if e.ACL != nil && (len(*e.ACL) > maxMacACL || strings.ContainsRune(*e.ACL, 0) || !utf8.ValidString(*e.ACL)) {
 		e.ACL = nil
 		r.droppedAttrs++
@@ -368,9 +366,7 @@ func decodeMeta(r io.Reader) (metaHeader, map[string]metaEntry, error) {
 			return h, nil, err
 		}
 		e = e.fromWire()
-		if e.Kind != kindFile {
-			e.SD, e.FA, e.CT = nil, nil, 0 // folders and links never carry Windows fields
-		}
+		e.filterWinFields()
 		if err := checkMetaEntry(e); err != nil {
 			if e.Kind == kindLink && runtime.GOOS == "windows" {
 				h.SkippedLinks++
