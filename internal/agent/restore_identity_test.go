@@ -88,8 +88,12 @@ func TestSameContentsSwapDependsOnTheDrive(t *testing.T) {
 	dir := existing(t)
 	stable := (&RestoreResult{}).idsSurviveRename(openTestRoot(t, dir), ".")
 	withHooks(t, nil, func() {
-		os.WriteFile(filepath.Join(dir, "other"), []byte("abc"), 0o600)
-		os.Rename(filepath.Join(dir, "other"), filepath.Join(dir, "f"))
+		if err := os.WriteFile(filepath.Join(dir, "other"), []byte("abc"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(dir, "other"), filepath.Join(dir, "f")); err != nil {
+			t.Fatal(err)
+		}
 	})
 	err := restoreOver(t, dir)
 	if stable && (err == nil || !strings.Contains(err.Error(), "replaced by something else")) {
