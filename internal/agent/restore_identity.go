@@ -26,6 +26,10 @@ var publishedSameFile = os.SameFile
 // it to swap the file at that moment.
 var afterPublish = func() {}
 
+// beforeProbeRename is called just before the file-ID probe renames onto its
+// own file; tests use it to swap that file.
+var beforeProbeRename = func(name string) {}
+
 // idsSurviveRename reports, once per folder, whether files in dir (a path in
 // the restore folder, "." for its top) keep their ID through a rename. When it
 // cannot tell, it says no.
@@ -60,9 +64,19 @@ func (r *RestoreResult) probeIDs(root *os.Root, dir string) bool {
 		return false
 	}
 	g.Close()
-	defer root.Remove(b)
+	mine, err := root.Lstat(b)
+	if err != nil {
+		return false
+	}
+	defer func() { removeIfSame(root, b, mine) }()
 	before, err := root.Lstat(a)
 	if err != nil {
+		return false
+	}
+	beforeProbeRename(b)
+	// The probe replaces only its own file: if anything else has taken the
+	// name since, it is left as it is and the answer is no.
+	if now, err := root.Lstat(b); err != nil || !sameItem(mine, now) {
 		return false
 	}
 	if err := root.Rename(a, b); err != nil {
@@ -72,7 +86,15 @@ func (r *RestoreResult) probeIDs(root *os.Root, dir string) bool {
 	if err != nil {
 		return false
 	}
+	mine = after
 	return publishedSameFile(before, after)
+}
+
+// removeIfSame removes name only if it still holds the item info describes.
+func removeIfSame(root *os.Root, name string, info os.FileInfo) {
+	if now, err := root.Lstat(name); err == nil && sameItem(info, now) {
+		root.Remove(name)
+	}
 }
 
 // contentSum hashes what is written through it.

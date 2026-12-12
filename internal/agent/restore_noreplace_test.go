@@ -177,3 +177,28 @@ func TestWithoutOverwriteOrHardLinksAddsButNeverReplaces(t *testing.T) {
 		t.Fatalf("temporary files left behind: %v", left)
 	}
 }
+
+// The file-ID probe renames onto its own file only: a file that has taken its
+// name meanwhile is left as it is.
+func TestFileIDProbeNeverReplacesAnotherFile(t *testing.T) {
+	dir := t.TempDir()
+	root := openTestRoot(t, dir)
+	var swapped string
+	saved := beforeProbeRename
+	t.Cleanup(func() { beforeProbeRename = saved })
+	beforeProbeRename = func(name string) {
+		p := filepath.Join(dir, name)
+		os.Remove(p)
+		if err := os.WriteFile(p, []byte("theirs"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped = p
+	}
+	res := &RestoreResult{}
+	if res.idsSurviveRename(root, ".") {
+		t.Fatal("the probe answered yes after its file was swapped")
+	}
+	if got, err := os.ReadFile(swapped); err != nil || string(got) != "theirs" {
+		t.Fatalf("the file that took the probe's name was replaced or removed: %q %v", got, err)
+	}
+}
