@@ -11,9 +11,9 @@ import (
 )
 
 // A name of a file that has other names (hard links), restored on its own
-// with -overwrite while no saved access list goes on it, would become a new
-// file with its folder's access, which can be wider than the file it
-// replaces. The restore refuses instead, and the file is left as it was.
+// with -overwrite while no saved access list goes on it, becomes a new file.
+// It is never more open than the file it replaces: it gets that file's own
+// access list, not its folder's.
 func TestSplittingALinkedFileNeverWidensItsAccess(t *testing.T) {
 	dir := t.TempDir()
 	old := filepath.Join(dir, "two")
@@ -31,14 +31,17 @@ func TestSplittingALinkedFileNeverWidensItsAccess(t *testing.T) {
 	}
 	res := &RestoreResult{followerOf: map[string]string{"two": "one"}}
 	_, err = writeRestoredFileFrom(openTestRoot(t, dir), "two", fi, []chunkfmt.DynamicEntry{{EndOffset: 3}}, abc, nil, metaPolicy{}, true, res)
-	if err == nil {
-		t.Fatal("a linked file was replaced by one with its folder's access")
+	if err != nil {
+		t.Fatal(err)
 	}
 	if got := sddl(t, old); got != before {
-		t.Fatalf("access list changed: %s, was %s", got, before)
+		t.Fatalf("the separate file has another access list: %s, the replaced file had %s", got, before)
 	}
-	if b, _ := os.ReadFile(old); string(b) != "theirs" {
-		t.Fatalf("contents changed: %q", b)
+	if b, _ := os.ReadFile(old); string(b) != "abc" {
+		t.Fatalf("contents %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "other")); string(b) != "theirs" {
+		t.Fatalf("the other name changed: %q", b)
 	}
 }
 
