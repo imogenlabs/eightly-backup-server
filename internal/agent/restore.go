@@ -1237,6 +1237,7 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 	if err := checkPublished(root, name, wfi, sum); err != nil {
 		return written, err
 	}
+	afterCheck()
 	if closeAfterCheck {
 		if now, lerr := root.Lstat(name); lerr == nil && now.Mode().IsRegular() {
 			if err := root.Chmod(name, now.Mode()&^0o400); err != nil {

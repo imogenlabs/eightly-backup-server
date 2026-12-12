@@ -27,6 +27,10 @@ var publishedSameFile = os.SameFile
 // it to swap the file at that moment.
 var afterPublish = func() {}
 
+// afterCheck is called right after a published file passed its check; tests
+// use it to swap the file at that moment.
+var afterCheck = func() {}
+
 // beforeProbeRename is called just before the file-ID probe renames onto its
 // own file; tests use it to swap that file.
 var beforeProbeRename = func(name string) {}
