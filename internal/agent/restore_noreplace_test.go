@@ -107,3 +107,40 @@ func TestOverwriteWithoutHardLinksAddsAndReplaces(t *testing.T) {
 		t.Fatalf("temporary files left behind: %v", left)
 	}
 }
+
+// Without -overwrite, a drive without hard links is no longer refused: the
+// file is added by a rename that refuses a taken name, and a file that
+// appears meanwhile is still left as it is.
+func TestWithoutOverwriteOrHardLinksAddsButNeverReplaces(t *testing.T) {
+	noHardLinks(t)
+	dir := t.TempDir()
+	root := openTestRoot(t, dir)
+	if err := canAddWithoutReplacing(root); err != nil {
+		t.Fatalf("a drive with a rename that refuses a taken name was refused: %v", err)
+	}
+	if _, err := writeRestoredFileFrom(root, "new", nil, []chunkfmt.DynamicEntry{{EndOffset: 3}}, abc, nil, metaPolicy{perms: true}, false, &RestoreResult{}); err != nil {
+		t.Fatalf("adding at an empty name: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "new")); string(got) != "abc" {
+		t.Fatalf("new holds %q", got)
+	}
+	out := filepath.Join(dir, "late")
+	fetch := func(d string) ([]byte, error) {
+		if _, err := os.Stat(out); err != nil {
+			if err := os.WriteFile(out, []byte("theirs"), 0o600); err != nil {
+				return nil, err
+			}
+		}
+		return abc(d)
+	}
+	_, err := writeRestoredFileFrom(root, "late", nil, []chunkfmt.DynamicEntry{{EndOffset: 3}}, fetch, nil, metaPolicy{perms: true}, false, &RestoreResult{})
+	if err == nil || !strings.Contains(err.Error(), "appeared") {
+		t.Fatalf("err = %v", err)
+	}
+	if got, _ := os.ReadFile(out); string(got) != "theirs" {
+		t.Fatalf("the file that appeared was replaced: %q", got)
+	}
+	if left := leftTemps(t, dir); len(left) != 0 {
+		t.Fatalf("temporary files left behind: %v", left)
+	}
+}

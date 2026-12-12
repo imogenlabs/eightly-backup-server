@@ -335,7 +335,7 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	// 3: a restore that must never replace anything needs hard links; find
 	// out before anything is written.
 	if !cfg.Overwrite && len(files) > 0 {
-		if err := canLink(root); err != nil {
+		if err := canAddWithoutReplacing(root); err != nil {
 			return nil, fmt.Errorf("refusing to restore: this file system cannot add a file without a chance of replacing one (%v); restore into an empty folder and pass -overwrite", err)
 		}
 	}
@@ -1483,9 +1483,9 @@ func foldName(s string) string {
 	return norm.NFC.String(cases.Fold().String(strings.ToUpper(norm.NFC.String(s))))
 }
 
-// canLink reports whether dest's file system can add a name with a hard link,
+// canAddWithoutReplacing reports whether dest's file system can add a name with a hard link,
 // which a restore without -overwrite needs to never replace anything.
-func canLink(root *os.Root) error {
+func canAddWithoutReplacing(root *os.Root) error {
 	var b [6]byte
 	rand.Read(b[:])
 	a := ".ebs-link-" + hex.EncodeToString(b[:])
@@ -1495,7 +1495,7 @@ func canLink(root *os.Root) error {
 	}
 	f.Close()
 	defer root.Remove(a)
-	if err := root.Link(a, a+"-2"); err != nil {
+	if err := publishLink(root, a, a+"-2"); err != nil {
 		return err
 	}
 	return root.Remove(a + "-2")
