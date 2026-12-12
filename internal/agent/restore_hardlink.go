@@ -162,13 +162,19 @@ func (r *RestoreResult) inPlaceUnsafe(root *os.Root, rel, name string, entries [
 	if len(r.groups[rel]) == 0 && !follower {
 		return false, nil
 	}
-	f, err := root.Open(name)
+	// Never a blocking open: something else (a FIFO) may have taken the name
+	// since the restore looked.
+	f, err := root.OpenFile(name, os.O_RDONLY|noFollow, 0)
 	if err != nil {
 		// Reading is refused for a file such as mode 0200; writeInPlace opens
 		// it for writing, so the link count is read the same way.
 		if f, err = root.OpenFile(name, os.O_WRONLY|noFollow, 0); err != nil {
 			return true, nil // cannot tell how many names it has: a new file is the safe way
 		}
+	}
+	if fi, serr := f.Stat(); serr != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return true, nil // not a regular file now: never written into
 	}
 	n, err := linkCount(f)
 	f.Close()
