@@ -60,3 +60,29 @@ func TestWindowsDriveCheckOnlyWhenAListGoesBack(t *testing.T) {
 		t.Fatalf("not restored: %v", err)
 	}
 }
+
+// The start-of-restore check is made in the restore folder. If that folder
+// does not let this account add a file there (but the subfolder that receives
+// the restored file does), the check cannot run; the restore goes on, and
+// every item is still checked when it is made.
+func TestWindowsDriveCheckThatCannotRunDoesNotStopTheRestore(t *testing.T) {
+	e := savedFolder(t, "docs/f")
+	e.Kind = kindFile
+	s := winBackup(t, map[string]string{"docs/f": "data"}, []metaEntry{e}, machineID())
+	dest := t.TempDir()
+	docs := filepath.Join(dest, "docs")
+	if err := os.Mkdir(docs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	me := curUserSID(t)
+	setProtectedACL(t, docs, "(A;OICI;FA;;;"+me+")(A;OICI;FA;;;SY)")
+	// The restore folder itself: read, list and traverse only (no add file).
+	setProtectedACL(t, dest, "(A;;0x1200a9;;;"+me+")(A;;FA;;;SY)")
+	t.Cleanup(func() { setProtectedACL(t, dest, "(A;OICI;FA;;;"+me+")(A;OICI;FA;;;SY)") })
+	if _, log := restoreWin(t, s, signedManifest(t, s.manifest), dest, true, false); !strings.Contains(log, "restored docs/f") {
+		t.Fatalf("not restored:\n%s", log)
+	}
+	if b, err := os.ReadFile(filepath.Join(docs, "f")); err != nil || string(b) != "data" {
+		t.Fatalf("contents %q %v", b, err)
+	}
+}
