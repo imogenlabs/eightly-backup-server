@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -98,23 +99,27 @@ func TestAnotherMachineNeverGetsItsDescriptorsApplied(t *testing.T) {
 	}
 }
 
-// Folders and links never carry Windows fields, on the way in or the way out.
-func TestFoldersNeverCarryWindowsFields(t *testing.T) {
+// Links never carry Windows fields. Folders keep them on Windows (EBS-233:
+// they are put back there) and drop them on other systems; files keep them.
+// This replaces the files-only rule the test held before folders were kept.
+func TestWindowsFieldsOnFoldersAndLinks(t *testing.T) {
 	fa := uint32(faHidden)
 	sd := tinySD(sdSelfRelBit)
+	folderKeeps := runtime.GOOS == "windows"
 	rec := &metaRecorder{}
 	rec.add(metaEntry{Path: "d", Kind: kindDir, SD: sd, FA: &fa, CT: 5})
 	rec.add(metaEntry{Path: "f", Kind: kindFile, SD: sd, FA: &fa, CT: 5})
 	for _, e := range rec.entries {
-		if e.Kind == kindDir && (e.SD != nil || e.FA != nil || e.CT != 0) {
-			t.Fatalf("the recorder kept Windows fields on a folder: %+v", e)
+		kept := e.SD != nil && e.FA != nil && e.CT != 0
+		if e.Kind == kindDir && kept != folderKeeps {
+			t.Fatalf("the recorder kept Windows fields on a folder: %v, want %v: %+v", kept, folderKeeps, e)
 		}
-		if e.Kind == kindFile && (e.SD == nil || e.FA == nil || e.CT == 0) {
+		if e.Kind == kindFile && !kept {
 			t.Fatalf("the recorder lost Windows fields on a file: %+v", e)
 		}
 	}
-	// A backup that does carry them on a folder (made by something else, or
-	// tampered with): they are ignored on restore.
+	// Read back from a backup: a link's are always ignored, a folder's only
+	// off Windows.
 	raw := []metaEntry{{Path: "d", Kind: kindDir, SD: sd, FA: &fa, CT: 5}, {Path: "d/l", Kind: kindLink, Target: "x", SD: sd, FA: &fa, CT: 5}, {Path: "d/f", Kind: kindFile, SD: sd}}
 	parts, err := encodeMetaWith(metaHeader{OS: "windows", Machine: "m"}, raw)
 	if err != nil {
@@ -127,10 +132,11 @@ func TestFoldersNeverCarryWindowsFields(t *testing.T) {
 	if h.Machine != "m" {
 		t.Errorf("machine identity lost: %+v", h)
 	}
-	for _, p := range []string{"d", "d/l"} {
-		if e := got[p]; e.SD != nil || e.FA != nil || e.CT != 0 {
-			t.Errorf("%s kept Windows fields on restore: %+v", p, e)
-		}
+	if e := got["d/l"]; e.SD != nil || e.FA != nil || e.CT != 0 {
+		t.Errorf("a link kept Windows fields on restore: %+v", e)
+	}
+	if e := got["d"]; (e.SD != nil && e.FA != nil && e.CT != 0) != folderKeeps {
+		t.Errorf("folder Windows fields on restore: %+v, want kept=%v", e, folderKeeps)
 	}
 	if len(got["d/f"].SD) == 0 {
 		t.Error("a file lost its descriptor")
