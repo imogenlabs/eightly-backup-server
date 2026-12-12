@@ -335,7 +335,7 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	// 3: a restore that must never replace anything needs hard links; find
 	// out before anything is written.
 	if !cfg.Overwrite && len(files) > 0 {
-		if err := canLink(root); err != nil {
+		if err := canAddWithoutReplacing(root); err != nil {
 			return nil, fmt.Errorf("refusing to restore: this file system cannot add a file without a chance of replacing one (%v); restore into an empty folder and pass -overwrite", err)
 		}
 	}
@@ -1303,17 +1303,20 @@ func writeInPlace(root *os.Root, name string, before os.FileInfo, entries []chun
 	return written, nil
 }
 
+// publishLink adds the finished file at its name; tests replace it to stand in
+// for a file system without hard links.
+var publishLink = func(root *os.Root, oldname, newname string) error { return root.Link(oldname, newname) }
+
 var errSameName = errors.New("another name in the backup is the same name in this folder on this file system; restore onto one that tells them apart")
 
 // publish puts a finished temporary file at name. Without overwrite it never
-// replaces anything: it uses a hard link, and a file system without them is
-// refused rather than risk replacing a file that appears meanwhile.
+// replaces anything: it uses a hard link, or on a file system without them a
+// rename that refuses a taken name (addByRename).
 //
 // before is what was at the name when this file was planned (nil if
 // nothing); with -overwrite (overwrite) exactly that item may be replaced, and
 // if something else is there now it is left as it is. A name that was empty is
-// added without replacing; only a file system without hard links falls back to
-// a rename.
+// added without replacing.
 func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool, res *RestoreResult) error {
 	if overwrite && before != nil {
 		now, err := root.Lstat(name)
@@ -1339,7 +1342,7 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 		res.note(root, name)
 		return nil
 	}
-	err := root.Link(tmp, name)
+	err := publishLink(root, tmp, name)
 	switch {
 	case err == nil:
 		res.note(root, name)
@@ -1351,11 +1354,17 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 		return nil
 	case errors.Is(err, fs.ErrExist):
 		return fmt.Errorf("something appeared at this name while the restore ran, and was left as it is")
-	case overwrite && linkUnsupported(err):
+	case linkUnsupported(err):
 		if res.clashes(root, name) {
 			return errSameName
 		}
-		if err := root.Rename(tmp, name); err != nil {
+		if err := addByRename(root, tmp, name, overwrite); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				return fmt.Errorf("something appeared at this name while the restore ran, and was left as it is")
+			}
+			if errors.Is(err, errors.ErrUnsupported) {
+				return fmt.Errorf("this file system cannot add a file without a chance of replacing one (%v); restore into an empty folder and pass -overwrite", err)
+			}
 			return err
 		}
 		res.note(root, name)
@@ -1363,6 +1372,24 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 	default:
 		return fmt.Errorf("this file system cannot add a file without a chance of replacing one (%v); restore into an empty folder and pass -overwrite", err)
 	}
+}
+
+// addByRename puts tmp at the empty name name without replacing anything that
+// has appeared there: the rename itself refuses a name that is taken. On a
+// file system that offers no such rename it returns an error that is
+// errors.ErrUnsupported, unless lookFirst (-overwrite) allows looking at the
+// name and then renaming onto it, which leaves the moment between the two.
+func addByRename(root *os.Root, tmp, name string, lookFirst bool) error {
+	err := renameNoReplace(root, tmp, name)
+	if !lookFirst || !errors.Is(err, errors.ErrUnsupported) {
+		return err
+	}
+	if _, lerr := root.Lstat(name); lerr == nil {
+		return fs.ErrExist
+	} else if !errors.Is(lerr, fs.ErrNotExist) {
+		return lerr
+	}
+	return root.Rename(tmp, name)
 }
 
 // restoreLink makes a symbolic link with the target the backup kept, written
@@ -1459,22 +1486,33 @@ func foldName(s string) string {
 	return norm.NFC.String(cases.Fold().String(strings.ToUpper(norm.NFC.String(s))))
 }
 
-// canLink reports whether dest's file system can add a name with a hard link,
-// which a restore without -overwrite needs to never replace anything.
-func canLink(root *os.Root) error {
-	var b [6]byte
-	rand.Read(b[:])
-	a := ".ebs-link-" + hex.EncodeToString(b[:])
+// canAddWithoutReplacing reports whether dest's file system can add a name
+// without a chance of replacing one, which a restore without -overwrite
+// needs: with a hard link, or else a rename that refuses a taken name.
+// It works in a new folder of its own, so no name in the restore folder is
+// ever touched.
+func canAddWithoutReplacing(root *os.Root) error {
+	pd, err := makeProbeDir(root, ".")
+	if err != nil {
+		return err
+	}
+	defer root.Remove(pd) // only once empty: anything else put there stays
+	a, b := filepath.Join(pd, "a"), filepath.Join(pd, "b")
 	f, err := root.OpenFile(a, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
 	f.Close()
 	defer root.Remove(a)
-	if err := root.Link(a, a+"-2"); err != nil {
+	err = publishLink(root, a, b)
+	if err != nil && linkUnsupported(err) {
+		beforeProbeRename(b)
+		err = renameNoReplace(root, a, b)
+	}
+	if err != nil {
 		return err
 	}
-	return root.Remove(a + "-2")
+	return root.Remove(b)
 }
 
 // sameItem reports whether two Lstat results are the same unchanged item. The

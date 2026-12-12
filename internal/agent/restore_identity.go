@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -26,6 +27,10 @@ var publishedSameFile = os.SameFile
 // it to swap the file at that moment.
 var afterPublish = func() {}
 
+// beforeProbeRename is called just before the file-ID probe renames onto its
+// own file; tests use it to swap that file.
+var beforeProbeRename = func(name string) {}
+
 // idsSurviveRename reports, once per folder, whether files in dir (a path in
 // the restore folder, "." for its top) keep their ID through a rename. When it
 // cannot tell, it says no.
@@ -42,8 +47,14 @@ func (r *RestoreResult) idsSurviveRename(root *os.Root, dir string) bool {
 
 func (r *RestoreResult) probeIDs(root *os.Root, dir string) bool {
 	// The way a file is put in place over an existing name: rename one file
-	// over another and see whether it kept its ID.
-	a, f, err := createRestoreTemp(root, dir, 0o600)
+	// over another and see whether it kept its ID. It is done in a new folder
+	// of the probe's own, so no name in the restore folder is ever touched.
+	pd, err := makeProbeDir(root, dir)
+	if err != nil {
+		return false
+	}
+	defer root.Remove(pd) // only once empty: anything else put there stays
+	a, f, err := createRestoreTemp(root, filepath.ToSlash(pd), 0o600)
 	if err != nil {
 		return false
 	}
@@ -54,15 +65,25 @@ func (r *RestoreResult) probeIDs(root *os.Root, dir string) bool {
 	// a name of another length takes another entry.
 	var rnd [3]byte
 	rand.Read(rnd[:])
-	b := filepath.Join(filepath.FromSlash(dir), ".i"+hex.EncodeToString(rnd[:]))
+	b := filepath.Join(pd, ".i"+hex.EncodeToString(rnd[:]))
 	g, err := root.OpenFile(b, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return false
 	}
 	g.Close()
-	defer root.Remove(b)
+	mine, err := root.Lstat(b)
+	if err != nil {
+		return false
+	}
+	defer func() { removeIfSame(root, b, mine) }()
 	before, err := root.Lstat(a)
 	if err != nil {
+		return false
+	}
+	beforeProbeRename(b)
+	// The probe replaces only its own file: if anything else has taken the
+	// name since, it is left as it is and the answer is no.
+	if now, err := root.Lstat(b); err != nil || !sameItem(mine, now) {
 		return false
 	}
 	if err := root.Rename(a, b); err != nil {
@@ -72,7 +93,35 @@ func (r *RestoreResult) probeIDs(root *os.Root, dir string) bool {
 	if err != nil {
 		return false
 	}
+	mine = after
 	return publishedSameFile(before, after)
+}
+
+// makeProbeDir makes a new, private folder in dir (a slash path in the
+// restore folder) for a drive probe to work in, and returns its path. The
+// probe removes what it made there by name, then the folder, which goes only
+// if nothing else was put in it.
+func makeProbeDir(root *os.Root, dir string) (string, error) {
+	for i := 0; i < 100; i++ {
+		var b [6]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return "", err
+		}
+		p := filepath.Join(filepath.FromSlash(dir), ".ebs-probe-"+hex.EncodeToString(b[:]))
+		err := root.Mkdir(p, 0o700)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		return p, err
+	}
+	return "", fmt.Errorf("could not make a folder for a drive check in %s", dir)
+}
+
+// removeIfSame removes name only if it still holds the item info describes.
+func removeIfSame(root *os.Root, name string, info os.FileInfo) {
+	if now, err := root.Lstat(name); err == nil && sameItem(info, now) {
+		root.Remove(name)
+	}
 }
 
 // contentSum hashes what is written through it.
