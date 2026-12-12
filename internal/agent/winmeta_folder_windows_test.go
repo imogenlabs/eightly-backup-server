@@ -3,6 +3,8 @@
 package agent
 
 import (
+	"errors"
+	"golang.org/x/sys/windows"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -126,5 +128,37 @@ func TestWindowsExistingFolderKeepsItsDescriptor(t *testing.T) {
 	}
 	if res.WinPerms != 1 || sddl(t, filepath.Join(p, "new")) != sddl2(t, child.SD) {
 		t.Error("only the new folder should receive its saved descriptor")
+	}
+}
+
+func TestWindowsProbeBeforeCreatingFolders(t *testing.T) {
+	saved := ownerOnlyCheck
+	t.Cleanup(func() { ownerOnlyCheck = saved })
+	ownerOnlyCheck = func(windows.Handle, string) error { return errors.New("drive dropped the list") }
+	for _, kind := range []string{kindDir, kindFile} {
+		e := savedFolder(t, "parent/item")
+		e.Kind = kind
+		var files map[string]string
+		if kind == kindFile {
+			files = map[string]string{e.Path: "data"}
+		}
+		s := winBackup(t, files, []metaEntry{e}, machineID())
+		cfg := newRestoreTest(t, s)
+		cfg.MasterKey = signedManifest(t, s.manifest)
+		dest := t.TempDir()
+		_, err := Restore(cfg, "2026-01-01T00:00:00Z", dest, nil)
+		if !errors.Is(err, errCannotKeepList) || !strings.Contains(err.Error(), "-ignore-acls") {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		if items, err := os.ReadDir(dest); err != nil || len(items) != 0 {
+			t.Fatalf("%s: left behind %v %v", kind, items, err)
+		}
+		cfg.IgnoreACLs = true
+		if _, err := Restore(cfg, "2026-01-01T00:00:00Z", dest, nil); err != nil {
+			t.Fatal(err)
+		}
+		if creationTime(t, filepath.Join(dest, e.Path)).UnixNano() != e.CT {
+			t.Error("ignoring access lists lost creation time")
+		}
 	}
 }
