@@ -17,5 +17,5 @@ func TestZZDiagFolderBeforeFinish(t *testing.T) {
 	p := filepath.Join(dest, e.Path)
 	withHooks(t, nil, func() { t.Logf("DIAG before finish: %s", sddl(t, p)) })
 	res, err := Restore(cfg, "2026-01-01T00:00:00Z", dest, func(m string) { t.Logf("DIAG log: %s", m) })
-	t.Logf("DIAG err=%v res=%+v user=%s after=%s", err, res, curUserSID(t), sddl(t, p))
+	t.Errorf("DIAG err=%v res=%+v user=%s after=%s", err, res, curUserSID(t), sddl(t, p))
 }
