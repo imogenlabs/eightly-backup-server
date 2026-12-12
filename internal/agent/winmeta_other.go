@@ -23,3 +23,8 @@ func (*winFile) close()                                              {}
 func clearReadOnly(*os.Root, string, os.FileInfo) (func(bool) error, error) {
 	return func(bool) error { return nil }, nil
 }
+
+func captureWinFolder(string, *metaEntry, *metaRecorder)                                 {}
+func probeWinLists(*os.Root, *restorePlan, map[string]metaEntry, metaPolicy, bool) error { return nil }
+func makeWinFolder(*os.Root, string, *RestoreResult) error                               { return nil }
+func finishWinFolder(*os.Root, string, metaEntry, metaPolicy, *RestoreResult) error      { return nil }

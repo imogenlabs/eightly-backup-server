@@ -18,8 +18,7 @@ const shareAll = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FI
 
 // reopen gets a handle with other rights on the very file h is open on,
 // without opening anything by name, so it cannot be sent elsewhere by a link
-// swapped in meanwhile. Windows refuses this on a folder handle, which is why
-// only files keep Windows fields.
+// swapped in meanwhile. For folders Windows requires a new relative open instead.
 func reopen(f *os.File, access uint32) (windows.Handle, error) {
 	r, _, e := procReOpenFile.Call(f.Fd(), uintptr(access), shareAll, windows.FILE_FLAG_BACKUP_SEMANTICS)
 	runtime.KeepAlive(f)
@@ -135,16 +134,20 @@ func openWinFile(f *os.File, me *metaEntry, pol metaPolicy) (*winFile, error) {
 	if !winKept(me, pol) {
 		return nil, nil
 	}
-	access := uint32(windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES | windows.FILE_WRITE_ATTRIBUTES)
 	sd := pol.winSD && len(me.SD) > 0
-	if sd {
-		access |= windows.WRITE_DAC | windows.WRITE_OWNER
-	}
-	h, err := reopen(f, access)
+	h, err := reopen(f, winMetaAccess(sd))
 	if err != nil {
 		return nil, fmt.Errorf("get the rights to set its attributes: %w", err)
 	}
 	return &winFile{h: h, sd: sd, e: *me}, nil
+}
+
+func winMetaAccess(sd bool) uint32 {
+	access := uint32(windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES | windows.FILE_WRITE_ATTRIBUTES)
+	if sd {
+		access |= windows.WRITE_DAC | windows.WRITE_OWNER
+	}
+	return access
 }
 
 func (w *winFile) close() {
@@ -191,12 +194,13 @@ func (w *winFile) finish(me *metaEntry, pol metaPolicy, res *RestoreResult) erro
 		}
 		res.WinPerms++
 	}
-	if me.FA != nil {
-		fa := maskFA(*me.FA)
-		if fa == 0 {
-			fa = faNormal // zero would mean "leave as is"
+	if me.Kind == kindDir {
+		if err := w.setFolderTimes(); err != nil {
+			return fmt.Errorf("could not set its times: %w", err)
 		}
-		if err := w.setBasic(&fileBasicInfo{Attrs: fa}); err != nil {
+	}
+	if me.FA != nil {
+		if err := setAttrsOn(w.h, *me.FA); err != nil {
 			return fmt.Errorf("could not set its attributes: %w", err)
 		}
 	}

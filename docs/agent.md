@@ -95,16 +95,22 @@ A backup keeps each file's contents and, beside them, the folder tree as it was:
 It does not keep:
 
 - sockets and device files (skipped, and counted in the run's output);
-- Windows folder permissions: on Windows a folder keeps only its name and modified time (folder owners, access lists and attributes are not kept yet), and symbolic links are skipped and counted;
+- symbolic links on Windows (skipped and counted)
 - extended attributes and access lists of a Docker volume read through Docker (always without root, and as root when the volume's folder cannot be read directly), because Docker does not pass them on. Run the agent as root so it can read the volume directly, and check the backup's output for "read through Docker", which means they were not kept.
 
 A file with several names (hard links) is kept with all its names: the backup notes which names are one file, and a restore brings them back as one file with several names, so it takes the space of one file. Each name is still stored with its own contents, so an agent from before this change restores every name as a separate file, with the right contents. If a file changed while the backup read its names, those names are kept as separate files. This works on Linux, macOS and Windows (NTFS); on a volume that gives no stable file number, names are kept as separate files.
 
-### Windows files
+### Windows files and folders
 
-On Windows a backup also keeps, for each file, its owner, group and access list, its attributes (read-only, hidden, system, archive, not content indexed) and its creation time. The audit list is not kept. A file the account may not read the permissions of is still backed up; the agent counts those and says how many in the run's output.
+Windows backups keep the owner, group, access list, creation time and attributes of each file and folder. The saved attributes are read-only, hidden, system, archive and not content indexed. The agent counts items whose details it cannot read and continues the backup. It skips audit lists.
 
-A restore puts attributes and creation times back always (unless `-ignore-permissions`). It puts back owners and access lists only when all of these hold: the backup was checked with `-keyfile`, the restore runs at an administrator prompt, the backup was made on Windows, it was made on this same computer, and neither `-ignore-ownership` nor `-ignore-acls` is given. A backup restored on another computer, or without the key or administrator rights, leaves owners and access lists off and says so; a new file then gets the access of the folder it is restored into, so you can always read what you restored. With `-overwrite`, a file that already exists in that case is written in place and keeps its own owner and access list; only its attributes and creation time come back. Accounts are not mapped from one computer to another.
+The agent restores folder details when it creates a folder. Folders already in the destination keep their own settings, even with `-overwrite`.
+
+Attributes and creation times come back unless you pass `-ignore-permissions`. To restore owners, groups and access lists, run the restore as administrator on the original Windows computer and verify the backup with `-keyfile`. Leave off `-ignore-ownership` and `-ignore-acls`. The agent does not map accounts between computers.
+
+When the agent leaves off owners and access lists, it tells you why. New files inherit access from their folder. With `-overwrite`, existing files keep their owner and access list.
+
+If the destination cannot keep access lists, the restore stops before adding any files or folders from the backup. Choose an NTFS drive or pass `-ignore-acls` to restore without the saved owners and access lists.
 
 On Linux and macOS these Windows details are ignored: contents, folders and times come back.
 

@@ -8,11 +8,10 @@ import (
 	"strings"
 )
 
-// What a backup keeps of a Windows file besides its contents and modified
+// What a backup keeps of Windows files and folders besides their modified
 // time: the attribute bits (read-only, hidden, system, archive, not content
 // indexed), the creation time, and the owner, group and access list as a
-// self-relative security descriptor. Only files; folders keep their name and
-// modified time, as before. The audit list is never kept.
+// self-relative security descriptor. The audit list is never kept.
 
 const (
 	maxSDBytes = 64 << 10 // the largest descriptor a restore will apply
@@ -57,10 +56,34 @@ func sdControl(b []byte) uint16 { return binary.LittleEndian.Uint16(b[2:]) }
 
 const sdDACLProtected = 0x1000
 
-// hasWinFields says a file entry carries Windows attributes, times or a
-// descriptor.
+// Links never carry Windows fields. Other systems still ignore them on
+// folders. A missing descriptor is fine, but an empty descriptor with
+// no owner, group or lists is not a folder capture.
+func (e *metaEntry) filterWinFields() {
+	if e.Kind == kindFile {
+		return
+	}
+	if e.Kind == kindDir && runtime.GOOS == "windows" && !emptyDescriptor(e.SD) {
+		return
+	}
+	e.SD, e.FA, e.CT = nil, nil, 0
+}
+
+func emptyDescriptor(sd []byte) bool {
+	// Leave malformed descriptors for checkMetaEntry to reject.
+	if len(sd) == 0 || checkSD(sd) != nil {
+		return false
+	}
+	for i := 4; i < 20; i += 4 {
+		if binary.LittleEndian.Uint32(sd[i:]) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func hasWinFields(e *metaEntry) bool {
-	return e != nil && e.Kind == kindFile && (e.FA != nil || e.CT != 0 || len(e.SD) > 0)
+	return e != nil && (e.Kind == kindFile || e.Kind == kindDir) && (e.FA != nil || e.CT != 0 || len(e.SD) > 0)
 }
 
 // winKept says the restore puts this entry's Windows fields back.
@@ -97,14 +120,23 @@ func winRestoreNotes(meta map[string]metaEntry, pol metaPolicy, logf func(string
 	if runtime.GOOS != "windows" || pol.winSD {
 		return
 	}
-	n := 0
+	var files, folders int
 	for _, e := range meta {
-		if e.Kind == kindFile && len(e.SD) > 0 {
-			n++
+		if len(e.SD) == 0 {
+			continue
+		}
+		switch e.Kind {
+		case kindFile:
+			files++
+		case kindDir:
+			folders++
 		}
 	}
-	if n > 0 {
-		logf("owners and access lists are not restored for %d file(s): %s", n, pol.winWhy)
+	if files > 0 {
+		logf("owners and access lists are not restored for %d file(s): %s", files, pol.winWhy)
+	}
+	if folders > 0 {
+		logf("owners and access lists are not restored for %d folder(s): %s", folders, pol.winWhy)
 	}
 }
 
@@ -114,12 +146,12 @@ func winSummary(res *RestoreResult, logf func(string, ...interface{})) {
 		return
 	}
 	var parts []string
-	parts = append(parts, fmt.Sprintf("%d file(s) got their attributes and creation times back", res.WinAttrs))
+	parts = append(parts, fmt.Sprintf("%d item(s) got their attributes and creation times back", res.WinAttrs))
 	if res.WinPerms > 0 {
 		parts = append(parts, fmt.Sprintf("%d of them also got their owner and access list", res.WinPerms))
 	}
 	if res.WinWithheld > 0 {
-		parts = append(parts, fmt.Sprintf("the owner and access list of %d file(s) were left off", res.WinWithheld))
+		parts = append(parts, fmt.Sprintf("the owner and access list of %d item(s) were left off", res.WinWithheld))
 	}
 	logf("%s", strings.Join(parts, "; "))
 }
@@ -139,10 +171,10 @@ func winReplaces(e *metaEntry, pol metaPolicy) bool {
 	return winKept(e, pol) && pol.winSD && len(e.SD) > 0
 }
 
-// countWinWithheld counts a Windows file whose saved owner and access list are
+// countWinWithheld counts a Windows item whose saved owner and access list are
 // left off by the policy.
 func (r *RestoreResult) countWinWithheld(e *metaEntry, pol metaPolicy) {
-	if runtime.GOOS == "windows" && e != nil && e.Kind == kindFile && len(e.SD) > 0 && !pol.winSD {
+	if runtime.GOOS == "windows" && hasWinFields(e) && len(e.SD) > 0 && !pol.winSD {
 		r.WinWithheld++
 	}
 }
