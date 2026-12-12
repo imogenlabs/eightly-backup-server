@@ -1310,14 +1310,13 @@ var publishLink = func(root *os.Root, oldname, newname string) error { return ro
 var errSameName = errors.New("another name in the backup is the same name in this folder on this file system; restore onto one that tells them apart")
 
 // publish puts a finished temporary file at name. Without overwrite it never
-// replaces anything: it uses a hard link, and a file system without them is
-// refused rather than risk replacing a file that appears meanwhile.
+// replaces anything: it uses a hard link, or on a file system without them a
+// rename that refuses a taken name (addByRename).
 //
 // before is what was at the name when this file was planned (nil if
 // nothing); with -overwrite (overwrite) exactly that item may be replaced, and
 // if something else is there now it is left as it is. A name that was empty is
-// added without replacing; a file system without hard links uses a rename that
-// refuses a name that is taken (addByRename).
+// added without replacing.
 func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool, res *RestoreResult) error {
 	if overwrite && before != nil {
 		now, err := root.Lstat(name)
@@ -1355,13 +1354,16 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 		return nil
 	case errors.Is(err, fs.ErrExist):
 		return fmt.Errorf("something appeared at this name while the restore ran, and was left as it is")
-	case overwrite && linkUnsupported(err):
+	case linkUnsupported(err):
 		if res.clashes(root, name) {
 			return errSameName
 		}
-		if err := addByRename(root, tmp, name); err != nil {
+		if err := addByRename(root, tmp, name, overwrite); err != nil {
 			if errors.Is(err, fs.ErrExist) {
 				return fmt.Errorf("something appeared at this name while the restore ran, and was left as it is")
+			}
+			if errors.Is(err, errors.ErrUnsupported) {
+				return fmt.Errorf("this file system cannot add a file without a chance of replacing one (%v); restore into an empty folder and pass -overwrite", err)
 			}
 			return err
 		}
@@ -1373,12 +1375,13 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 }
 
 // addByRename puts tmp at the empty name name without replacing anything that
-// has appeared there: the rename itself refuses a name that is taken. Only a
-// file system that offers no such rename is looked at first and then renamed
-// onto, which leaves the moment between the two.
-func addByRename(root *os.Root, tmp, name string) error {
+// has appeared there: the rename itself refuses a name that is taken. On a
+// file system that offers no such rename it returns an error that is
+// errors.ErrUnsupported, unless lookFirst (-overwrite) allows looking at the
+// name and then renaming onto it, which leaves the moment between the two.
+func addByRename(root *os.Root, tmp, name string, lookFirst bool) error {
 	err := renameNoReplace(root, tmp, name)
-	if !errors.Is(err, errors.ErrUnsupported) {
+	if !lookFirst || !errors.Is(err, errors.ErrUnsupported) {
 		return err
 	}
 	if _, lerr := root.Lstat(name); lerr == nil {
@@ -1483,8 +1486,9 @@ func foldName(s string) string {
 	return norm.NFC.String(cases.Fold().String(strings.ToUpper(norm.NFC.String(s))))
 }
 
-// canAddWithoutReplacing reports whether dest's file system can add a name with a hard link,
-// which a restore without -overwrite needs to never replace anything.
+// canAddWithoutReplacing reports whether dest's file system can add a name
+// without a chance of replacing one, which a restore without -overwrite
+// needs: with a hard link, or else a rename that refuses a taken name.
 func canAddWithoutReplacing(root *os.Root) error {
 	var b [6]byte
 	rand.Read(b[:])
@@ -1494,8 +1498,14 @@ func canAddWithoutReplacing(root *os.Root) error {
 		return err
 	}
 	f.Close()
-	defer root.Remove(a)
-	if err := publishLink(root, a, a+"-2"); err != nil {
+	err = publishLink(root, a, a+"-2")
+	if err != nil && linkUnsupported(err) {
+		if err = renameNoReplace(root, a, a+"-2"); err == nil {
+			return root.Remove(a + "-2")
+		}
+	}
+	root.Remove(a)
+	if err != nil {
 		return err
 	}
 	return root.Remove(a + "-2")
