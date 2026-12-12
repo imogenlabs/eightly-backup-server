@@ -5,6 +5,8 @@ package agent
 import (
 	"errors"
 	"golang.org/x/sys/windows"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/ownerfile"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -79,8 +81,10 @@ func TestWindowsRefuseReplacedFolder(t *testing.T) {
 			before := sddl(t, target)
 			swapped := false
 			withHooks(t, nil, func() {
-				if !strings.Contains(sddl(t, p), "D:P(A;;FA;;;"+curUserSID(t)+")") {
-					t.Error("new folder was not private")
+				// Checked by its parts, not by SDDL text, which names some
+				// accounts by an alias (the built-in Administrator is "LA").
+				if err := ownerfile.Check(p); err != nil {
+					t.Errorf("new folder was not private: %v", err)
 				}
 				if err := os.Rename(p, p+"-old"); err != nil {
 					t.Fatal(err)
