@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,8 +36,15 @@ func probeWinLists(root *os.Root, plan *restorePlan, meta map[string]metaEntry, 
 			continue
 		}
 		_, f, err := createRestoreTempPrivate(root, ".")
-		if err != nil {
+		if errors.Is(err, errCannotKeepList) {
 			return err
+		}
+		if err != nil {
+			// The check could not be made here (the restore folder may not
+			// let this account add a file while the folder receiving one
+			// does): the restore goes on, and each item is still checked when
+			// it is made, before anything is written to it.
+			return nil
 		}
 		if err := discardWinHandle(windows.Handle(f.Fd())); err != nil {
 			f.Close()
