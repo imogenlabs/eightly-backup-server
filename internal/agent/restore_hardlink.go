@@ -256,7 +256,16 @@ func restoreFollower(root *os.Root, rel, lead string, before os.FileInfo, own, l
 		// The file system or volume cannot link these two names: a separate
 		// file with the first name's metadata, counted.
 		res.Unlinked++
-		n, werr := writeRestoredFileFrom(root, rel, before, own, fetch, leadMe, pol, overwrite, res)
+		res.leftOff(LeftHardLinks, rel)
+		// The leader's metadata, under this name, so what is left off is
+		// reported for this name.
+		me := leadMe
+		if leadMe != nil {
+			c := *leadMe
+			c.Path = rel
+			me = &c
+		}
+		n, werr := writeRestoredFileFrom(root, rel, before, own, fetch, me, pol, overwrite, res)
 		return n, false, werr
 	}
 	return 0, false, err

@@ -4,9 +4,9 @@
 
 <h1 align="center">Eight.ly Backup Server</h1>
 
-**A backup server you own. Every machine you have, stored once and encrypted, with an immutable copy ransomware cannot rewrite.**
+**Back up everything you run. Get it back the way you left it.**
 
-Point the agent at a Linux, macOS or Windows machine, a Docker host or an Eight.ly OS box, and it sends only what the server does not already have. Backups on a disk that ransomware can write to are not safe from it; the protection is the optional Object Lock copy in the cloud, or a second server. A dashboard shows what ran, what is stored and what is overdue. Free with every [Eight.ly](https://eight.ly) license.
+Windows, macOS and Linux machines, Docker volumes and Eight.ly OS back up to one server you own. A restore brings back folders, links and permissions, not just files. With the datastore's recovery key and administrator rights, owners and access lists come back too. When something cannot be put back, the restore says so plainly. The server stores each piece once and encrypts it. Add the optional Object Lock copy in the cloud, or a second server, and you have a copy ransomware cannot rewrite. Free with every [Eight.ly](https://eight.ly) license.
 
 [![Release](https://img.shields.io/github/v/release/imogenlabs/eightly-backup-server?style=flat-square&label=release&color=18181b)](https://github.com/imogenlabs/eightly-backup-server/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/imogenlabs/eightly-backup-server/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/imogenlabs/eightly-backup-server/actions/workflows/ci.yml)
@@ -81,7 +81,7 @@ EBS_AGENT_TOKEN="$(cat "$HOME/.ebs-agent.token")" ebs-agent restore -server your
   -datastore main -id "$(hostname)" -keyfile recovery-key.txt -dest "$HOME/restore"
 ```
 
-Files come back in a folder named after the one they were backed up from (`~/restore/Documents/...`), with their folders, links, permissions and times. `recovery-key.txt` is the datastore's recovery key, from **Download recovery key** on the datastore's page; without it owners, setuid bits and access lists are left off. A restore never writes over what is already there unless you pass `-overwrite`. Run all three commands as the same user: the agent remembers the server's certificate per user.
+Files come back in a folder named after the one they were backed up from (`~/restore/Documents/...`), with their folders, links, permissions and times. `recovery-key.txt` is the datastore's recovery key, from **Download recovery key** on the datastore's page; without it owners, setuid bits and access lists are left off. A restore never writes over what is already there unless you pass `-overwrite`. Its last line says whether everything came back (exit code 0) or what was left off (exit code 3). Run all three commands as the same user: the agent remembers the server's certificate per user.
 
 ## Install
 
@@ -105,7 +105,7 @@ Upgrade the server before the agents. A newer agent refuses to back up to an old
 | **Keep what you choose** | Retention by last, hourly, daily, weekly, monthly and yearly, with a preview of what a prune would remove before it runs. |
 | **Verify and heal** | Checks every chunk, and a scheduled verify reads only backups it has not checked yet. Corrupt chunks can be fetched again from a remote server and repaired. |
 | **Alerts and jobs** | Scheduled verify, prune and sync jobs, a second server to replicate to, and a warning when a machine has not backed up lately. |
-| **Immutable cloud copy** | Pushes a datastore to S3, Backblaze B2 or Cloudflare R2 with Object Lock, so ransomware cannot rewrite it. A new server can be restored from that copy with a saved recovery key. |
+| **Immutable cloud copy** | Pushes a datastore to S3, Backblaze B2 or Cloudflare R2 with Object Lock, so ransomware cannot rewrite it. Backups on a disk that ransomware can write to are not safe from it on their own: this copy, or a second server, is the protection. A new server can be restored from that copy with a saved recovery key. |
 
 Each of these is explained in [Features](docs/features.md).
 
