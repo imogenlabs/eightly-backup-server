@@ -85,8 +85,9 @@ type backupIdentity struct {
 	Time      string `json:"time,omitempty"`
 }
 
-// writeReport prints the -json result: res is nil when the restore failed.
-func writeReport(w io.Writer, res *agent.RestoreResult, rerr error, code int, strict bool, dest string, who backupIdentity) {
+// writeReport prints the -json result. res is what the restore did, also when
+// it failed part-way (nil if it failed before writing anything).
+func writeReport(w io.Writer, res *agent.RestoreResult, rerr error, code int, strict bool, dest string, who backupIdentity) error {
 	r := restoreReport{
 		ExitCode: code, Strict: strict, Dest: dest, Agent: buildVersion, Backup: who,
 		LeftOff: map[string]int{}, LeftOffPaths: map[string][]string{}, PathsMax: agent.MaxLeftOffPaths,
@@ -113,5 +114,5 @@ func writeReport(w io.Writer, res *agent.RestoreResult, rerr error, code int, st
 	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
-	enc.Encode(r)
+	return enc.Encode(r)
 }

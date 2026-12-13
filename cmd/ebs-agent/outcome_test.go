@@ -70,3 +70,42 @@ func TestRestoreOutcomeAndReport(t *testing.T) {
 		}
 	}
 }
+
+// A -json restore that fails still prints one result: with what was written
+// before it failed, and also when the key file cannot be read.
+func TestFailedRestoreStillReports(t *testing.T) {
+	part := &agent.RestoreResult{Files: 3, BytesWritten: 9, LeftOff: map[string]int{agent.LeftOwners: 1}, LeftOffPaths: map[string][]string{agent.LeftOwners: {"x"}}}
+	var buf bytes.Buffer
+	if err := writeReport(&buf, part, errors.New("server went away"), 1, false, "D", backupIdentity{}); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Outcome string         `json:"outcome"`
+		Files   int            `json:"files"`
+		LeftOff map[string]int `json:"left_off"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil || got.Outcome != "failed" || got.Files != 3 || got.LeftOff[agent.LeftOwners] != 1 {
+		t.Fatalf("failed report lost what was done: %v %s", err, buf.String())
+	}
+
+	var out, errout bytes.Buffer
+	code := run([]string{"restore", "-server", "example.invalid", "-datastore", "main", "-dest", t.TempDir(), "-keyfile", "no-such-key-file", "-json"}, &out, &errout)
+	var r struct {
+		Outcome string `json:"outcome"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil || code != 1 || r.Outcome != "failed" || !strings.Contains(r.Error, "keyfile") {
+		t.Fatalf("unreadable key file with -json: exit %d, stdout %q (%v), stderr %q", code, out.String(), err, errout.String())
+	}
+}
+
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, errors.New("closed") }
+
+// A result that cannot be written is an error, not silence.
+func TestReportWriteErrorIsReturned(t *testing.T) {
+	if err := writeReport(failWriter{}, &agent.RestoreResult{}, nil, 0, false, "D", backupIdentity{}); err == nil {
+		t.Fatal("a failed write was not reported")
+	}
+}

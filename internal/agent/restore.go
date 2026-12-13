@@ -288,6 +288,10 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		if len(result.leftTemps) > 0 {
 			logf("these temporary names could not be removed after their files were restored; each is a second name for the file beside it, safe to delete: %s", strings.Join(result.leftTemps, ", "))
 		}
+		// A restore that stops part-way still says what it wrote and left off.
+		if err != nil {
+			res = result
+		}
 	}()
 	pol := newMetaPolicy(cfg, verified, hdr)
 	if pol.winSD {
@@ -793,8 +797,15 @@ func applyMeta(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (os.
 // out); one that names a user or group missing on this Mac is left off, counted
 // and reported by path, because a restore onto a new Mac must not stop for it.
 func applyMacACL(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (bool, error) {
-	if e.ACL == nil || pol.keepACL {
-		return false, nil // not read, or kept as it is: nothing to put back
+	if e.ACL == nil {
+		return false, nil // not read: nothing to put back
+	}
+	if pol.keepACL {
+		// A file written in place keeps the list it has, not the saved one.
+		if *e.ACL != "" {
+			res.leftOff(LeftAccessLists, e.Path)
+		}
+		return false, nil
 	}
 	if runtime.GOOS != "darwin" || !pol.macACLs {
 		if *e.ACL != "" {
@@ -1495,6 +1506,13 @@ func restoreLink(root *os.Root, e metaEntry, before os.FileInfo, pol metaPolicy,
 	if pol.owner && e.UID != nil && e.GID != nil {
 		if err := root.Lchown(name, *e.UID, *e.GID); err != nil {
 			return fmt.Errorf("set the owner: %w", err)
+		}
+	} else if e.UID != nil && e.GID != nil {
+		// As for files: left off only where the link ended up with another owner.
+		if fi, err := root.Lstat(name); err == nil {
+			if uid, gid, ok := fileOwner(fi); !ok || uid != *e.UID || gid != *e.GID {
+				res.leftOff(LeftOwners, e.Path)
+			}
 		}
 	}
 	if e.MTime != 0 {

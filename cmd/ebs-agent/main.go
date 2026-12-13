@@ -122,30 +122,39 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "error: restore needs -dest")
 			return 2
 		}
+		who := backupIdentity{Server: *server, Datastore: *datastore, ID: *id}
+		report := func(res *agent.RestoreResult, err error, code int) int {
+			if werr := writeReport(stdout, res, err, code, *strict, *dest, who); werr != nil {
+				fmt.Fprintf(stderr, "could not write the result: %v\n", werr)
+				return exitFailed
+			}
+			return code
+		}
 		if *keyfile != "" {
 			key, err := readKeyFile(*keyfile)
 			if err != nil {
 				fmt.Fprintf(stderr, "read keyfile: %v\n", err)
-				return 1
+				if *jsonOut {
+					return report(nil, fmt.Errorf("read keyfile: %w", err), exitFailed)
+				}
+				return exitFailed
 			}
 			cfg.MasterKey = key
 		}
-		who := backupIdentity{Server: *server, Datastore: *datastore, ID: *id}
 		res, err := agent.Restore(cfg, *ts, *dest, logln)
 		if err != nil {
 			fmt.Fprintf(stderr, "restore failed: %v\n", err)
 			if *jsonOut {
-				writeReport(stdout, nil, err, exitFailed, *strict, *dest, who)
+				return report(res, err, exitFailed)
 			}
 			return exitFailed
 		}
 		code, line := restoreOutcome(res, *dest, *strict)
 		if *jsonOut {
 			fmt.Fprintln(stderr, line)
-			writeReport(stdout, res, nil, code, *strict, *dest, who)
-		} else {
-			fmt.Fprintln(stdout, line)
+			return report(res, nil, code)
 		}
+		fmt.Fprintln(stdout, line)
 		return code
 	case "enroll":
 		// The token goes to a new file beside the destination, owner-only from
