@@ -11,13 +11,20 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func captureWinFolder(path string, e *metaEntry, rec *metaRecorder) {
+// captureWinFolder reads a folder's Windows fields from its own handle, only
+// if what it opened is the folder the walk saw (fi); otherwise they are left
+// out and counted as unread.
+func captureWinFolder(path string, fi os.FileInfo, e *metaEntry, rec *metaRecorder) {
 	f, err := os.Open(path)
 	if err != nil {
 		rec.unreadWin++
 		return
 	}
 	defer f.Close()
+	if now, err := f.Stat(); err != nil || !now.IsDir() || !os.SameFile(now, fi) {
+		rec.unreadWin++
+		return
+	}
 	captureWin(f, e, rec)
 }
 
@@ -81,6 +88,13 @@ func makeWinFolder(root *os.Root, d string, res *RestoreResult) error {
 	defer f.Close()
 	id, _, ok := fileIdentity(f)
 	if !ok {
+		// Not left behind: a retry would take it for a folder already there
+		// and never put its fields back.
+		if derr := discardWinHandle(windows.Handle(f.Fd())); derr != nil {
+			if rerr := root.Remove(name); rerr != nil {
+				return fmt.Errorf("cannot identify the new folder %s, and could not remove it: %v", d, rerr)
+			}
+		}
 		return fmt.Errorf("cannot identify the new folder %s", d)
 	}
 	if res.winFolders == nil {

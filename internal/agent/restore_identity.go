@@ -27,6 +27,10 @@ var publishedSameFile = os.SameFile
 // it to swap the file at that moment.
 var afterPublish = func() {}
 
+// beforeDropOwnerRead is called after a published file's contents passed the
+// check and before owner read is taken off it; tests swap the name there.
+var beforeDropOwnerRead = func() {}
+
 // beforeProbeRename is called just before the file-ID probe renames onto its
 // own file; tests use it to swap that file.
 var beforeProbeRename = func(name string) {}
@@ -139,7 +143,10 @@ func (c *contentSum) Write(p []byte) (int, error) { return c.w.Write(p) }
 
 // checkPublished confirms the name holds the file that was written. wfi is the
 // file as written; sum is set only on a drive whose IDs change on rename.
-func checkPublished(root *os.Root, name string, wfi os.FileInfo, sum *contentSum) error {
+// With dropOwnerRead (a saved mode without owner read, kept readable for this
+// check), owner read is taken off the very file that passed the check,
+// through the handle that read it.
+func checkPublished(root *os.Root, name string, wfi os.FileInfo, sum *contentSum, dropOwnerRead bool) error {
 	replaced := fmt.Errorf("it was replaced by something else while the restore ran")
 	now, err := root.Lstat(name)
 	if err != nil {
@@ -154,32 +161,54 @@ func checkPublished(root *os.Root, name string, wfi os.FileInfo, sum *contentSum
 	if !now.Mode().IsRegular() || now.Size() != wfi.Size() {
 		return replaced
 	}
-	got, ok := hashFile(root, name)
+	f, got, ok := openHashed(root, name)
 	if !ok {
 		return replaced
 	}
+	defer f.Close()
 	if string(got) != string(sum.h.Sum(nil)) {
 		return replaced
+	}
+	if dropOwnerRead {
+		beforeDropOwnerRead()
+		fi, err := f.Stat()
+		if err == nil {
+			err = f.Chmod(fi.Mode() &^ 0o400)
+		}
+		if err != nil {
+			return fmt.Errorf("the file is in place, but its permissions could not be set: %w", err)
+		}
 	}
 	return nil
 }
 
-// hashFile reads the regular file at name and returns its SHA-256. It is opened
+// openHashed reads the regular file at name and returns it, still open, with
+// its SHA-256. It is opened
 // without waiting (a FIFO swapped in would block a plain open) and never
 // through a link; anything that is not a regular file, or cannot be read, gives
 // ok false.
-func hashFile(root *os.Root, name string) ([]byte, bool) {
+func openHashed(root *os.Root, name string) (*os.File, []byte, bool) {
 	f, err := root.OpenFile(filepath.Clean(name), os.O_RDONLY|noFollow, 0)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
-	defer f.Close()
 	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
-		return nil, false
+		f.Close()
+		return nil, nil, false
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil && !errors.Is(err, io.EOF) {
-		return nil, false
+		f.Close()
+		return nil, nil, false
 	}
-	return h.Sum(nil), true
+	return f, h.Sum(nil), true
+}
+
+// hashFile is openHashed for a caller that needs only the hash.
+func hashFile(root *os.Root, name string) ([]byte, bool) {
+	f, sum, ok := openHashed(root, name)
+	if ok {
+		f.Close()
+	}
+	return sum, ok
 }

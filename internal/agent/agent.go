@@ -403,7 +403,7 @@ func walkTree(root, prefix string, rec *metaRecorder) ([]fileEntry, int, error) 
 		case fi.IsDir():
 			if name != "" && rec != nil {
 				e := infoEntry(name, kindDir, fi)
-				captureWinFolder(path, &e, rec)
+				captureWinFolder(path, fi, &e, rec)
 				var dropped int
 				e.Xattrs, dropped = readXattrsPath(path)
 				rec.unreadAttrs += dropped

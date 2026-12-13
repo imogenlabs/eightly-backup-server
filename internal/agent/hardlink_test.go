@@ -501,6 +501,7 @@ func TestTarHardLinkIsRecordedAsHardLink(t *testing.T) {
 	if _, _, err := eachTarFile(stream, "volume/data/", rec, func(string, io.Reader, string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
+	seen := map[string]bool{}
 	for _, e := range rec.entries {
 		want := ""
 		if e.Path == "volume/data/b.db" {
@@ -509,6 +510,12 @@ func TestTarHardLinkIsRecordedAsHardLink(t *testing.T) {
 		if e.Kind == kindFile && e.Hard != want {
 			t.Fatalf("%s: h = %q, want %q", e.Path, e.Hard, want)
 		}
+		if e.Kind == kindFile {
+			seen[e.Path] = true
+		}
+	}
+	if !seen["volume/data/a.db"] || !seen["volume/data/b.db"] {
+		t.Fatalf("both names must be recorded as files: %v", seen)
 	}
 }
 

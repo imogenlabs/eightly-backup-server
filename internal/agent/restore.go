@@ -1109,6 +1109,7 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 	if kept {
 		perm = 0o600
 	}
+	splitWin := false
 	if overwrite && !kept && before != nil && before.Mode().IsRegular() {
 		unsafe, err := res.inPlaceUnsafe(root, rel, name, entries)
 		if err != nil {
@@ -1118,17 +1119,20 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 			return writeInPlace(root, name, before, entries, fetch, me, pol, res)
 		}
 		// Put in place as a new file that is no more open than the one it
-		// replaces (the umask can only close it further).
+		// replaces (the umask can only close it further; on Windows it is
+		// made private and given the replaced file's own access list).
 		perm = before.Mode().Perm()
+		splitWin = runtime.GOOS == "windows"
 	}
 	var (
 		tmp string
 		f   *os.File
 		err error
 	)
-	if winReplaces(me, pol) {
-		// A saved owner and access list will go on this file: it is created
-		// owner-only, so nothing is readable meanwhile.
+	if winReplaces(me, pol) || splitWin {
+		// A saved owner and access list will go on this file, or the replaced
+		// file's own list will: it is created owner-only, so nothing is
+		// readable meanwhile.
 		tmp, f, err = createRestoreTempPrivate(root, path.Dir(rel))
 	} else {
 		tmp, f, err = createRestoreTemp(root, path.Dir(rel), perm)
@@ -1143,6 +1147,11 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 			root.Remove(tmp)
 		}
 	}()
+	if splitWin {
+		if err := copyAccessListFrom(root, name, before, f); err != nil {
+			return 0, fmt.Errorf("it has other names (hard links) and is restored as a separate file, but the access list of the file it replaces could not be carried over (%v); restore into an empty folder", err)
+		}
+	}
 	var mode os.FileMode
 	modeSet := false
 	// On a drive whose file IDs change on rename the file is read back after
@@ -1228,15 +1237,8 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 	}
 	done = true
 	afterPublish()
-	if err := checkPublished(root, name, wfi, sum); err != nil {
+	if err := checkPublished(root, name, wfi, sum, closeAfterCheck); err != nil {
 		return written, err
-	}
-	if closeAfterCheck {
-		if now, lerr := root.Lstat(name); lerr == nil && now.Mode().IsRegular() {
-			if err := root.Chmod(name, now.Mode()&^0o400); err != nil {
-				return written, fmt.Errorf("the file is in place, but its permissions could not be set: %w", err)
-			}
-		}
 	}
 	// Last of all: the kept owner and access list, then the attributes, with
 	// read-only after everything else.
