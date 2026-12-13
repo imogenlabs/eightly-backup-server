@@ -1,0 +1,5 @@
+- A restore now tells you plainly whether everything came back. Its last line starts with OK when it did, or PARTIAL when the files came back but something was left off, and it counts what by kind: owners, permissions, access lists, attributes, hard links restored as separate copies, and so on.
+- Scripts can check the result: a restore exits with 0 when everything came back, 3 when something was left off, and 1 when it failed.
+- New -strict option for recovery drills: the restore still finishes, then counts anything left off as a failure, so you see everything it could not put back in one run.
+- New -json option: the restore prints one result a program can read, with what came back, what was left off and where, and which backup it was.
+- The project page now opens with what matters most: getting your machines back the way you left them.
