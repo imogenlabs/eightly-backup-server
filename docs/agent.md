@@ -54,6 +54,8 @@ Put flags before the paths. Flags written after the paths also work, and `--` en
 | `-volume` | A Docker volume to back up. Repeat it for more than one |
 | `-pre`, `-post` | Commands to run before and after the backup, separated by commas |
 | `-snapshot` | Windows only: take a point-in-time snapshot first |
+| `-strict` | Restore only: treat anything left off as a failure (exit 1). The restore still finishes, so you see everything it could not put back |
+| `-json` | Restore only: print one result as JSON on standard output (what came back, what was left off and where, the agent's version and which backup); messages go to standard error |
 
 ### Docker volumes
 
@@ -126,6 +128,19 @@ This brings back the latest snapshot. Add `-ts` with a snapshot time to pick an 
 Files come back under the name of the folder they were backed up from. Backing up `/etc` and `/home/me/data` restores to `/restore/etc/...` and `/restore/data/...`, with every file name exactly as it was. If two sources share a folder name and both hold a file at the same path, the backup is refused before anything is sent. If you back up sources in separate runs, give each its own `-id` and restore each `-id` on its own: a restore without `-ts` returns only the newest snapshot of one `-id`, so separate runs under one `-id` would leave the earlier source out of the default restore.
 
 To restore on another machine, use the original machine's `-id`.
+
+### Did everything come back?
+
+The last line of a restore, and its exit code, say whether everything came back:
+
+| Exit code | Last line starts with | Meaning |
+|:--|:--|:--|
+| 0 | `OK:` | Everything came back as the backup kept it. |
+| 3 | `PARTIAL:` | Every file came back, but something was left off, and the line counts it by kind: owners, permissions, access lists, Windows owners and access lists, Windows attributes and creation times, extended attributes, hard links restored as separate files, symbolic links skipped, or read-only not put back. The messages before it say why (no `-keyfile`, not root or administrator, another computer, an `-ignore-*` option, or a drive that cannot hold them). |
+| 1 | `restore failed:` or `FAILED (-strict):` | The restore failed, or `-strict` was given and something was left off. |
+| 2 | (usage) | The command line could not be used. Every agent command uses 2 for this. |
+
+An owner counts as left off only when the item really ended up with another one: restoring your own files without root leaves nothing off. Restoring a backup from another kind of system counts what that system kept and this one cannot hold (a Windows backup restored on a Mac leaves its Windows owners, access lists and attributes off). With `-strict`, a restore that leaves something off still finishes and then exits 1, so a recovery drill sees every omission in one run. With `-json`, standard output holds a single JSON object: `outcome` (`complete`, `partial` or `failed`), `exit_code`, `left_off` (a count for each kind), `left_off_paths` (up to 100 paths for each kind; the count is always exact), `agent_version` and `backup` (server, datastore, id and time).
 
 ### Pass the recovery key
 
