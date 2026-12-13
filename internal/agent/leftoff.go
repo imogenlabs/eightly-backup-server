@@ -9,6 +9,7 @@ const (
 	LeftPermissions = "permissions"                     // permission bits, setuid and setgid included
 	LeftAccessLists = "access_lists"                    // Linux and macOS access lists
 	LeftWinSecurity = "windows_owners_and_access_lists" // a Windows item's saved owner, group and access list
+	LeftWinAttrs    = "windows_attributes"              // a Windows item's attributes and creation time
 	LeftAttributes  = "extended_attributes"             // other extended attributes and file capabilities
 	LeftHardLinks   = "hard_links_as_copies"            // names restored as separate files instead of links
 	LeftSymlinks    = "symbolic_links"                  // symbolic links skipped (Windows)

@@ -691,7 +691,9 @@ func applyMeta(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (os.
 		if err := f.Chown(*e.UID, *e.GID); err != nil {
 			return 0, false, fmt.Errorf("set the owner: %w", err)
 		}
-	} else if e.UID != nil && e.GID != nil && runtime.GOOS != "windows" {
+	} else if e.UID != nil && e.GID != nil && runtime.GOOS == "windows" {
+		res.leftOff(LeftOwners, e.Path) // a Unix owner cannot be given here
+	} else if e.UID != nil && e.GID != nil {
 		// Left off only if the item really ended up with another owner: a
 		// restore of one's own files without root changes nothing.
 		if fi, err := f.Stat(); err == nil {

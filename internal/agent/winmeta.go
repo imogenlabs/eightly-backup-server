@@ -155,11 +155,20 @@ func winReplaces(e *metaEntry, pol metaPolicy) bool {
 	return winKept(e, pol) && pol.winSD && len(e.SD) > 0
 }
 
-// countWinWithheld counts a Windows item whose saved owner and access list are
-// left off by the policy.
+// countWinWithheld counts a Windows item whose saved owner and access list, or
+// attributes and creation time, are left off: by the policy, or because the
+// restore is not on Windows.
 func (r *RestoreResult) countWinWithheld(e *metaEntry, pol metaPolicy) {
-	if runtime.GOOS == "windows" && hasWinFields(e) && len(e.SD) > 0 && !pol.winSD {
-		r.WinWithheld++
+	if !hasWinFields(e) {
+		return
+	}
+	if len(e.SD) > 0 && !pol.winSD {
+		if runtime.GOOS == "windows" {
+			r.WinWithheld++
+		}
 		r.leftOff(LeftWinSecurity, e.Path)
+	}
+	if (e.FA != nil || e.CT != 0) && !pol.winAttrs {
+		r.leftOff(LeftWinAttrs, e.Path)
 	}
 }

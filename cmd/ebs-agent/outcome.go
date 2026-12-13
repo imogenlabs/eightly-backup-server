@@ -23,6 +23,7 @@ var leftOffWords = map[string]string{
 	agent.LeftPermissions: "permissions",
 	agent.LeftAccessLists: "access lists",
 	agent.LeftWinSecurity: "Windows owners and access lists",
+	agent.LeftWinAttrs:    "Windows attributes and creation times",
 	agent.LeftAttributes:  "extended attributes",
 	agent.LeftHardLinks:   "hard links restored as separate files",
 	agent.LeftSymlinks:    "symbolic links skipped",
