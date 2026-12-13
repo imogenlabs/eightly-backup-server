@@ -27,21 +27,22 @@ func copyAccessListFrom(root *os.Root, name string, before os.FileInfo, to *os.F
 	if err != nil {
 		return err
 	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
+	if _, _, err := sd.DACL(); err != nil {
 		return err
 	}
 	ctl, _, err := sd.Control()
 	if err != nil {
 		return err
 	}
-	// Inherited entries come back from the folder, the same one as the
-	// replaced file's; a protected list is copied as it is.
+	// The list is set exactly as the replaced file has it, inherited entries
+	// included (SetKernelObjectSecurity, as applySD does): rebuilding them
+	// from this folder could add access, since a hard link can sit in a
+	// folder other than the one the file was created in.
 	info := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
 	if ctl&windows.SE_DACL_PROTECTED != 0 {
 		info = windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION
 	}
-	err = windows.SetSecurityInfo(windows.Handle(to.Fd()), windows.SE_FILE_OBJECT, info, nil, nil, dacl, nil)
+	err = windows.SetKernelObjectSecurity(windows.Handle(to.Fd()), info, sd)
 	runtime.KeepAlive(sd)
 	runtime.KeepAlive(old)
 	runtime.KeepAlive(to)
