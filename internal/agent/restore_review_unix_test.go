@@ -54,22 +54,30 @@ func TestLinkCountCheckDoesNotBlockOnAFIFO(t *testing.T) {
 func TestFinalModeGoesOnTheCheckedFile(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "secret")
-	saved := afterCheck
-	t.Cleanup(func() { afterCheck = saved })
-	afterCheck = func() {
-		os.Remove(out)
+	checked := out + ".checked"
+	saved := beforeDropOwnerRead
+	t.Cleanup(func() { beforeDropOwnerRead = saved })
+	beforeDropOwnerRead = func() {
+		// The checked file moves aside; another takes its name.
+		if err := os.Rename(out, checked); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(out, []byte("theirs"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	res := &RestoreResult{idsByDir: map[string]bool{".": false}} // IDs change on rename: check by contents
 	me := &metaEntry{Path: "secret", Kind: kindFile, Mode: u32(0o200)}
-	writeRestoredFileFrom(openTestRoot(t, dir), "secret", nil, []chunkfmt.DynamicEntry{{EndOffset: 3}}, abc, me, metaPolicy{perms: true}, false, res)
-	fi, err := os.Stat(out)
-	if err != nil {
+	if _, err := writeRestoredFileFrom(openTestRoot(t, dir), "secret", nil, []chunkfmt.DynamicEntry{{EndOffset: 3}}, abc, me, metaPolicy{perms: true}, false, res); err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != 0o644 {
-		t.Fatalf("the file that took the name had its mode changed to %v", fi.Mode().Perm())
+	for p, want := range map[string]os.FileMode{out: 0o644, checked: 0o200} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != want {
+			t.Errorf("%s: mode %v, want %v", filepath.Base(p), fi.Mode().Perm(), want)
+		}
 	}
 }

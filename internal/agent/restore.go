@@ -1240,7 +1240,6 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 	if err := checkPublished(root, name, wfi, sum, closeAfterCheck); err != nil {
 		return written, err
 	}
-	afterCheck()
 	// Last of all: the kept owner and access list, then the attributes, with
 	// read-only after everything else.
 	if err := wf.finish(me, pol, res); err != nil {

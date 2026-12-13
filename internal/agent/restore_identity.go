@@ -27,9 +27,9 @@ var publishedSameFile = os.SameFile
 // it to swap the file at that moment.
 var afterPublish = func() {}
 
-// afterCheck is called right after a published file passed its check; tests
-// use it to swap the file at that moment.
-var afterCheck = func() {}
+// beforeDropOwnerRead is called after a published file's contents passed the
+// check and before owner read is taken off it; tests swap the name there.
+var beforeDropOwnerRead = func() {}
 
 // beforeProbeRename is called just before the file-ID probe renames onto its
 // own file; tests use it to swap that file.
@@ -170,6 +170,7 @@ func checkPublished(root *os.Root, name string, wfi os.FileInfo, sum *contentSum
 		return replaced
 	}
 	if dropOwnerRead {
+		beforeDropOwnerRead()
 		fi, err := f.Stat()
 		if err == nil {
 			err = f.Chmod(fi.Mode() &^ 0o400)
