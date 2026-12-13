@@ -57,6 +57,13 @@ type RestoreResult struct {
 	// ACLsLeftOff lists the items whose saved macOS access list could not be
 	// read back on this Mac, so it was left off.
 	ACLsLeftOff []string `json:"acls_left_off,omitempty"`
+	// LeftOff counts, by kind (see leftoff.go), the items the restore left
+	// something off, and LeftOffPaths names up to MaxLeftOffPaths of each.
+	LeftOff      map[string]int      `json:"left_off,omitempty"`
+	LeftOffPaths map[string][]string `json:"left_off_paths,omitempty"`
+	// The backup restored: its id and time.
+	BackupID   string `json:"backup_id,omitempty"`
+	BackupTime string `json:"backup_time,omitempty"`
 
 	// published is what this restore put in each folder, so that with
 	// -overwrite a second backup name the file system treats as the same as
@@ -269,7 +276,7 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	if err != nil {
 		return nil, fmt.Errorf("refusing to restore: the list of folders, links and permissions: %w", err)
 	}
-	result := &RestoreResult{HasMetadata: meta != nil, Verified: verified}
+	result := &RestoreResult{HasMetadata: meta != nil, Verified: verified, BackupID: id, BackupTime: timestamp}
 	// Reported whether the restore finishes or stops part-way.
 	defer func() {
 		if len(result.ACLsLeftOff) > 0 {
@@ -514,6 +521,9 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	}
 	result.Folders = len(created)
 	result.SkippedLinks = plan.skippedLinks + hdr.SkippedLinks
+	for _, p := range append(plan.skippedLinkPaths, hdr.SkippedLinkPaths...) {
+		result.leftOff(LeftSymlinks, p)
+	}
 	var noAttrs []string
 	for _, p := range hdr.NoAttrs {
 		if validRestorePath(p) {
@@ -681,6 +691,17 @@ func applyMeta(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (os.
 		if err := f.Chown(*e.UID, *e.GID); err != nil {
 			return 0, false, fmt.Errorf("set the owner: %w", err)
 		}
+	} else if e.UID != nil && e.GID != nil && runtime.GOOS != "windows" {
+		// Left off only if the item really ended up with another owner: a
+		// restore of one's own files without root changes nothing.
+		if fi, err := f.Stat(); err == nil {
+			if uid, gid, ok := fileOwner(fi); ok && (uid != *e.UID || gid != *e.GID) {
+				res.leftOff(LeftOwners, e.Path)
+			}
+		}
+	}
+	if e.Mode != nil && (!pol.perms || (!pol.special && *e.Mode&0o6000 != 0)) {
+		res.leftOff(LeftPermissions, e.Path)
 	}
 	aclApplied, defaultApplied := false, false
 	names := make([]string, 0, len(e.Xattrs))
@@ -696,6 +717,11 @@ func applyMeta(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (os.
 		case class == attrACL && pol.acls, class == attrUser && pol.xattrs:
 		default:
 			res.WithheldAttrs++
+			if class == attrACL {
+				res.leftOff(LeftAccessLists, e.Path)
+			} else {
+				res.leftOff(LeftAttributes, e.Path)
+			}
 			continue
 		}
 		if err := setXattr(f, name, e.Xattrs[name]); err != nil {
@@ -705,6 +731,7 @@ func applyMeta(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (os.
 				return 0, false, fmt.Errorf("could not set its access list (%v); pass -ignore-acls to restore without access lists", err)
 			}
 			res.SkippedAttrs++
+			res.leftOff(LeftAttributes, e.Path)
 			continue
 		}
 		switch name {
@@ -729,6 +756,7 @@ func applyMeta(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (os.
 			// way out. Counted, not hidden.
 			if !pol.macACLs && errors.Is(err, errACLUnavailable) {
 				res.SkippedAttrs++
+				res.leftOff(LeftAccessLists, e.Path)
 			} else {
 				return 0, false, fmt.Errorf("remove an inherited access list: %w", err)
 			}
@@ -769,6 +797,7 @@ func applyMacACL(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (b
 	if runtime.GOOS != "darwin" || !pol.macACLs {
 		if *e.ACL != "" {
 			res.WithheldAttrs++
+			res.leftOff(LeftAccessLists, e.Path)
 		}
 		return false, nil
 	}
@@ -778,6 +807,7 @@ func applyMacACL(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (b
 	if err := setACL(f, *e.ACL); err != nil {
 		if errors.Is(err, errACLText) {
 			res.ACLsLeftOff = append(res.ACLsLeftOff, e.Path)
+			res.leftOff(LeftAccessLists, e.Path)
 			return false, nil
 		}
 		return false, fmt.Errorf("could not set its access list (%v); pass -ignore-acls to restore without access lists", err)
@@ -792,8 +822,10 @@ func applyCapability(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult
 	}
 	if !pol.system {
 		res.WithheldAttrs++
+		res.leftOff(LeftAttributes, e.Path)
 	} else if setXattr(f, "security.capability", val) != nil {
 		res.SkippedAttrs++
+		res.leftOff(LeftAttributes, e.Path)
 	}
 }
 
@@ -802,11 +834,12 @@ type restorePlan struct {
 	// before is what each name held when the restore started (precheck),
 	// before anything was downloaded; a name absent then is not in it. Only
 	// those items may be replaced, and only with -overwrite.
-	before       map[string]os.FileInfo
-	kinds        map[string]string
-	dirs         []string // parents first
-	links        []string
-	skippedLinks int
+	before           map[string]os.FileInfo
+	kinds            map[string]string
+	dirs             []string // parents first
+	links            []string
+	skippedLinks     int
+	skippedLinkPaths []string
 	// leaderOf maps each name that is a hard link to the first name of its
 	// file; groups is the reverse (see restore_hardlink.go).
 	leaderOf map[string]string
@@ -829,6 +862,7 @@ func planRestore(files []restoreFile, meta map[string]metaEntry, keepLinks bool)
 		case kindDir, kindLink:
 			if e.Kind == kindLink && !keepLinks {
 				p.skippedLinks++
+				p.skippedLinkPaths = append(p.skippedLinkPaths, e.Path)
 				continue
 			}
 			if k, ok := p.kinds[e.Path]; ok {
@@ -1364,6 +1398,7 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 		if err := root.Rename(tmp, name); err != nil {
 			if uerr := undo(true); uerr != nil {
 				res.ReadOnlyNotRestored = append(res.ReadOnlyNotRestored, filepath.ToSlash(name))
+				res.leftOff(LeftReadOnly, filepath.ToSlash(name))
 			}
 			return err
 		}

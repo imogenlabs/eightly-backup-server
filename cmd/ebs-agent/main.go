@@ -61,6 +61,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ignoreXattrs := fs.Bool("ignore-xattrs", false, "restore: do not restore extended attributes")
 	ignoreOwnership := fs.Bool("ignore-ownership", false, "restore: do not restore owners")
 	ignorePermissions := fs.Bool("ignore-permissions", false, "restore: do not restore permissions")
+	strict := fs.Bool("strict", false, "restore: fail (exit 1) if anything was left off, after finishing the restore")
+	jsonOut := fs.Bool("json", false, "restore: print one JSON result on stdout (messages go to stderr)")
 	var volumes stringList
 	fs.Var(&volumes, "volume", "docker volume to back up (repeatable)")
 	reordered, err := interspersedArgs(fs, args[1:])
@@ -128,12 +130,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 			}
 			cfg.MasterKey = key
 		}
+		who := backupIdentity{Server: *server, Datastore: *datastore, ID: *id}
 		res, err := agent.Restore(cfg, *ts, *dest, logln)
 		if err != nil {
 			fmt.Fprintf(stderr, "restore failed: %v\n", err)
-			return 1
+			if *jsonOut {
+				writeReport(stdout, nil, err, exitFailed, *strict, *dest, who)
+			}
+			return exitFailed
 		}
-		fmt.Fprintf(stdout, "OK: restored %d files, %d links, %d folders, %d bytes to %s\n", res.Files, res.Links, res.Folders, res.BytesWritten, *dest)
+		code, line := restoreOutcome(res, *dest, *strict)
+		if *jsonOut {
+			fmt.Fprintln(stderr, line)
+			writeReport(stdout, res, nil, code, *strict, *dest, who)
+		} else {
+			fmt.Fprintln(stdout, line)
+		}
+		return code
 	case "enroll":
 		// The token goes to a new file beside the destination, owner-only from
 		// the moment it exists, and is renamed into place only once complete:
@@ -242,6 +255,10 @@ The default port is 443. Use -port 8007 when connecting directly to a backup ser
 A restore never writes over what is already in -dest unless you pass -overwrite.
 Owners, setuid bits and access lists are restored only with -keyfile (the
 datastore's recovery key), which proves the backup is genuine.
+A restore exits 0 when everything came back, 3 when it finished but left
+something off (its last line says what), and 1 when it failed; -strict makes
+anything left off a failure, and -json prints one result object on stdout.
+A command line that cannot be used exits 2.
 --version also prints the version. Use -- before paths that start with a dash.`)
 }
 

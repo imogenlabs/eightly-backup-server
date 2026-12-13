@@ -57,7 +57,8 @@ type metaHeader struct {
 	Machine string `json:"mid,omitempty"`
 	// SkippedLinks counts links left out on read because their names cannot
 	// exist on this system (Windows skips links anyway).
-	SkippedLinks int `json:"-"`
+	SkippedLinks     int      `json:"-"`
+	SkippedLinkPaths []string `json:"-"`
 }
 
 // metaEntry is one item. Path is the item's path inside the backup, exactly as
@@ -370,6 +371,7 @@ func decodeMeta(r io.Reader) (metaHeader, map[string]metaEntry, error) {
 		if err := checkMetaEntry(e); err != nil {
 			if e.Kind == kindLink && runtime.GOOS == "windows" {
 				h.SkippedLinks++
+				h.SkippedLinkPaths = append(h.SkippedLinkPaths, e.Path)
 				continue
 			}
 			return h, nil, err

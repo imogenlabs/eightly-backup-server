@@ -160,5 +160,6 @@ func winReplaces(e *metaEntry, pol metaPolicy) bool {
 func (r *RestoreResult) countWinWithheld(e *metaEntry, pol metaPolicy) {
 	if runtime.GOOS == "windows" && hasWinFields(e) && len(e.SD) > 0 && !pol.winSD {
 		r.WinWithheld++
+		r.leftOff(LeftWinSecurity, e.Path)
 	}
 }

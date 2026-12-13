@@ -86,3 +86,13 @@ func TestWindowsDriveCheckThatCannotRunDoesNotStopTheRestore(t *testing.T) {
 		t.Fatalf("contents %q %v", b, err)
 	}
 }
+
+// A restore that leaves Windows owners and access lists off records them as
+// left off, by path, so the agent can say it did not bring everything back.
+func TestWindowsWithheldListsAreRecordedAsLeftOff(t *testing.T) {
+	s, e := withheldFolder(t)
+	res, _ := restoreWin(t, s, nil, t.TempDir(), false, false)
+	if res.LeftOff[LeftWinSecurity] != 1 || len(res.LeftOffPaths[LeftWinSecurity]) != 1 || res.LeftOffPaths[LeftWinSecurity][0] != e.Path {
+		t.Fatalf("left off: %v %v", res.LeftOff, res.LeftOffPaths)
+	}
+}
