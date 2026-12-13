@@ -194,7 +194,9 @@ func eachTarFile(r io.Reader, prefix string, rec *metaRecorder, each func(rel st
 		if err := each(prefix+rel, tr, linkTo); err != nil {
 			return files, skipped, err
 		}
-		rec.add(tarEntry(prefix+rel, kindFile, h))
+		e := tarEntry(prefix+rel, kindFile, h)
+		e.Hard = linkTo // its index is a copy of the first name's
+		rec.add(e)
 		files++
 	}
 }

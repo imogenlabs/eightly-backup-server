@@ -135,20 +135,24 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stdout, "OK: restored %d files, %d links, %d folders, %d bytes to %s\n", res.Files, res.Links, res.Folders, res.BytesWritten, *dest)
 	case "enroll":
-		apiTok, err := agent.Enroll(cfg)
-		if err != nil {
-			fmt.Fprintf(stderr, "enroll failed: %v\n", err)
-			return 1
-		}
 		// The token goes to a new file beside the destination, owner-only from
 		// the moment it exists, and is renamed into place only once complete:
-		// a token file already there survives any failure here.
+		// a token file already there survives any failure here. The file is
+		// made before the one-time enrollment token is spent, so a destination
+		// that cannot hold it privately (a missing folder; on Windows a FAT or
+		// exFAT drive) is refused while the enrollment token is still unused.
 		f, err := ownerfile.CreateTemp(filepath.Dir(*out), ".ebs-token-")
 		if err != nil {
 			fmt.Fprintf(stderr, "write token: %v\n", err)
 			return 1
 		}
 		defer os.Remove(f.Name())
+		defer f.Close()
+		apiTok, err := agent.Enroll(cfg)
+		if err != nil {
+			fmt.Fprintf(stderr, "enroll failed: %v\n", err)
+			return 1
+		}
 		_, err = fmt.Fprintln(f, apiTok)
 		closeErr := f.Close()
 		if err != nil {

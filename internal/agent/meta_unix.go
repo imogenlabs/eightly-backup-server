@@ -139,3 +139,21 @@ func setLinkTime(root *os.Root, name string, t time.Time) error {
 	ts := unix.NsecToTimespec(t.UnixNano())
 	return unix.UtimesNanoAt(int(dir.Fd()), filepath.Base(name), []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW)
 }
+
+// fileIdentity names the open file: its device and inode, and how many names
+// it has. ok is false when the system does not say.
+func fileIdentity(f *os.File) (id fileID, links uint64, ok bool) {
+	fi, err := f.Stat()
+	if err != nil {
+		return fileID{}, 0, false
+	}
+	st, isStat := fi.Sys().(*syscall.Stat_t)
+	if !isStat {
+		return fileID{}, 0, false
+	}
+	return fileID{dev: uint64(st.Dev), ino: uint64(st.Ino)}, uint64(st.Nlink), true //nolint:unconvert
+}
+
+// crossDevice reports a hard link refused because the two names are on
+// different file systems.
+func crossDevice(err error) bool { return errors.Is(err, unix.EXDEV) }

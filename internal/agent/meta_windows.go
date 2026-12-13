@@ -7,6 +7,8 @@ import (
 	"os"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // noFollow: os.Root on Windows already refuses links that leave the folder.
@@ -14,7 +16,8 @@ const noFollow = 0
 
 func fileOwner(os.FileInfo) (uid, gid int, ok bool) { return 0, 0, false }
 
-func isRoot() bool { return false }
+// isRoot is true when the process is elevated (an administrator prompt).
+func isRoot() bool { return windows.GetCurrentProcessToken().IsElevated() }
 
 func readXattrsFd(*os.File) (map[string][]byte, int) { return nil, 0 }
 
@@ -48,3 +51,23 @@ func linkUnsupported(err error) bool {
 }
 
 func setLinkTime(*os.Root, string, time.Time) error { return nil }
+
+// fileIdentity names the open file: its volume and file index, and how many
+// names it has. ok is false when the volume gives no stable file index.
+func fileIdentity(f *os.File) (id fileID, links uint64, ok bool) {
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(syscall.Handle(f.Fd()), &info); err != nil {
+		return fileID{}, 0, false
+	}
+	idx := uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow)
+	if idx == 0 {
+		return fileID{}, 0, false
+	}
+	return fileID{dev: uint64(info.VolumeSerialNumber), ino: idx}, uint64(info.NumberOfLinks), true
+}
+
+// crossDevice reports a hard link refused because the two names are on
+// different volumes (ERROR_NOT_SAME_DEVICE).
+func crossDevice(err error) bool {
+	return errors.Is(err, syscall.Errno(17)) || errors.Is(err, syscall.EXDEV)
+}

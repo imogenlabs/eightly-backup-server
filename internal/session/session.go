@@ -556,7 +556,7 @@ func (sm *SessionManager) Cancel(sessionID string) error {
 	s := sm.sessions[sessionID]
 	if s == nil {
 		sm.mu.Unlock()
-		return fmt.Errorf("session not found")
+		return ErrSessionGone
 	}
 	// One step under the session's lock: refuse while finishing or while an
 	// upload is writing (it keeps the snapshot reserved), otherwise mark the

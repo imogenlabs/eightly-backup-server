@@ -244,7 +244,8 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 	if rec.conflict != nil {
 		return nil, rec.conflict
 	}
-	parts, err := encodeMetaWith(metaHeader{OS: runtime.GOOS, NoAttrs: rec.noAttrs}, rec.entries)
+	rec.settleHardLinks()
+	parts, err := encodeMetaWith(metaHeader{OS: runtime.GOOS, NoAttrs: rec.noAttrs, Machine: machineID()}, rec.entries)
 	if err != nil {
 		return nil, err
 	}
@@ -255,13 +256,17 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 	}
 	result.Links, result.Folders = rec.links, rec.dirs
 	if rec.droppedAttrs > 0 {
-		logf("left out %d extended attributes (over 1 MiB per item, or named with characters that are not UTF-8)", rec.droppedAttrs)
+		logf("left out %d extended attributes or access lists (an attribute over 1 MiB per item or named with characters that are not UTF-8; an access list over 64 KiB, holding a NUL byte or characters that are not UTF-8)", rec.droppedAttrs)
 	}
 	if rec.unreadAttrs > 0 {
-		logf("could not read %d extended attributes (this user or file system refused them); they are not kept", rec.unreadAttrs)
+		logf("could not read %d extended attributes or access lists (this user or file system refused them); they are not kept", rec.unreadAttrs)
 	}
 	if runtime.GOOS == "windows" {
-		logf("kept %d folders, with their times", rec.dirs)
+		logf("kept %d folders", rec.dirs)
+		logf("kept %d items with their attributes and creation times, %d of them with owners and access lists", rec.winFiles, rec.winPerms)
+		if rec.unreadWin > 0 {
+			logf("could not read the attributes, owner or access list of %d items (this account was not allowed to); what could not be read is not kept", rec.unreadWin)
+		}
 	} else {
 		logf("kept %d symbolic links and %d folders, with permissions, owners and times", rec.links, rec.dirs)
 	}
@@ -398,8 +403,11 @@ func walkTree(root, prefix string, rec *metaRecorder) ([]fileEntry, int, error) 
 		case fi.IsDir():
 			if name != "" && rec != nil {
 				e := infoEntry(name, kindDir, fi)
+				captureWinFolder(path, fi, &e, rec)
 				var dropped int
 				e.Xattrs, dropped = readXattrsPath(path)
+				rec.unreadAttrs += dropped
+				e.ACL, dropped = readACLPath(path)
 				rec.unreadAttrs += dropped
 				rec.add(e)
 			}
@@ -518,22 +526,25 @@ func backupOpenFile(c *client, sessionID string, fh *os.File, rel string, rec *m
 	e.Xattrs, dropped = readXattrsFd(fh)
 	if rec != nil {
 		rec.unreadAttrs += dropped
+		captureWin(fh, &e, rec)
 	}
-	if err := backupStream(c, sessionID, fh, rel, result, logf); err != nil {
+	e.ACL, dropped = readACLFd(fh)
+	if rec != nil {
+		rec.unreadAttrs += dropped
+	}
+	entries, err := backupStreamIndex(c, sessionID, fh, rel, result, logf)
+	if err != nil {
 		return err
+	}
+	if id, links, ok := fileIdentity(fh); ok {
+		rec.noteHardLink(rel, id, links, entries)
 	}
 	rec.add(e)
 	return nil
 }
 
-// backupStream chunks one file's contents from r and uploads what the server
-// lacks, then its index under rel.
-func backupStream(c *client, sessionID string, f io.Reader, rel string, result *BackupResult, logf func(string, ...interface{})) error {
-	_, err := backupStreamIndex(c, sessionID, f, rel, result, logf)
-	return err
-}
-
-// backupStreamIndex is backupStream that also returns the file's chunk list.
+// backupStreamIndex chunks one file's contents from r and uploads what the
+// server lacks, then its index under rel. It returns the file's chunk list.
 func backupStreamIndex(c *client, sessionID string, f io.Reader, rel string, result *BackupResult, logf func(string, ...interface{})) ([]chunkfmt.DynamicEntry, error) {
 	var entries []chunkfmt.DynamicEntry
 	var end uint64

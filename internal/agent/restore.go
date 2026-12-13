@@ -40,11 +40,38 @@ type RestoreResult struct {
 	SkippedLinks  int `json:"skipped_links,omitempty"`
 	SkippedAttrs  int `json:"skipped_attrs,omitempty"`
 	WithheldAttrs int `json:"withheld_attrs,omitempty"`
+	// Windows items given their attributes and creation time, given their
+	// owner and access list too, and items whose owner and access list were
+	// left off.
+	WinAttrs    int `json:"win_attrs,omitempty"`
+	WinPerms    int `json:"win_perms,omitempty"`
+	WinWithheld int `json:"win_withheld,omitempty"`
+	// ReadOnlyNotRestored lists files whose read-only attribute was cleared
+	// for a replacement that then failed, and could not be set again.
+	ReadOnlyNotRestored []string `json:"read_only_not_restored,omitempty"`
+	// HardLinks counts names restored as hard links of another name; Unlinked
+	// those that had to be separate files because the file system could not
+	// link them.
+	HardLinks int `json:"hard_links,omitempty"`
+	Unlinked  int `json:"unlinked_names,omitempty"`
+	// ACLsLeftOff lists the items whose saved macOS access list could not be
+	// read back on this Mac, so it was left off.
+	ACLsLeftOff []string `json:"acls_left_off,omitempty"`
 
 	// published is what this restore put in each folder, so that with
 	// -overwrite a second backup name the file system treats as the same as
 	// the first (a case-insensitive folder) is caught instead of replacing it.
-	published map[string]map[string][]publishedItem // folder -> folded name
+	published  map[string]map[string][]publishedItem // folder -> folded name
+	winFolders map[string]fileID                     // identity at creation, checked before applying metadata
+	winPrivate map[string]bool                       // folders made owner-only: their saved access list goes back
+	// groups maps a hard-linked file's first name to its other names.
+	groups     map[string][]string
+	idsByDir   map[string]bool        // see idsSurviveRename
+	followerOf map[string]string      // a later name -> the first name of its file
+	before     map[string]os.FileInfo // what each name held when the restore started
+	// sameAsLeader says whether every other name of a hard-linked file has the
+	// leader's index (set by Restore).
+	sameAsLeader func(lead string, leadIdx []chunkfmt.DynamicEntry) (bool, error)
 	// leftTemps lists temporary names that could not be removed after their
 	// file was put in place.
 	leftTemps []string
@@ -60,6 +87,11 @@ func (r *RestoreResult) note(root *os.Root, name string) {
 	if err != nil {
 		return
 	}
+	r.noteInfo(root, name, fi)
+}
+
+// noteInfo records fi as what this restore put at name.
+func (r *RestoreResult) noteInfo(root *os.Root, name string, fi os.FileInfo) {
 	if r.published == nil {
 		r.published = map[string]map[string][]publishedItem{}
 	}
@@ -82,7 +114,7 @@ func (r *RestoreResult) clashes(root *os.Root, name string) bool {
 	// already hard-linked to one file are not a clash.
 	base := filepath.Base(name)
 	for _, p := range r.published[filepath.Dir(name)][foldName(base)] {
-		if p.name != base && os.SameFile(fi, p.fi) {
+		if p.name != base && os.SameFile(fi, p.fi) && !r.sameGroup(path.Join(filepath.ToSlash(filepath.Dir(name)), p.name), filepath.ToSlash(name)) {
 			return true
 		}
 	}
@@ -240,16 +272,31 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	result := &RestoreResult{HasMetadata: meta != nil, Verified: verified}
 	// Reported whether the restore finishes or stops part-way.
 	defer func() {
+		if len(result.ACLsLeftOff) > 0 {
+			logf("%d saved access lists could not be read back on this Mac and were left off, so these items are more open than they were: %s", len(result.ACLsLeftOff), strings.Join(result.ACLsLeftOff, ", "))
+		}
+		if len(result.ReadOnlyNotRestored) > 0 {
+			logf("the replacement failed and read-only could not be put back on: %s", strings.Join(result.ReadOnlyNotRestored, ", "))
+		}
 		if len(result.leftTemps) > 0 {
 			logf("these temporary names could not be removed after their files were restored; each is a second name for the file beside it, safe to delete: %s", strings.Join(result.leftTemps, ", "))
 		}
 	}()
 	pol := newMetaPolicy(cfg, verified, hdr)
+	if pol.winSD {
+		if err := winEnableRestorePrivilege(); err != nil {
+			pol = winNoRestoreRight(pol, err)
+		}
+	}
+	winRestoreNotes(meta, pol, logf)
 	// What root and the key can bring back here: access lists and file
 	// capabilities exist only on Linux, and only from a Linux backup.
 	privileged := "owners and setuid and setgid bits"
 	if runtime.GOOS == "linux" && hdr.OS == "linux" {
 		privileged = "owners, setuid and setgid bits, access lists and file capabilities"
+	}
+	if runtime.GOOS == "darwin" && hdr.OS == "darwin" {
+		privileged = "owners, setuid and setgid bits and access lists"
 	}
 	if meta != nil && !verified && runtime.GOOS != "windows" {
 		how := "pass -keyfile with the datastore's recovery key"
@@ -284,13 +331,16 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	if err := precheck(root, plan, dest, cfg.Overwrite); err != nil {
 		return nil, err
 	}
+	if err := probeWinLists(root, plan, meta, pol); err != nil {
+		return nil, err
+	}
 	if err := checkCollisions(root, plan); err != nil {
 		return nil, err
 	}
 	// 3: a restore that must never replace anything needs hard links; find
 	// out before anything is written.
 	if !cfg.Overwrite && len(files) > 0 {
-		if err := canLink(root); err != nil {
+		if err := canAddWithoutReplacing(root); err != nil {
 			return nil, fmt.Errorf("refusing to restore: this file system cannot add a file without a chance of replacing one (%v); restore into an empty folder and pass -overwrite", err)
 		}
 	}
@@ -301,7 +351,18 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	// always made them (0755, less the umask, with any default ACL).
 	kept := func(d string) bool {
 		e, ok := meta[d]
-		return ok && e.Kind == kindDir && pol.perms && e.Mode != nil
+		return ok && e.Kind == kindDir && ((pol.perms && e.Mode != nil) || winKept(&e, pol))
+	}
+	// As for files, a Windows folder is made owner-only only when its saved
+	// access list will go on it; otherwise it gets the access a new folder
+	// gets there.
+	for _, d := range plan.dirs {
+		if e, ok := meta[d]; ok && e.Kind == kindDir && winReplaces(&e, pol) {
+			if result.winPrivate == nil {
+				result.winPrivate = map[string]bool{}
+			}
+			result.winPrivate[d] = true
+		}
 	}
 	created, err := makeFolders(root, plan.dirs, kept, result)
 	finished := false
@@ -326,7 +387,10 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		}
 		return data, nil
 	}
-	for _, f := range files {
+	result.groups, result.followerOf, result.before = plan.groups, plan.leaderOf, plan.before
+	// Each file's own index is read once. Names that are hard links of another
+	// are restored after their first name, once it is in place.
+	getIndex := func(f restoreFile) ([]chunkfmt.DynamicEntry, error) {
 		didx, err := client.GetFile(cfg.Datastore, "host", id, timestamp, f.name)
 		if err != nil {
 			return nil, fmt.Errorf("download index %s: %w", f.name, err)
@@ -340,17 +404,77 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		if err != nil {
 			return nil, fmt.Errorf("parse index %s: %w", f.name, err)
 		}
-		var me *metaEntry
-		if e, ok := meta[f.rel]; ok && e.Kind == kindFile {
-			me = &e
+		return entries, nil
+	}
+	// Before a leader is written into an existing file with several names,
+	// every follower's index must be known to match (see inPlaceUnsafe).
+	byRel := make(map[string]restoreFile, len(files))
+	for _, f := range files {
+		byRel[f.rel] = f
+	}
+	result.sameAsLeader = func(lead string, leadIdx []chunkfmt.DynamicEntry) (bool, error) {
+		for _, name := range plan.groups[lead] {
+			f, ok := byRel[name]
+			if !ok {
+				continue
+			}
+			idx, err := getIndex(f)
+			if err != nil {
+				return false, err
+			}
+			if !sameChunks(idx, leadIdx) {
+				return false, nil
+			}
 		}
-		n, err := writeRestoredFileFrom(root, f.rel, plan.before[f.rel], entries, fetch, me, pol, cfg.Overwrite, result)
+		return true, nil
+	}
+	metaOf := func(rel string) *metaEntry {
+		if e, ok := meta[rel]; ok && e.Kind == kindFile {
+			return &e
+		}
+		return nil
+	}
+	leaderIdx := map[string][]chunkfmt.DynamicEntry{}
+	var followers []restoreFile
+	for _, f := range files {
+		if plan.leaderOf[f.rel] != "" {
+			followers = append(followers, f)
+			continue
+		}
+		entries, err := getIndex(f)
+		if err != nil {
+			return nil, err
+		}
+		n, err := writeRestoredFileFrom(root, f.rel, plan.before[f.rel], entries, fetch, metaOf(f.rel), pol, cfg.Overwrite, result)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", f.rel, err)
+		}
+		if len(plan.groups[f.rel]) > 0 {
+			leaderIdx[f.rel] = entries
+		}
+		result.BytesWritten += n
+		result.Files++
+		logf("restored %s", f.rel)
+	}
+	for _, f := range followers {
+		entries, err := getIndex(f)
+		if err != nil {
+			return nil, err
+		}
+		lead := plan.leaderOf[f.rel]
+		leadIdx, haveLead := leaderIdx[lead]
+		n, linked, err := restoreFollower(root, f.rel, lead, plan.before[f.rel], entries, leadIdx, haveLead, fetch, metaOf(f.rel), metaOf(lead), pol, cfg.Overwrite, result)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", f.rel, err)
 		}
 		result.BytesWritten += n
 		result.Files++
-		logf("restored %s", f.rel)
+		if linked {
+			result.HardLinks++
+			logf("restored %s (a hard link to %s)", f.rel, lead)
+		} else {
+			logf("restored %s", f.rel)
+		}
 	}
 
 	for _, p := range plan.links {
@@ -402,11 +526,15 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	if result.SkippedLinks > 0 {
 		logf("skipped %d symbolic links: Windows cannot create them without special rights", result.SkippedLinks)
 	}
+	winSummary(result, logf)
+	if result.Unlinked > 0 {
+		logf("%d names were hard links in the backup but this file system could not link them: each was restored as a separate file", result.Unlinked)
+	}
 	if result.SkippedAttrs > 0 {
 		logf("%d extended attributes could not be restored: this file system or user cannot set them", result.SkippedAttrs)
 	}
 	if result.WithheldAttrs > 0 {
-		logf("%d extended attributes were left off (access lists and system attributes need -keyfile and root; security labels belong to this system; or an -ignore flag)", result.WithheldAttrs)
+		logf("%d extended attributes were left off (access lists and system attributes need -keyfile and root, and a backup from the same kind of system; security labels belong to this system; or an -ignore flag)", result.WithheldAttrs)
 	}
 	return result, nil
 }
@@ -444,6 +572,13 @@ type metaPolicy struct {
 	acls    bool
 	xattrs  bool // ordinary extended attributes (user.* on Linux)
 	system  bool // file capabilities (security.capability)
+	// Windows: attributes and creation time of files and folders; their owner, group and
+	// access list; and why the last were left off.
+	winAttrs bool
+	winSD    bool
+	winWhy   string
+	macACLs  bool // macOS access lists, from a macOS backup restored on a Mac
+	keepACL  bool // a file written in place keeps the access list it has
 }
 
 // newMetaPolicy applies owners, setuid/setgid, access lists and system
@@ -453,7 +588,7 @@ type metaPolicy struct {
 // system they came from.
 func newMetaPolicy(cfg Config, verified bool, h metaHeader) metaPolicy {
 	if runtime.GOOS == "windows" {
-		return metaPolicy{}
+		return newWinPolicy(cfg, verified, h, isRoot(), h.Machine != "" && h.Machine == machineID())
 	}
 	sameOS := h.OS == runtime.GOOS
 	p := metaPolicy{
@@ -464,6 +599,8 @@ func newMetaPolicy(cfg Config, verified bool, h metaHeader) metaPolicy {
 		acls:   verified && isRoot() && !cfg.IgnoreOwnership && sameOS && runtime.GOOS == "linux" && !cfg.IgnoreACLs,
 		xattrs: sameOS && !cfg.IgnoreXattrs,
 	}
+	// Same rule as Linux access lists: the key, root, owners, the same system.
+	p.macACLs = verified && isRoot() && !cfg.IgnoreOwnership && sameOS && runtime.GOOS == "darwin" && !cfg.IgnoreACLs
 	p.special = p.perms && p.owner
 	p.system = p.xattrs && p.owner
 	return p
@@ -577,6 +714,26 @@ func applyMeta(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (os.
 			defaultApplied = true
 		}
 	}
+	macApplied, err := applyMacACL(f, e, pol, res)
+	if err != nil {
+		return 0, false, err
+	}
+	// A macOS item whose list was read but not applied (or had none) loses any
+	// list it took from its folder, so it is no more open than it was. This
+	// does not depend on -ignore-permissions: that flag leaves modes alone, not
+	// access lists.
+	if runtime.GOOS == "darwin" && e.ACL != nil && !macApplied && !pol.keepACL {
+		if err := clearACL(f); err != nil {
+			// With lists withheld (-ignore-acls among the reasons) a library
+			// that will not load must not stop the restore: that flag is the
+			// way out. Counted, not hidden.
+			if !pol.macACLs && errors.Is(err, errACLUnavailable) {
+				res.SkippedAttrs++
+			} else {
+				return 0, false, fmt.Errorf("remove an inherited access list: %w", err)
+			}
+		}
+	}
 	if pol.perms && e.Mode != nil {
 		// An item given the backup's own permissions gets exactly those: any
 		// access list it inherited from the folder it was made in is removed,
@@ -598,6 +755,34 @@ func applyMeta(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (os.
 		return m, true, nil
 	}
 	return 0, false, nil
+}
+
+// applyMacACL puts back a macOS access list, after the owner and before the
+// permissions. It reports whether a list was set. A list that cannot be set
+// stops the restore (the item would come back open to people the list kept
+// out); one that names a user or group missing on this Mac is left off, counted
+// and reported by path, because a restore onto a new Mac must not stop for it.
+func applyMacACL(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) (bool, error) {
+	if e.ACL == nil || pol.keepACL {
+		return false, nil // not read, or kept as it is: nothing to put back
+	}
+	if runtime.GOOS != "darwin" || !pol.macACLs {
+		if *e.ACL != "" {
+			res.WithheldAttrs++
+		}
+		return false, nil
+	}
+	if *e.ACL == "" {
+		return false, nil // the item had none; the clear below removes an inherited one
+	}
+	if err := setACL(f, *e.ACL); err != nil {
+		if errors.Is(err, errACLText) {
+			res.ACLsLeftOff = append(res.ACLsLeftOff, e.Path)
+			return false, nil
+		}
+		return false, fmt.Errorf("could not set its access list (%v); pass -ignore-acls to restore without access lists", err)
+	}
+	return true, nil
 }
 
 func applyCapability(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult) {
@@ -622,6 +807,10 @@ type restorePlan struct {
 	dirs         []string // parents first
 	links        []string
 	skippedLinks int
+	// leaderOf maps each name that is a hard link to the first name of its
+	// file; groups is the reverse (see restore_hardlink.go).
+	leaderOf map[string]string
+	groups   map[string][]string
 }
 
 // planRestore lists every path the restore makes. keepLinks is false on
@@ -673,6 +862,9 @@ func planRestore(files []restoreFile, meta map[string]metaEntry, keepLinks bool)
 	}
 	p.dirs = sortedByDepth(dirs)
 	sort.Strings(p.links)
+	if err := p.planHardLinks(meta); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -802,12 +994,16 @@ func precheck(root *os.Root, p *restorePlan, dest string, overwrite bool) error 
 func makeFolders(root *os.Root, dirs []string, kept func(string) bool, res *RestoreResult) ([]string, error) {
 	var created []string
 	for _, d := range dirs {
-		perm := os.FileMode(0o755)
-		if kept(d) {
-			perm = 0o700
-		}
 		name := filepath.FromSlash(d)
-		err := root.Mkdir(name, perm)
+		var err error
+		switch {
+		case !kept(d):
+			err = root.Mkdir(name, 0o755)
+		case runtime.GOOS == "windows":
+			err = makeWinFolder(root, d, res)
+		default:
+			err = root.Mkdir(name, 0o700)
+		}
 		if err == nil {
 			created = append(created, d)
 			res.note(root, name)
@@ -842,6 +1038,13 @@ func finishFolders(root *os.Root, created []string, meta map[string]metaEntry, p
 		d := created[i]
 		e, has := meta[d]
 		has = has && e.Kind == kindDir
+		if has {
+			res.countWinWithheld(&e, pol)
+			if winKept(&e, pol) {
+				keep(wrap(d, finishWinFolder(root, d, e, pol, res)))
+				continue
+			}
+		}
 		f, err := root.Open(filepath.FromSlash(d))
 		if err != nil {
 			keep(fmt.Errorf("%s: %w", d, err))
@@ -897,15 +1100,43 @@ func writeRestoredFile(root *os.Root, rel string, entries []chunkfmt.DynamicEntr
 // restore started (nil if nothing), recorded before any download.
 func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entries []chunkfmt.DynamicEntry, fetch func(digest string) ([]byte, error), me *metaEntry, pol metaPolicy, overwrite bool, res *RestoreResult) (int64, error) {
 	name := filepath.FromSlash(rel)
-	kept := me != nil && me.Mode != nil && pol.perms
-	if overwrite && !kept && before != nil && before.Mode().IsRegular() {
-		return writeInPlace(root, name, before, entries, fetch, me, pol, res)
-	}
+	// A Windows file is built and renamed in only when a saved owner and
+	// access list will go on it; otherwise a file already there is written
+	// in place and keeps the owner and access list it has.
+	res.countWinWithheld(me, pol)
+	kept := (me != nil && me.Mode != nil && pol.perms) || winReplaces(me, pol)
 	perm := os.FileMode(0o666) // as os.Create: umask and default ACLs apply
 	if kept {
 		perm = 0o600
 	}
-	tmp, f, err := createRestoreTemp(root, path.Dir(rel), perm)
+	splitWin := false
+	if overwrite && !kept && before != nil && before.Mode().IsRegular() {
+		unsafe, err := res.inPlaceUnsafe(root, rel, name, entries)
+		if err != nil {
+			return 0, err
+		}
+		if !unsafe {
+			return writeInPlace(root, name, before, entries, fetch, me, pol, res)
+		}
+		// Put in place as a new file that is no more open than the one it
+		// replaces (the umask can only close it further; on Windows it is
+		// made private and given the replaced file's own access list).
+		perm = before.Mode().Perm()
+		splitWin = runtime.GOOS == "windows"
+	}
+	var (
+		tmp string
+		f   *os.File
+		err error
+	)
+	if winReplaces(me, pol) || splitWin {
+		// A saved owner and access list will go on this file, or the replaced
+		// file's own list will: it is created owner-only, so nothing is
+		// readable meanwhile.
+		tmp, f, err = createRestoreTempPrivate(root, path.Dir(rel))
+	} else {
+		tmp, f, err = createRestoreTemp(root, path.Dir(rel), perm)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -916,14 +1147,46 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 			root.Remove(tmp)
 		}
 	}()
+	if splitWin {
+		if err := copyAccessListFrom(root, name, before, f); err != nil {
+			return 0, fmt.Errorf("it has other names (hard links) and is restored as a separate file, but the access list of the file it replaces could not be carried over (%v); restore into an empty folder", err)
+		}
+	}
 	var mode os.FileMode
 	modeSet := false
+	// On a drive whose file IDs change on rename the file is read back after
+	// it is published (checkPublished). A saved mode with no owner read would
+	// stop that, so the file keeps owner read until it has been checked, and
+	// then gets the saved mode.
+	byContents := !res.idsSurviveRename(root, path.Dir(rel))
+	closeAfterCheck := false
 	if me != nil {
-		if mode, modeSet, err = applyMeta(f, *me, pol, res); err != nil {
+		apply := *me
+		if byContents && apply.Mode != nil && pol.perms && *apply.Mode&0o400 == 0 {
+			m := *apply.Mode | 0o400
+			apply.Mode = &m
+			closeAfterCheck = true
+		}
+		if mode, modeSet, err = applyMeta(f, apply, pol, res); err != nil {
 			return 0, err
 		}
 	}
-	written, err := writeChunks(f, entries, fetch)
+	// A Windows file's owner, access list, attributes and creation time are
+	// set through a second handle on this same file, never by name. Its access
+	// is private (it was created so) until the kept list goes on, after the
+	// file is in place.
+	wf, err := openWinFile(f, me, pol)
+	if err != nil {
+		return 0, err
+	}
+	defer wf.close()
+	var out io.Writer = f
+	var sum *contentSum
+	if byContents {
+		sum = newContentSum(f) // a drive whose file IDs change on rename (FAT, exFAT)
+		out = sum
+	}
+	written, err := writeChunks(out, entries, fetch)
 	if err != nil {
 		return 0, err
 	}
@@ -949,6 +1212,10 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 	if err := f.Sync(); err != nil {
 		return 0, err
 	}
+	wfi, err := f.Stat() // the file as written: what the name must be afterwards
+	if err != nil {
+		return 0, err
+	}
 	if err := f.Close(); err != nil {
 		return 0, err
 	}
@@ -960,12 +1227,24 @@ func writeRestoredFileFrom(root *os.Root, rel string, before os.FileInfo, entrie
 			return 0, fmt.Errorf("set its time: %w", err)
 		}
 	}
+	if err := wf.setCreation(); err != nil {
+		return 0, fmt.Errorf("set its creation time: %w", err)
+	}
 	// Only what was there before is replaced: a file that appears at the
 	// name while this one downloads is left as it is, even with -overwrite.
 	if err := publish(root, tmp, name, before, overwrite, res); err != nil {
 		return 0, err
 	}
 	done = true
+	afterPublish()
+	if err := checkPublished(root, name, wfi, sum, closeAfterCheck); err != nil {
+		return written, err
+	}
+	// Last of all: the kept owner and access list, then the attributes, with
+	// read-only after everything else.
+	if err := wf.finish(me, pol, res); err != nil {
+		return written, fmt.Errorf("the file is in place, but %w", err)
+	}
 	return written, nil
 }
 
@@ -998,15 +1277,26 @@ func writeInPlace(root *os.Root, name string, before os.FileInfo, entries []chun
 		f.Close()
 		return 0, fmt.Errorf("could not tell whether it has other names: %w", err)
 	}
-	if n > 1 {
+	if n > 1 && !res.othersAreFollowers(root, name, fi, n) {
 		f.Close()
 		return 0, fmt.Errorf("it has %d names (hard links), so writing into it would change the others too; remove it or restore into an empty folder", n)
 	}
+	// Windows attributes and creation time go on through a second handle on
+	// this file; its owner and access list stay as they are.
+	wf, err := openWinFile(f, me, pol)
+	if err != nil {
+		f.Close()
+		return 0, err
+	}
+	defer wf.close()
 	if err := f.Truncate(0); err != nil {
 		f.Close()
 		return 0, err
 	}
 	if me != nil {
+		// The file keeps the access list it has: a macOS list is never put
+		// on a file written in place.
+		pol.keepACL = true
 		if _, _, err := applyMeta(f, *me, pol, res); err != nil {
 			f.Close()
 			return 0, err
@@ -1028,21 +1318,34 @@ func writeInPlace(root *os.Root, name string, before os.FileInfo, entries []chun
 			return written, fmt.Errorf("set its time: %w", err)
 		}
 	}
-	res.note(root, name)
+	now, lerr := root.Lstat(name)
+	if lerr != nil || !os.SameFile(now, fi) {
+		return written, fmt.Errorf("it was replaced by something else while the restore ran")
+	}
+	res.noteInfo(root, name, now) // the file just checked, not a new lookup
+	if err := wf.setCreation(); err != nil {
+		return written, fmt.Errorf("set its creation time: %w", err)
+	}
+	if err := wf.finish(me, pol, res); err != nil {
+		return written, fmt.Errorf("the file is written, but %w", err)
+	}
 	return written, nil
 }
+
+// publishLink adds the finished file at its name; tests replace it to stand in
+// for a file system without hard links.
+var publishLink = func(root *os.Root, oldname, newname string) error { return root.Link(oldname, newname) }
 
 var errSameName = errors.New("another name in the backup is the same name in this folder on this file system; restore onto one that tells them apart")
 
 // publish puts a finished temporary file at name. Without overwrite it never
-// replaces anything: it uses a hard link, and a file system without them is
-// refused rather than risk replacing a file that appears meanwhile.
+// replaces anything: it uses a hard link, or on a file system without them a
+// rename that refuses a taken name (addByRename).
 //
 // before is what was at the name when this file was planned (nil if
 // nothing); with -overwrite (overwrite) exactly that item may be replaced, and
 // if something else is there now it is left as it is. A name that was empty is
-// added without replacing; only a file system without hard links falls back to
-// a rename.
+// added without replacing.
 func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool, res *RestoreResult) error {
 	if overwrite && before != nil {
 		now, err := root.Lstat(name)
@@ -1052,13 +1355,23 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 		if res.clashes(root, name) {
 			return errSameName
 		}
+		// A read-only file cannot be replaced on Windows. If the replacement
+		// then fails, read-only goes back on.
+		undo, err := clearReadOnly(root, name, before)
+		if err != nil {
+			return fmt.Errorf("could not clear read-only on the file being replaced: %w", err)
+		}
 		if err := root.Rename(tmp, name); err != nil {
+			if uerr := undo(true); uerr != nil {
+				res.ReadOnlyNotRestored = append(res.ReadOnlyNotRestored, filepath.ToSlash(name))
+			}
 			return err
 		}
+		undo(false)
 		res.note(root, name)
 		return nil
 	}
-	err := root.Link(tmp, name)
+	err := publishLink(root, tmp, name)
 	switch {
 	case err == nil:
 		res.note(root, name)
@@ -1070,11 +1383,17 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 		return nil
 	case errors.Is(err, fs.ErrExist):
 		return fmt.Errorf("something appeared at this name while the restore ran, and was left as it is")
-	case overwrite && linkUnsupported(err):
+	case linkUnsupported(err):
 		if res.clashes(root, name) {
 			return errSameName
 		}
-		if err := root.Rename(tmp, name); err != nil {
+		if err := addByRename(root, tmp, name, overwrite); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				return fmt.Errorf("something appeared at this name while the restore ran, and was left as it is")
+			}
+			if errors.Is(err, errors.ErrUnsupported) {
+				return fmt.Errorf("this file system cannot add a file without a chance of replacing one (%v); restore into an empty folder and pass -overwrite", err)
+			}
 			return err
 		}
 		res.note(root, name)
@@ -1082,6 +1401,24 @@ func publish(root *os.Root, tmp, name string, before os.FileInfo, overwrite bool
 	default:
 		return fmt.Errorf("this file system cannot add a file without a chance of replacing one (%v); restore into an empty folder and pass -overwrite", err)
 	}
+}
+
+// addByRename puts tmp at the empty name name without replacing anything that
+// has appeared there: the rename itself refuses a name that is taken. On a
+// file system that offers no such rename it returns an error that is
+// errors.ErrUnsupported, unless lookFirst (-overwrite) allows looking at the
+// name and then renaming onto it, which leaves the moment between the two.
+func addByRename(root *os.Root, tmp, name string, lookFirst bool) error {
+	err := renameNoReplace(root, tmp, name)
+	if !lookFirst || !errors.Is(err, errors.ErrUnsupported) {
+		return err
+	}
+	if _, lerr := root.Lstat(name); lerr == nil {
+		return fs.ErrExist
+	} else if !errors.Is(lerr, fs.ErrNotExist) {
+		return lerr
+	}
+	return root.Rename(tmp, name)
 }
 
 // restoreLink makes a symbolic link with the target the backup kept, written
@@ -1178,22 +1515,33 @@ func foldName(s string) string {
 	return norm.NFC.String(cases.Fold().String(strings.ToUpper(norm.NFC.String(s))))
 }
 
-// canLink reports whether dest's file system can add a name with a hard link,
-// which a restore without -overwrite needs to never replace anything.
-func canLink(root *os.Root) error {
-	var b [6]byte
-	rand.Read(b[:])
-	a := ".ebs-link-" + hex.EncodeToString(b[:])
+// canAddWithoutReplacing reports whether dest's file system can add a name
+// without a chance of replacing one, which a restore without -overwrite
+// needs: with a hard link, or else a rename that refuses a taken name.
+// It works in a new folder of its own, so no name in the restore folder is
+// ever touched.
+func canAddWithoutReplacing(root *os.Root) error {
+	pd, err := makeProbeDir(root, ".")
+	if err != nil {
+		return err
+	}
+	defer root.Remove(pd) // only once empty: anything else put there stays
+	a, b := filepath.Join(pd, "a"), filepath.Join(pd, "b")
 	f, err := root.OpenFile(a, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
 	f.Close()
 	defer root.Remove(a)
-	if err := root.Link(a, a+"-2"); err != nil {
+	err = publishLink(root, a, b)
+	if err != nil && linkUnsupported(err) {
+		beforeProbeRename(b)
+		err = renameNoReplace(root, a, b)
+	}
+	if err != nil {
 		return err
 	}
-	return root.Remove(a + "-2")
+	return root.Remove(b)
 }
 
 // sameItem reports whether two Lstat results are the same unchanged item. The
