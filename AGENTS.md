@@ -12,11 +12,14 @@ Run these before saying anything is done, and paste the real output. They are wh
 go vet ./...
 go test -short -count=1 -timeout 300s -p 4 ./...
 CGO_ENABLED=0 go build -o /dev/null ./cmd/eightly-backup ./cmd/ebs-agent
-for t in linux/arm64 darwin/arm64 darwin/amd64 windows/amd64; do   # the agent elsewhere
-  GOOS=${t%/*} GOARCH=${t#*/} CGO_ENABLED=0 go vet $(go list -deps ./cmd/ebs-agent | grep "^$(go list -m)/") || echo "FAIL $t"
-done
-python3 scripts/check-no-wget.py && python3 scripts/check-no-local-paths.py
-python3 scripts/check-release-notes.py
+bad=""                                                              # the agent elsewhere
+for t in linux/arm64 darwin/arm64 darwin/amd64 windows/amd64; do
+  GOOS=${t%/*} GOARCH=${t#*/} CGO_ENABLED=0 go vet $(go list -deps ./cmd/ebs-agent | grep "^$(go list -m)/") || bad="$bad $t"
+done; [ -z "$bad" ] || { echo "vet FAIL:$bad"; false; }
+python3 scripts/check-no-wget.py && python3 scripts/check-no-wget.py --self-test
+python3 scripts/check-no-local-paths.py && python3 scripts/check-no-local-paths.py --self-test
+python3 scripts/check-release-notes.py && python3 scripts/check-release-notes.py --self-test
+python3 scripts/announce-release.py --self-test
 (cd web/ebs-dashboard && npm ci && npx tsc --noEmit && npm test && npm run build)
 ```
 
