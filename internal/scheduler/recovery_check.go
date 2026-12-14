@@ -45,16 +45,12 @@ func (s *Scheduler) maybeRecoveryCheck(store ds.Config, now time.Time) {
 // schedule (the owner's "Test restore now"). It reports false when a check of
 // the same datastore is already running, and starts nothing then.
 func (s *Scheduler) RunRecoveryCheckNow(store ds.Config) bool {
-	key := store.Name + ":recovery-check"
-	s.mu.Lock()
-	busy := s.running[key]
-	s.mu.Unlock()
-	if busy {
-		return false
-	}
-	s.launch(key, "", func() bool { s.runRecoveryCheck(store); return true }, func(string, bool) error { return nil })
-	return true
+	return s.launch(store.Name+":recovery-check", "", func() bool { s.runRecoveryCheck(store); return true }, func(string, bool) error { return nil })
 }
+
+// afterRecoveryTargetChecked lets a test act between checking a backup and
+// recording the result, the moment a cleanup could remove that backup.
+var afterRecoveryTargetChecked func(snapDir string)
 
 // recoveryCheckDueFor reports whether the datastore's built-in recovery check
 // schedule has come round. Follows the same in-memory caching and removable
@@ -124,6 +120,11 @@ type recoveryTarget struct {
 }
 
 func (s *Scheduler) runRecoveryCheck(store ds.Config) {
+	// One test restore at a time across the server, so the datastores do not
+	// all start reading at once (after an update, for example).
+	s.recoveryOne <- struct{}{}
+	defer func() { <-s.recoveryOne }()
+
 	started := time.Now()
 	s.mu.Lock()
 	s.recoveryLast[cleanupKey(store)] = &started
@@ -160,6 +161,18 @@ func (s *Scheduler) runRecoveryCheck(store ds.Config) {
 		rec, ok := checkOneBackup(store, tgt, src, hasKey, keyLoadOK, masterKey)
 		if !ok {
 			continue
+		}
+		if afterRecoveryTargetChecked != nil {
+			afterRecoveryTargetChecked(tgt.snapDir)
+		}
+		if rec.Outcome == bkp.CheckOutcomeFailed || rec.Outcome == bkp.CheckOutcomeLeftOff {
+			// A backup that cleanup removed while it was being checked is gone,
+			// not damaged: no failure, no alert.
+			if _, err := os.Stat(filepath.Join(tgt.snapDir, "index.json")); errors.Is(err, fs.ErrNotExist) {
+				log.Printf("[scheduler] %s: %s/%s/%s was removed during its test restore; not counted",
+					store.Name, tgt.backupType, tgt.backupID, tgt.backupTime)
+				continue
+			}
 		}
 		if err := bkp.RecordCheck(store.Path, rec); err != nil {
 			log.Printf("[scheduler] %s: could not record recovery check for %s/%s/%s: %v",
