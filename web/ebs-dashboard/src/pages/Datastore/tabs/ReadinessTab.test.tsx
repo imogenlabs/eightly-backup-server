@@ -131,7 +131,7 @@ describe('ReadinessTab', () => {
     expect(screen.getByText('Passed')).toBeTruthy();
     expect(screen.getByText(/reported by/i)).toBeTruthy();
     expect(screen.getByText('sample checked')).toBeTruthy();
-    expect(screen.getByText('about 2 minutes to restore everything (estimate)')).toBeTruthy();
+    expect(screen.getByText('about 2 minutes to read everything back (from the last test restore)')).toBeTruthy();
   });
 
   it('renders a no answer line and collapses failed path lists after 10 entries', async () => {
@@ -218,9 +218,9 @@ describe('ReadinessTab', () => {
     stubServer(report);
     const { container } = renderReadiness('office-vault');
 
-    const expectedSentence = `Storage checked ${formatDate(storageCheckedAt)}; recovery not yet checked: run a recovery check from an agent that has the key`;
+    const expectedSentence = `Storage checked ${formatDate(storageCheckedAt)}. Test restores for sealed backups are not available yet.`;
     expect(await screen.findByText(expectedSentence)).toBeTruthy();
-    expect(screen.getByText('ebs-agent check -datastore office-vault')).toBeTruthy();
+    expect(screen.queryByText(/ebs-agent check/)).toBeNull();
     expect(container.textContent).not.toMatch(/verified/i);
   });
 
