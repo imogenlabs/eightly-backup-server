@@ -469,3 +469,20 @@ func TestRecoveryCheckEmptyRunStaysDue(t *testing.T) {
 		t.Fatal("after restart, a run with no backup to check must leave the check due")
 	}
 }
+
+// A run that found nothing to check is retried after a short gap, not on every
+// one-minute tick: an empty or unreadable datastore is not rescanned each minute.
+func TestRecoveryCheckEmptyRunWaitsAGapBeforeRetrying(t *testing.T) {
+	store := newStore(t)
+	store.Name = t.Name()
+	s := New(nil, nil, nil)
+	now := time.Now()
+	s.runRecoveryCheck(store)
+
+	if s.recoveryCheckDueFor(store, now.Add(time.Minute)) {
+		t.Fatal("an empty run must not be retried on the next tick")
+	}
+	if !s.recoveryCheckDueFor(store, now.Add(recoveryCheckEmptyRetry+time.Minute)) {
+		t.Fatal("an empty run must be retried once the gap has passed")
+	}
+}
