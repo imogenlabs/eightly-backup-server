@@ -442,6 +442,21 @@ func evaluateMachineState(
 		recBackupAt, _ = time.Parse(time.RFC3339, decisiveRecovery.BackupTime)
 	}
 
+	// A storage check of the recovery-checked backup itself that came after the
+	// recovery check, and failed, means that backup is damaged now.
+	for _, sr := range snapStorage[gKey+"/"+decisiveRecovery.BackupTime] {
+		if sr.Outcome == CheckOutcomeCouldNotCheck || !sr.ReceivedAt.After(decisiveRecovery.ReceivedAt) {
+			continue
+		}
+		if sr.Outcome != CheckOutcomeAllCameBack {
+			row.Green = false
+			row.State = MachineStateFailed
+			row.Reason = fmt.Sprintf("%s: the tested backup has since failed its storage check", id)
+			return
+		}
+		break // the newest decisive storage check after the recovery check passed
+	}
+
 	missingStorage := false
 	for _, snap := range g.snapshots {
 		if !snap.at.After(recBackupAt) {

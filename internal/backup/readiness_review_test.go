@@ -1,0 +1,40 @@
+package backup
+
+import (
+	"testing"
+	"time"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
+)
+
+// From the release review: a storage check that fails on the very backup that
+// passed its recovery check, after that check, must turn the machine red.
+func TestReadiness_StorageFailureAfterRecoveryOnSameBackupIsNotGreen(t *testing.T) {
+	root := t.TempDir()
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	t1 := "2026-04-10T12:00:00Z"
+	h1 := makeReadinessSnapshot(t, root, "host", "laptop", t1, chunkfmt.PathFormatEscaped, 10_000)
+	recordCheckAt(t, root, now.Add(-2*24*time.Hour), CheckRecord{
+		Datastore: "main", BackupType: "host", BackupID: "laptop", BackupTime: t1,
+		ManifestSHA256: h1, Kind: CheckKindRecovery, Reporter: "server",
+		FilesChecked: 1, FilesTotal: 1, BytesChecked: 10_000, DurationMS: 100,
+		Outcome: CheckOutcomeAllCameBack,
+	})
+	recordCheckAt(t, root, now.Add(-1*24*time.Hour), CheckRecord{
+		Datastore: "main", BackupType: "host", BackupID: "laptop", BackupTime: t1,
+		ManifestSHA256: h1, Kind: CheckKindStorage, Reporter: "server",
+		Outcome: CheckOutcomeFailed, FailedCount: 1,
+	})
+
+	rep, err := Readiness(root, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Answer != ReadinessAnswerNo || len(rep.Machines) != 1 {
+		t.Fatalf("answer = %q (%d machines), want no", rep.Answer, len(rep.Machines))
+	}
+	m := rep.Machines[0]
+	if m.Green || m.State != MachineStateFailed {
+		t.Fatalf("machine = green %v state %q reason %q, want failed", m.Green, m.State, m.Reason)
+	}
+}
