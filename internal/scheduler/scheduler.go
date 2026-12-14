@@ -53,6 +53,13 @@ type Scheduler struct {
 	cleanupDisk map[string]os.FileInfo
 	diskAt      func(path string) os.FileInfo
 
+	// Built-in recovery check tracking, mirroring cleanupLast / cleanupAway /
+	// cleanupDisk so an idle datastore is never opened when nothing is due.
+	recoveryLast    map[string]*time.Time
+	recoveryAway    map[string]bool
+	recoveryDisk    map[string]os.FileInfo
+	recoveryAlerted map[string]bool
+
 	// The three copy engines, swappable so tests can fail a single snapshot.
 	pushToRemote   func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
 	pullFromRemote func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
@@ -70,9 +77,13 @@ func New(dsMgr *ds.Manager, cfgMgr *cfg.Manager, active bkp.ActiveSessions) *Sch
 		interval: DefaultInterval,
 		running:  map[string]bool{},
 
-		cleanupLast: map[string]*time.Time{},
-		cleanupAway: map[string]bool{},
-		cleanupDisk: map[string]os.FileInfo{},
+		cleanupLast:     map[string]*time.Time{},
+		cleanupAway:     map[string]bool{},
+		cleanupDisk:     map[string]os.FileInfo{},
+		recoveryLast:    map[string]*time.Time{},
+		recoveryAway:    map[string]bool{},
+		recoveryDisk:    map[string]os.FileInfo{},
+		recoveryAlerted: map[string]bool{},
 		diskAt: func(path string) os.FileInfo {
 			fi, _ := os.Stat(filepath.Join(path, ".chunks"))
 			return fi
@@ -108,6 +119,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 func (s *Scheduler) tick(now time.Time) {
 	for _, store := range s.dsMgr.List() {
 		s.maybeCleanup(store, now)
+		s.maybeRecoveryCheck(store, now)
 		jm, err := ds.NewJobManager(store.Name)
 		if err != nil {
 			log.Printf("[scheduler] %s: load jobs failed: %v", store.Name, err)
@@ -406,7 +418,7 @@ func (s *Scheduler) runVerify(store ds.Config, job ds.VerifyJob) bool {
 		warnBadReverifyAge(store.Name, job.Name, job.OutdatedAfter, label)
 	}
 	t := tasks.Default.Start(store.Name, "verify", time.Now())
-	res, err := bkp.RunVerifyWithSessions(store.Path, s.repairSourceFor(store.Name), s.active, bkp.VerifyOptions{ReverifyAfter: age}, func(cur, total int, stage string) {
+	res, err := bkp.RunVerifyWithSessions(store.Path, s.repairSourceFor(store.Name), s.active, bkp.VerifyOptions{ReverifyAfter: age, Datastore: store.Name}, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
 	tasks.Default.Finish(t, err, time.Now())
