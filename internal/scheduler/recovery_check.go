@@ -218,13 +218,27 @@ func (s *Scheduler) runRecoveryCheck(store ds.Config) {
 		// Nothing to check yet (a new datastore, or every backup still
 		// arriving), or a result could not be saved. Do not count this as the
 		// week's test restore: try again within recoveryCheckEmptyRetry.
+		// When results keep failing to save, back off: 15 minutes, then 30,
+		// 60 and so on up to a day, counted from the end of this run.
+		key := cleanupKey(store)
 		s.mu.Lock()
-		s.recoveryRetryAt[cleanupKey(store)] = started.Add(recoveryCheckEmptyRetry)
-		delete(s.recoveryLast, cleanupKey(store))
+		gap := recoveryCheckEmptyRetry
+		if unsaved > 0 {
+			s.recoveryUnsaved[key]++
+			for i := 1; i < s.recoveryUnsaved[key] && gap < 24*time.Hour; i++ {
+				gap *= 2
+			}
+			if gap > 24*time.Hour {
+				gap = 24 * time.Hour
+			}
+		}
+		s.recoveryRetryAt[key] = time.Now().Add(gap)
+		delete(s.recoveryLast, key)
 		s.mu.Unlock()
 	} else {
 		s.mu.Lock()
 		delete(s.recoveryRetryAt, cleanupKey(store))
+		delete(s.recoveryUnsaved, cleanupKey(store))
 		s.mu.Unlock()
 		if err := bkp.RecordRecoveryCheckRun(store.Path, time.Now()); err != nil {
 			log.Printf("[scheduler] %s: could not record last recovery check time: %v", store.Name, err)

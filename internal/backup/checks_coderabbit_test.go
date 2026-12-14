@@ -214,3 +214,63 @@ func TestVerifySavesFailuresAtOnceAndKeepsCheckTimes(t *testing.T) {
 		}
 	}
 }
+
+// From the council's review of the fixes: a state file that cannot be read
+// for a reason other than damage (a disk or permission error) is left alone
+// and the error returned; only a damaged file is set aside and replaced.
+func TestUpdateStateLeavesAnUnreadableFileAloneOnAReadError(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, stateFile)
+	if err := os.Mkdir(path, 0o700); err != nil { // reading a folder fails
+		t.Fatal(err)
+	}
+	if err := RecordRecoveryKeyConfirmed(root, time.Now()); err == nil {
+		t.Fatal("a read error was hidden and the state replaced")
+	}
+	if fi, err := os.Stat(path); err != nil || !fi.IsDir() {
+		t.Fatalf("the unreadable state was replaced: %v", err)
+	}
+}
+
+// From the council's review of the fixes: a newest backup folder that has
+// lost its index.json (and is not an upload in progress) still counts, so an
+// older backup's pass cannot answer Yes over it.
+func TestReadinessCountsANewerBackupThatLostItsManifest(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now().UTC()
+	t1 := "2026-04-10T12:00:00Z"
+	h1 := makeReadinessSnapshot(t, root, "host", "laptop", t1, chunkfmt.PathFormatEscaped, 10_000)
+	recordCheckAt(t, root, now.Add(-1*time.Hour), CheckRecord{
+		Datastore: "main", BackupType: "host", BackupID: "laptop", BackupTime: t1,
+		ManifestSHA256: h1, Kind: CheckKindRecovery, Reporter: "server",
+		FilesChecked: 1, FilesTotal: 1, BytesChecked: 10_000, DurationMS: 100,
+		Outcome: CheckOutcomeAllCameBack,
+	})
+	newer := filepath.Join(root, "host", "laptop", "2026-04-14T12:00:00Z")
+	if err := os.MkdirAll(newer, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	idx := filepath.Join(newer, "file.didx")
+	if err := os.WriteFile(idx, []byte("index"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := now.Add(-48 * time.Hour)
+	if err := os.Chtimes(idx, old, old); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Readiness(root, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Answer == ReadinessAnswerYes {
+		t.Fatalf("a newer backup with no index.json was left out: %+v", rep.Machines)
+	}
+
+	// A fresh folder without index.json is an upload in progress: not counted.
+	if err := os.Chtimes(idx, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err = Readiness(root, now); err != nil || rep.Answer != ReadinessAnswerYes {
+		t.Fatalf("an upload in progress blocked the answer: %v %+v", err, rep)
+	}
+}

@@ -121,13 +121,6 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName
 		return
 	}
 	agentName := agentNameFromToken(tokenName)
-	if agentName == "server" {
-		// "server" marks the server's own checks; an agent may not take it.
-		auth.LogSecurityEvent(r, "checks.report_refused", uid, "agent token "+tokenName+" uses the reserved name server")
-		writeErr(w, http.StatusForbidden, "an agent named server may not report checks; enroll it under another name")
-		return
-	}
-
 	// Rate limit: at most 30 reports per agent token per hour.
 	if retry, ok := h.limiter.allow(tokenName); !ok {
 		auth.LogSecurityEvent(r, "checks.rate_limited", uid, "agent token "+tokenName+" exceeded check report rate limit")
@@ -194,7 +187,7 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName
 		BackupTime:     backupTime,
 		ManifestSHA256: req.ManifestSHA256,
 		Kind:           req.Kind,
-		Reporter:       agentName,
+		Reporter:       agentReporter(agentName),
 		ClaimedAt:      req.ClaimedAt,
 		FilesChecked:   req.FilesChecked,
 		FilesTotal:     req.FilesTotal,
@@ -342,4 +335,14 @@ func provenKeyUsed(storePath, storeName, backupType, backupID, backupTime string
 		return ""
 	}
 	return "recovery_key"
+}
+
+// agentReporter is the reporter name stored for an agent's check. "server"
+// marks the server's own checks, so a machine whose name is "server" is
+// stored as "server (agent)" and gets no trust meant for the server.
+func agentReporter(agentName string) string {
+	if agentName == "server" {
+		return "server (agent)"
+	}
+	return agentName
 }

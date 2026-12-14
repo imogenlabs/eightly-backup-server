@@ -214,10 +214,16 @@ func scanGroupSnapshots(groupPath string) ([]readinessSnapshot, error) {
 		manifestPath := filepath.Join(snapDir, "index.json")
 		data, err := os.ReadFile(manifestPath)
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
+			if !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
+			}
+			// No index.json. A folder written to within the time an upload may
+			// take is an upload in progress; an older one is a backup that lost
+			// its manifest and cannot be restored, so it still counts.
+			if time.Since(newestFileMtime(snapDir)) <= abandonedAfter {
 				continue
 			}
-			return nil, err
+			data = nil
 		}
 		// A published backup whose manifest is damaged is still a backup: it
 		// stays in the list, so it needs its own passing check like any other.

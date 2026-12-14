@@ -232,3 +232,27 @@ func TestRecoveryCheckManifestLostAfterAPassAlerts(t *testing.T) {
 		t.Fatalf("a kept backup that lost its index.json raised %d alert(s), want 1", len(got))
 	}
 }
+
+// From the council's review of the fixes: when results keep failing to save,
+// the retries back off instead of re-running every 15 minutes.
+func TestRecoveryCheckRetriesBackOffWhileResultsCannotBeSaved(t *testing.T) {
+	s, store, _ := newJobFixture(t, t.Name())
+	addSignedBackup(t, store.Path, "alpha", "2026-05-02T10:00:00Z", map[string][]byte{"a.txt": []byte("a")})
+	saved := recordCheck
+	t.Cleanup(func() { recordCheck = saved })
+	recordCheck = func(string, bkp.CheckRecord) error { return os.ErrPermission }
+
+	s.runRecoveryCheck(store)
+	first := time.Now()
+	if !s.recoveryCheckDueFor(store, first.Add(recoveryCheckEmptyRetry+time.Minute)) {
+		t.Fatal("the first retry did not come after the short gap")
+	}
+	s.runRecoveryCheck(store)
+	second := time.Now()
+	if s.recoveryCheckDueFor(store, second.Add(recoveryCheckEmptyRetry+time.Minute)) {
+		t.Fatal("a second failure to save was retried after the same short gap")
+	}
+	if !s.recoveryCheckDueFor(store, second.Add(2*recoveryCheckEmptyRetry+time.Minute)) {
+		t.Fatal("the second retry did not come after twice the gap")
+	}
+}

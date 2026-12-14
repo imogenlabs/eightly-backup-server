@@ -7,9 +7,10 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
-// From CodeRabbit's release review: an agent enrolled under the name "server"
-// must not report, because "server" marks the server's own checks.
-func TestReportCheck_AgentNamedServerIsRefused(t *testing.T) {
+// From CodeRabbit's and the council's reviews: a machine whose name is
+// "server" reports like any other agent, but its records never carry the
+// server's own mark, so they get no trust meant for the server's checks.
+func TestReportCheck_AgentNamedServerIsNotTheServer(t *testing.T) {
 	env := newChecksEnv(t)
 	hash := env.makeSnapshot("host", "server", "2026-04-01T12:00:00Z", chunkfmt.PathFormatEscaped)
 	body := map[string]any{
@@ -17,17 +18,17 @@ func TestReportCheck_AgentNamedServerIsRefused(t *testing.T) {
 		"outcome": "all_came_back",
 	}
 	for _, tok := range []string{"agent-server", "agent-server-20261214000000"} {
-		if w := env.post("/api/checks/mystore/host/server/2026-04-01T12:00:00Z", body, env.owner, tok); w.Code != http.StatusForbidden {
-			t.Fatalf("token %s: status = %d, want 403: %s", tok, w.Code, w.Body.String())
-		}
-		if recs := decodeCheckList(t, env.get("/api/checks/mystore", env.owner, "").Body); len(recs) != 0 {
-			t.Fatalf("token %s: a refused report was saved: %+v", tok, recs)
+		if w := env.post("/api/checks/mystore/host/server/2026-04-01T12:00:00Z", body, env.owner, tok); w.Code != http.StatusOK {
+			t.Fatalf("token %s: status = %d, want 200: %s", tok, w.Code, w.Body.String())
 		}
 	}
-	// The normal case still works: another agent name reports for its own machine.
-	h2 := env.makeSnapshot("host", "box1", "2026-04-01T12:00:00Z", chunkfmt.PathFormatEscaped)
-	body["manifest_sha256"] = h2
-	if w := env.post("/api/checks/mystore/host/box1/2026-04-01T12:00:00Z", body, env.owner, "agent-box1"); w.Code != http.StatusOK {
-		t.Fatalf("a normal agent report was refused: %d %s", w.Code, w.Body.String())
+	recs := decodeCheckList(t, env.get("/api/checks/mystore", env.owner, "").Body)
+	if len(recs) != 2 {
+		t.Fatalf("got %d records, want 2", len(recs))
+	}
+	for _, r := range recs {
+		if r.Reporter == "server" {
+			t.Fatalf("an agent's report carries the server's own mark: %+v", r)
+		}
 	}
 }
