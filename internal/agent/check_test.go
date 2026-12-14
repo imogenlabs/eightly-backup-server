@@ -103,18 +103,28 @@ func (c *checkTestServer) manifestSHA256() string {
 	return hex.EncodeToString(sum[:])
 }
 
+// simpleCheckBackup is a backup as this machine's own agent would make it, so
+// a check of it on the same machine brings everything back. A Windows agent
+// records no Unix permission bits; a backup carrying them is one made
+// elsewhere, and restoring it on Windows rightly reports them left off.
 func simpleCheckBackup() metaBackup {
+	mode := func(m uint32) *uint32 {
+		if runtime.GOOS == "windows" {
+			return nil
+		}
+		return u32(m)
+	}
 	return metaBackup{
 		files: map[string]string{
 			"app/hello.txt":   "hello world\n",
 			"app/sub/bin.dat": "0123456789abcdef",
 		},
 		meta: []metaEntry{
-			{Path: "app", Kind: kindDir, Mode: u32(0o755)},
-			{Path: "app/sub", Kind: kindDir, Mode: u32(0o755)},
-			{Path: "app/empty", Kind: kindDir, Mode: u32(0o700)},
-			{Path: "app/hello.txt", Kind: kindFile, Mode: u32(0o644)},
-			{Path: "app/sub/bin.dat", Kind: kindFile, Mode: u32(0o600)},
+			{Path: "app", Kind: kindDir, Mode: mode(0o755)},
+			{Path: "app/sub", Kind: kindDir, Mode: mode(0o755)},
+			{Path: "app/empty", Kind: kindDir, Mode: mode(0o700)},
+			{Path: "app/hello.txt", Kind: kindFile, Mode: mode(0o644)},
+			{Path: "app/sub/bin.dat", Kind: kindFile, Mode: mode(0o600)},
 		},
 	}
 }
