@@ -168,6 +168,8 @@ func TestRecoveryCheckDueNotDueAndReadsNothingWhenNotDue(t *testing.T) {
 		t.Fatal("a store that has never had a recovery check must be due")
 	}
 
+	// A run counts toward the schedule only when it checked a backup.
+	addSignedBackup(t, store.Path, "laptop", "2026-05-02T10:00:00Z", map[string][]byte{"docs/a.txt": []byte("hello")})
 	s.runRecoveryCheck(store)
 	if s.recoveryCheckDueFor(store, now.Add(24*time.Hour)) {
 		t.Fatal("default weekly recovery check should not be due after 1 day")
@@ -221,6 +223,8 @@ func TestRecoveryCheckRestartDoesNotReRun(t *testing.T) {
 	store.Name = t.Name()
 	s1 := New(nil, nil, nil)
 	now := time.Now()
+	// A run counts toward the schedule only when it checked a backup.
+	addSignedBackup(t, store.Path, "laptop", "2026-05-02T10:00:00Z", map[string][]byte{"docs/a.txt": []byte("hello")})
 	s1.runRecoveryCheck(store)
 
 	// Brand-new Scheduler instance simulates a server restart.
@@ -443,5 +447,25 @@ func TestRecoveryCheckNoMasterKeyGivesCouldNotCheck(t *testing.T) {
 	}
 	if a := alerts(); len(a) != 0 {
 		t.Fatalf("could_not_check must never alert: %v", a)
+	}
+}
+
+// A run that found no backup to check (a brand-new datastore) must not count
+// as this week's test restore: the first backup that arrives is checked on the
+// next tick, not a week later.
+func TestRecoveryCheckEmptyRunStaysDue(t *testing.T) {
+	store := newStore(t)
+	store.Name = t.Name()
+	s1 := New(nil, nil, nil)
+	now := time.Now()
+	s1.runRecoveryCheck(store)
+
+	if !s1.recoveryCheckDueFor(store, now.Add(time.Hour)) {
+		t.Fatal("a run with no backup to check must leave the check due")
+	}
+	// The same after a restart, which reads the saved state.
+	s2 := New(nil, nil, nil)
+	if !s2.recoveryCheckDueFor(store, now.Add(time.Hour)) {
+		t.Fatal("after restart, a run with no backup to check must leave the check due")
 	}
 }

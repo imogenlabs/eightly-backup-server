@@ -164,7 +164,14 @@ func (s *Scheduler) runRecoveryCheck(store ds.Config) {
 		}
 	}
 
-	if err := bkp.RecordRecoveryCheckRun(store.Path, time.Now()); err != nil {
+	if checked == 0 {
+		// Nothing to check yet (a new datastore, or every backup still arriving).
+		// Do not count this as the week's test restore, so the first backup is
+		// checked on the next tick instead of a week later.
+		s.mu.Lock()
+		delete(s.recoveryLast, cleanupKey(store))
+		s.mu.Unlock()
+	} else if err := bkp.RecordRecoveryCheckRun(store.Path, time.Now()); err != nil {
 		log.Printf("[scheduler] %s: could not record last recovery check time: %v", store.Name, err)
 	}
 	tasks.Default.Finish(t, nil, time.Now())
