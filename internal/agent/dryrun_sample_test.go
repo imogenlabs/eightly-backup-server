@@ -159,6 +159,73 @@ func TestSelectSampleFilesFrom_EdgeCasesAndSeedZeroMatchesExisting(t *testing.T)
 	}
 }
 
+func TestSelectSampleFiles_SeedZeroPinsOriginalFormula(t *testing.T) {
+	// Independent expected indices worked out from pos = i*(n-1)/(k-1) with
+	// the largest file replacing the nearest slot (earlier slot on a tie).
+	cases := []struct {
+		name        string
+		n           int
+		k           int
+		largestIdx  int
+		wantIndices []int
+	}{
+		{
+			// grid [0, 4, 9]; largest=6 is closest to 4 (|4-6|=2 < |9-6|=3)
+			name:        "n=10 k=3 largest=6 replaces middle slot",
+			n:           10,
+			k:           3,
+			largestIdx:  6,
+			wantIndices: []int{0, 6, 9},
+		},
+		{
+			// grid [0, 6, 12, 18, 24]; largest=17 is closest to 18 (|18-17|=1)
+			name:        "n=25 k=5 largest=17 replaces slot 3",
+			n:           25,
+			k:           5,
+			largestIdx:  17,
+			wantIndices: []int{0, 6, 12, 17, 24},
+		},
+		{
+			// grid [0, 3, 6, 10]; largest=8 ties between 6 and 10 (dist 2), earlier slot 2 wins
+			name:        "n=11 k=4 largest=8 tie goes to earlier slot",
+			n:           11,
+			k:           4,
+			largestIdx:  8,
+			wantIndices: []int{0, 3, 8, 10},
+		},
+		{
+			// grid [0, 4, 9]; largest=4 is already on the grid
+			name:        "n=10 k=3 largest=4 already on grid",
+			n:           10,
+			k:           3,
+			largestIdx:  4,
+			wantIndices: []int{0, 4, 9},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := makeIndexedFiles(tc.n, tc.largestIdx)
+			wantPaths := make([]string, len(tc.wantIndices))
+			for i, idx := range tc.wantIndices {
+				wantPaths[i] = files[idx].file.rel
+			}
+			for _, got := range []struct {
+				label string
+				items []indexedFile
+			}{
+				{label: "selectSampleFiles", items: selectSampleFiles(files, tc.k)},
+				{label: "selectSampleFilesFrom(seed=0)", items: selectSampleFilesFrom(files, tc.k, 0)},
+			} {
+				gotPaths := samplePaths(got.items)
+				if !reflect.DeepEqual(gotPaths, wantPaths) {
+					t.Fatalf("%s: got %v, want %v", got.label, gotPaths, wantPaths)
+				}
+			}
+		})
+	}
+}
+
 func TestDryRunRestore_SampleSeedRotatesCheckedFiles(t *testing.T) {
 	const (
 		n          = 20
