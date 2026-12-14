@@ -79,6 +79,8 @@ export default function ReadinessMachineRow({
   const recovery = machine.newest_recovery_check;
   const isSealedStorageOnly =
     machine.sealed && (!recovery || recovery.outcome === 'could_not_check');
+  const showReason =
+    !machine.green && recovery?.outcome === 'all_came_back' && Boolean(machine.reason);
 
   const failedPaths = !machine.sealed && recovery?.failed_paths ? recovery.failed_paths : [];
   const visiblePaths = showAllFailed ? failedPaths : failedPaths.slice(0, COLLAPSE_AFTER);
@@ -113,6 +115,15 @@ export default function ReadinessMachineRow({
             <span className="text-foreground font-mono">{formatBytes(machine.newest_backup.size_bytes)}</span>
           </div>
         </div>
+
+        {showReason && (
+          <p
+            className="text-xs text-muted-foreground"
+            style={machine.state === 'failed' ? { color: 'var(--destructive)' } : undefined}
+          >
+            {machine.reason}
+          </p>
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
           {/* Storage check */}
