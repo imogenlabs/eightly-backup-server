@@ -184,10 +184,10 @@ EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent check -server your-serve
 
 `ebs-agent check` tests that your backup really restores on this machine:
 
-1. It sizes the backup from its verified file indexes and refuses to start if the scratch disk has less free space than the backup size plus 10%.
+1. It sizes the backup from its verified file indexes and refuses to start if the scratch disk has less free space than the backup size plus 10%, plus 4 KiB for each file and folder.
 2. It runs a real restore into a fresh temporary folder (under the system temp directory, or inside `-scratch`), applying permissions and metadata just as `ebs-agent restore` does.
 3. It hashes every restored file on disk against the backup's record and confirms every file, folder, and link in the metadata list exists with the recorded type.
-4. It removes the scratch folder afterwards, including after a partial failure, unless you pass `-keep`.
+4. It removes the scratch folder afterwards, including after a partial failure, unless you pass `-keep`. It removes the folder before it reports the result. If the folder cannot be removed, the check fails and names the folder so you can delete it.
 5. It sends a recovery check report to the server so the dashboard shows the backup as verified by a real restore.
 
 `-pre` and `-post` hooks are not part of `check`.
@@ -210,7 +210,7 @@ EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent check -server your-serve
 |:--|:--|:--|
 | 0 | `OK:` | Every file came back, matched the backup's record, and the server recorded the check. |
 | 3 | `PARTIAL:` | Every file came back and matched, but some permissions or details were left off, or the report could not be sent to the server. |
-| 1 | `FAILED:` or `check failed:` | The check failed (for example a missing or damaged piece, a file mismatch, or not enough free space on the scratch disk). |
+| 1 | `FAILED:` or `check failed:` | The check failed (for example a missing or damaged piece, a file mismatch, not enough free space on the scratch disk, or a scratch folder that could not be removed). |
 | 2 | (usage) | The command line could not be used. |
 
 ### Scheduling regular recovery checks

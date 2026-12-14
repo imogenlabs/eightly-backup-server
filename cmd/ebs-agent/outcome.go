@@ -75,6 +75,14 @@ func checkOutcome(res *agent.CheckResult) (int, string) {
 	if res.ReportErr != nil {
 		reportNote = "; could not send check report to server"
 	}
+	if res.CleanupErr != nil {
+		// The restored files are still on disk: never report that as success.
+		what := "everything came back"
+		if res.Outcome != agent.DryRunAllCameBack {
+			what = "the check did not pass"
+		}
+		return exitFailed, "FAILED: " + stats + "; " + what + ", but " + res.CleanupErr.Error() + "; remove it by hand" + reportNote
+	}
 
 	switch res.Outcome {
 	case agent.DryRunFailed:
