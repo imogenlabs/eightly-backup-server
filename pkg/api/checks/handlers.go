@@ -303,11 +303,19 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 	})
 }
 
-// provenKeyUsed returns "recovery_key" only when the report carries a proof
-// made with this datastore's recovery key for this backup and outcome, and ""
+// keyProofClockSkew is how far a report's claimed time may be from the
+// server's clock for its key proof to count, so a captured report cannot be
+// replayed later to look fresh.
+const keyProofClockSkew = 15 * time.Minute
+
+// provenKeyUsed returns "recovery_key" only when the report carries a fresh
+// proof made with this datastore's recovery key for exactly this report, and ""
 // otherwise. The agent's own key_used field is never taken on its word.
 func provenKeyUsed(storePath, storeName, backupType, backupID, backupTime string, req reportRequest) string {
-	if req.KeyProof == "" {
+	if req.KeyProof == "" || req.ClaimedAt == nil {
+		return ""
+	}
+	if d := time.Since(*req.ClaimedAt); d > keyProofClockSkew || d < -keyProofClockSkew {
 		return ""
 	}
 	got, err := base64.StdEncoding.DecodeString(req.KeyProof)
@@ -318,7 +326,12 @@ func provenKeyUsed(storePath, storeName, backupType, backupID, backupTime string
 	if err != nil {
 		return ""
 	}
-	want := chunkfmt.CheckReportProof(mk[:], storeName, backupType, backupID, backupTime, req.ManifestSHA256, string(req.Outcome))
+	want := chunkfmt.CheckReportProof(mk[:], chunkfmt.CheckReportProofInput{
+		Datastore: storeName, BackupType: backupType, BackupID: backupID, BackupTime: backupTime,
+		ManifestSHA256: req.ManifestSHA256, Outcome: string(req.Outcome), Sample: req.Sample,
+		FilesChecked: req.FilesChecked, FilesTotal: req.FilesTotal,
+		ClaimedAt: req.ClaimedAt.UTC().Format(time.RFC3339),
+	})
 	if !hmac.Equal(got, want) {
 		return ""
 	}

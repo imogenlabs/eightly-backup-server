@@ -387,11 +387,11 @@ func fetchManifestSHA256(c *client, ds, typ, id, ts string, masterKey []byte) (s
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// reportUnlessLeftBehind reports the result, unless the scratch folder with
-// the restored files could not be removed: then nothing is reported, so the
-// server never shows that check as a pass.
+// reportUnlessLeftBehind reports the result, except a pass whose scratch folder
+// with the restored files could not be removed: that is not reported, so the
+// server never shows it as a pass. A failure is always reported.
 func reportUnlessLeftBehind(c *client, cfg Config, id, ts, manifestSHA256 string, manifestErr error, res *CheckResult) error {
-	if res.CleanupErr != nil {
+	if res.CleanupErr != nil && res.Outcome == DryRunAllCameBack {
 		return errors.New("not sent, because the scratch folder could not be removed")
 	}
 	return sendCheckReport(c, cfg, id, ts, manifestSHA256, manifestErr, res)
@@ -401,12 +401,16 @@ func sendCheckReport(c *client, cfg Config, id, ts, manifestSHA256 string, manif
 	if manifestErr != nil {
 		return manifestErr
 	}
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Second)
 	keyUsed, keyProof := "", ""
 	if len(cfg.MasterKey) == 32 {
 		keyUsed = "recovery_key"
-		keyProof = base64.StdEncoding.EncodeToString(chunkfmt.CheckReportProof(
-			cfg.MasterKey, cfg.Datastore, "host", id, ts, manifestSHA256, res.Outcome))
+		keyProof = base64.StdEncoding.EncodeToString(chunkfmt.CheckReportProof(cfg.MasterKey, chunkfmt.CheckReportProofInput{
+			Datastore: cfg.Datastore, BackupType: "host", BackupID: id, BackupTime: ts,
+			ManifestSHA256: manifestSHA256, Outcome: res.Outcome, Sample: false,
+			FilesChecked: res.FilesChecked, FilesTotal: res.FilesTotal,
+			ClaimedAt: now.Format(time.RFC3339),
+		}))
 	}
 	ms := res.Duration.Milliseconds()
 	if ms < 0 {

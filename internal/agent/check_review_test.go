@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
@@ -160,7 +162,15 @@ func TestCheckReportCarriesAKeyProof(t *testing.T) {
 		t.Fatalf("got %d reports, want 1", len(srv.reports))
 	}
 	rep := srv.reports[0]
-	want := chunkfmt.CheckReportProof(key, "ds", "host", "host1", "2026-05-10T10:00:00Z", rep.ManifestSHA256, rep.Outcome)
+	if rep.ClaimedAt == nil {
+		t.Fatal("report has no claimed_at for the proof")
+	}
+	want := chunkfmt.CheckReportProof(key, chunkfmt.CheckReportProofInput{
+		Datastore: "ds", BackupType: "host", BackupID: "host1", BackupTime: "2026-05-10T10:00:00Z",
+		ManifestSHA256: rep.ManifestSHA256, Outcome: rep.Outcome, Sample: rep.Sample,
+		FilesChecked: rep.FilesChecked, FilesTotal: rep.FilesTotal,
+		ClaimedAt: rep.ClaimedAt.UTC().Format(time.RFC3339),
+	})
 	got, err := base64.StdEncoding.DecodeString(rep.KeyProof)
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("key_proof = %q, does not prove the key (%v)", rep.KeyProof, err)
@@ -229,5 +239,31 @@ func TestCheckRefusesWhenTooFewInodes(t *testing.T) {
 	}
 	if len(srv.reports) != 0 {
 		t.Fatalf("a refused check sent %d report(s)", len(srv.reports))
+	}
+}
+
+// From the third release review: a failed check is reported even when its
+// scratch folder could not be removed; only a pass is held back.
+func TestCheckReportsAFailureEvenWhenScratchFolderStays(t *testing.T) {
+	rs := simpleCheckBackup().server(t)
+	key := signedManifest(t, rs.manifest)
+	badSum := sha256.Sum256([]byte("0123456789abcdef"))
+	rs.chunks[hexDigest(badSum)] = []byte("CORRUPTED_BYTES!")
+	srv, cfg := newCheckTestServer(t, rs, "2026-05-10T11:00:00Z")
+	cfg.MasterKey = key
+	saved := removeScratch
+	t.Cleanup(func() { removeScratch = saved })
+	removeScratch = func(dir string) error { return os.ErrPermission }
+
+	res, err := Check(cfg, CheckOptions{Scratch: t.TempDir()}, nil)
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	defer os.RemoveAll(res.ScratchDir)
+	if res.Outcome != DryRunFailed {
+		t.Fatalf("outcome = %q, want failed", res.Outcome)
+	}
+	if len(srv.reports) != 1 || srv.reports[0].Outcome != DryRunFailed {
+		t.Fatalf("a failure was not reported: %d report(s)", len(srv.reports))
 	}
 }
