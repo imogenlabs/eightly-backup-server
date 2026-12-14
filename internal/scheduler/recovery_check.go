@@ -175,8 +175,20 @@ func (s *Scheduler) runRecoveryCheck(store ds.Config) {
 			}
 		}
 		if err := bkp.RecordCheck(store.Path, rec); err != nil {
+			if errors.Is(err, bkp.ErrBackupNotFound) {
+				// Removed by cleanup while it was being checked: gone, not damaged.
+				log.Printf("[scheduler] %s: %s/%s/%s was removed during its test restore; not counted",
+					store.Name, tgt.backupType, tgt.backupID, tgt.backupTime)
+				continue
+			}
+			// A result that could not be saved does not count as this week's
+			// test restore, so the run is retried soon. A failure still alerts.
 			log.Printf("[scheduler] %s: could not record recovery check for %s/%s/%s: %v",
 				store.Name, tgt.backupType, tgt.backupID, tgt.backupTime, err)
+			if rec.Outcome == bkp.CheckOutcomeFailed || rec.Outcome == bkp.CheckOutcomeLeftOff {
+				s.alertRecoveryCheck(store, rec)
+			}
+			continue
 		}
 		checked++
 		switch rec.Outcome {

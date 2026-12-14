@@ -273,6 +273,7 @@ func evaluateMachineReadiness(
 	var decisiveStorage *CheckRecord
 	var decisiveRecovery *CheckRecord
 	var newestServerRecovery *CheckRecord
+	var newestUnproven *CheckRecord // newest keyless agent pass
 
 	// records are already sorted newest-first by ReceivedAt.
 	for i := range records {
@@ -289,7 +290,11 @@ func evaluateMachineReadiness(
 			if newestRecovery == nil {
 				newestRecovery = rec
 			}
-			if decisiveRecovery == nil && rec.Outcome != CheckOutcomeCouldNotCheck {
+			if unprovenAgentPass(rec) {
+				if newestUnproven == nil {
+					newestUnproven = rec
+				}
+			} else if decisiveRecovery == nil && rec.Outcome != CheckOutcomeCouldNotCheck {
 				decisiveRecovery = rec
 			}
 			if newestServerRecovery == nil && rec.Reporter == "server" && rec.BytesChecked > 0 && rec.DurationMS > 0 {
@@ -347,7 +352,7 @@ func evaluateMachineReadiness(
 		}
 	}
 
-	evaluateMachineState(&row, g, snapTimeByName, snapStorage, newestStorage, newestRecovery, decisiveStorage, decisiveRecovery, now)
+	evaluateMachineState(&row, g, snapTimeByName, snapStorage, newestStorage, newestRecovery, decisiveStorage, decisiveRecovery, newestUnproven, now)
 	return row
 }
 
@@ -371,7 +376,7 @@ func evaluateMachineState(
 	g readinessGroup,
 	snapTimeByName map[string]time.Time,
 	snapStorage map[string][]CheckRecord,
-	newestStorage, newestRecovery, decisiveStorage, decisiveRecovery *CheckRecord,
+	newestStorage, newestRecovery, decisiveStorage, decisiveRecovery, newestUnproven *CheckRecord,
 	now time.Time,
 ) {
 	id := g.backupID
@@ -404,6 +409,18 @@ func evaluateMachineState(
 			} else {
 				row.Reason = fmt.Sprintf("%s: recovery not yet checked", id)
 			}
+			return
+		}
+		if newestUnproven != nil {
+			// Only keyless agent passes: they say how recent the last check
+			// was, but cannot make the machine ready.
+			if now.Sub(newestUnproven.ReceivedAt) > ReadinessWindow {
+				row.State = MachineStateStale
+				row.Reason = fmt.Sprintf("%s: no test restore in the last 7 days", id)
+				return
+			}
+			row.State = MachineStateUnchecked
+			row.Reason = fmt.Sprintf("%s: the last test restore ran without the recovery key; run ebs-agent check with -keyfile", id)
 			return
 		}
 		if newestRecovery != nil && newestRecovery.Outcome == CheckOutcomeCouldNotCheck {
@@ -442,10 +459,12 @@ func evaluateMachineState(
 		recBackupAt, _ = time.Parse(time.RFC3339, decisiveRecovery.BackupTime)
 	}
 
-	// A storage check of the recovery-checked backup itself that came after the
-	// recovery check, and failed, means that backup is damaged now.
+	// A failed storage check of the recovery-checked backup itself means that
+	// backup is damaged.
 	for _, sr := range snapStorage[gKey+"/"+decisiveRecovery.BackupTime] {
-		if sr.Outcome == CheckOutcomeCouldNotCheck || !sr.ReceivedAt.After(decisiveRecovery.ReceivedAt) {
+		// A full recovery check read every file, so only a storage check made
+		// after it counts. A sample skipped files, so any storage check counts.
+		if sr.Outcome == CheckOutcomeCouldNotCheck || (!decisiveRecovery.Sample && !sr.ReceivedAt.After(decisiveRecovery.ReceivedAt)) {
 			continue
 		}
 		if sr.Outcome != CheckOutcomeAllCameBack {
@@ -485,13 +504,6 @@ func evaluateMachineState(
 		row.Green = false
 		row.State = MachineStateStale
 		row.Reason = fmt.Sprintf("%s: a newer backup has not had a storage check yet", id)
-		return
-	}
-
-	if unprovenAgentPass(decisiveRecovery) {
-		row.Green = false
-		row.State = MachineStateUnchecked
-		row.Reason = fmt.Sprintf("%s: the last test restore ran without the recovery key; run ebs-agent check with -keyfile", id)
 		return
 	}
 

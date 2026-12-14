@@ -82,3 +82,19 @@ func TestRunRecoveryCheckNowStartsOnlyOnceUnderARace(t *testing.T) {
 		t.Fatalf("two requests at once: started %v and %v, want exactly one", a, b)
 	}
 }
+
+// From the second release review: a check whose result could not be saved does
+// not count as the week's test restore; it is retried after the short gap.
+func TestRecoveryCheckUnsavedResultIsRetriedSoon(t *testing.T) {
+	s, store, _ := newJobFixture(t, t.Name())
+	addSignedBackup(t, store.Path, "laptop", "2026-05-02T10:00:00Z", map[string][]byte{"docs/a.txt": []byte("hello")})
+	// The check history cannot be written: a folder stands where the file goes.
+	if err := os.Mkdir(filepath.Join(store.Path, ".ebs-checks.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	s.runRecoveryCheck(store)
+	if !s.recoveryCheckDueFor(store, now.Add(recoveryCheckEmptyRetry+time.Minute)) {
+		t.Fatal("a check that could not be saved counted as the week's test restore")
+	}
+}

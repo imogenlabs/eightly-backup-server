@@ -75,3 +75,59 @@ func TestReadiness_AgentPassWithoutKeyIsNotVerified(t *testing.T) {
 		t.Fatalf("an agent pass with the key did not count: %+v", rep.Machines[0])
 	}
 }
+
+// From the second release review: an agent's keyless pass made after the
+// server's own passing check does not hide that check.
+func TestReadiness_KeylessAgentPassDoesNotHideAServerPass(t *testing.T) {
+	root := t.TempDir()
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	t1 := "2026-04-10T12:00:00Z"
+	h1 := makeReadinessSnapshot(t, root, "host", "laptop", t1, chunkfmt.PathFormatEscaped, 10_000)
+	recordCheckAt(t, root, now.Add(-2*24*time.Hour), CheckRecord{
+		Datastore: "main", BackupType: "host", BackupID: "laptop", BackupTime: t1,
+		ManifestSHA256: h1, Kind: CheckKindRecovery, Reporter: "server",
+		FilesChecked: 1, FilesTotal: 1, BytesChecked: 10_000, DurationMS: 100,
+		Outcome: CheckOutcomeAllCameBack,
+	})
+	recordCheckAt(t, root, now.Add(-1*time.Hour), CheckRecord{
+		Datastore: "main", BackupType: "host", BackupID: "laptop", BackupTime: t1,
+		ManifestSHA256: h1, Kind: CheckKindRecovery, Reporter: "laptop",
+		FilesChecked: 1, FilesTotal: 1, BytesChecked: 10_000, DurationMS: 100,
+		Outcome: CheckOutcomeAllCameBack,
+	})
+	rep, err := Readiness(root, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Machines[0].Green {
+		t.Fatalf("a keyless agent pass hid the server's pass: %+v", rep.Machines[0])
+	}
+}
+
+// From the second release review: a sampled recovery check does not clear a
+// failed storage check of the same backup, whenever that storage check ran,
+// because the damage may be in a file the sample skipped.
+func TestReadiness_SampledPassDoesNotClearAFailedStorageCheck(t *testing.T) {
+	root := t.TempDir()
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	t1 := "2026-04-10T12:00:00Z"
+	h1 := makeReadinessSnapshot(t, root, "host", "nas", t1, chunkfmt.PathFormatEscaped, 10_000)
+	recordCheckAt(t, root, now.Add(-2*24*time.Hour), CheckRecord{
+		Datastore: "main", BackupType: "host", BackupID: "nas", BackupTime: t1,
+		ManifestSHA256: h1, Kind: CheckKindStorage, Reporter: "server",
+		Outcome: CheckOutcomeFailed, FailedCount: 1,
+	})
+	recordCheckAt(t, root, now.Add(-1*24*time.Hour), CheckRecord{
+		Datastore: "main", BackupType: "host", BackupID: "nas", BackupTime: t1,
+		ManifestSHA256: h1, Kind: CheckKindRecovery, Reporter: "server",
+		FilesChecked: 200, FilesTotal: 5000, Sample: true, BytesChecked: 10_000, DurationMS: 100,
+		Outcome: CheckOutcomeAllCameBack,
+	})
+	rep, err := Readiness(root, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Machines[0].Green {
+		t.Fatalf("a sampled pass cleared a failed storage check: %+v", rep.Machines[0])
+	}
+}
