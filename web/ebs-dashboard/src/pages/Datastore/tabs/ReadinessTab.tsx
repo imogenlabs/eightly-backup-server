@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { SkeletonCard } from '@/components/ui/skeletons';
-import { CheckCircle2, AlertTriangle, RefreshCw } from 'lucide-react';
+import { CheckCircle2, AlertTriangle, RefreshCw, PlayCircle } from 'lucide-react';
 import { useAuth } from '../../../contexts/AuthContext';
 import { readinessApi, type ReadinessReport } from '../../../services/api';
 import ReadinessMachineRow from './ReadinessMachineRow';
@@ -13,6 +13,21 @@ export default function ReadinessTab({ name }: { name: string }) {
   const [report, setReport] = useState<ReadinessReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [testNote, setTestNote] = useState('');
+  const [testing, setTesting] = useState(false);
+
+  const testNow = async () => {
+    setTesting(true);
+    setTestNote('');
+    try {
+      await readinessApi.testNow(name);
+      setTestNote('Test restore started. The result appears here when it finishes; press Refresh to look.');
+    } catch (err: unknown) {
+      setTestNote(err instanceof Error ? err.message : 'Could not start a test restore.');
+    } finally {
+      setTesting(false);
+    }
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -83,17 +98,37 @@ export default function ReadinessTab({ name }: { name: string }) {
               </p>
             </div>
           </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-8 gap-1.5"
-            onClick={() => void load()}
-            disabled={loading}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
-          </Button>
+          <div className="flex items-center gap-2">
+            {user?.role === 'admin' && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8 gap-1.5"
+                onClick={() => void testNow()}
+                disabled={testing}
+              >
+                <PlayCircle className="h-3.5 w-3.5" />
+                Test restore now
+              </Button>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-8 gap-1.5"
+              onClick={() => void load()}
+              disabled={loading}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
+            </Button>
+          </div>
+          {testNote && (
+            <p className="w-full text-xs text-muted-foreground" role="status">
+              {testNote}
+            </p>
+          )}
         </CardContent>
       </Card>
 

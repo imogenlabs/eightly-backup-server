@@ -40,6 +40,10 @@ type Handler struct {
 	recoveryChallenges     *bkp.RecoveryKeyChallengeStore
 	recoveryConfirmLimiter *bkp.RecoveryKeyConfirmLimiter
 	now                    func() time.Time
+
+	// runRecoveryCheck starts a test restore at once (the scheduler's), set
+	// in main once the scheduler exists.
+	runRecoveryCheck func(ds.Config) bool
 }
 
 // NewHandler builds the datastore handler. active supplies the in-flight upload
@@ -235,6 +239,8 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 		default:
 			writeErr(w, http.StatusNotFound, "unknown resource: recovery-key/"+subName)
 		}
+	case "recovery-check":
+		h.handleRecoveryCheckNow(w, r, name)
 	case "prune":
 		h.handlePrune(w, r, name)
 	case "prune-gc":

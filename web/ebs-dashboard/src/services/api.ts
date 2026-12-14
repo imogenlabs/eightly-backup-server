@@ -202,6 +202,12 @@ export interface ReadinessReport {
 export const readinessApi = {
   get: (name: string) =>
     request<{ success: boolean; data: ReadinessReport }>(`/api/readiness/${encodeURIComponent(name)}`),
+  // Test restore now: starts the server's recovery check at once (admin).
+  testNow: (name: string) =>
+    request<{ success: boolean; data: { started: boolean } }>(
+      `/api/datastores/${encodeURIComponent(name)}/recovery-check`,
+      { method: 'POST' },
+    ),
 };
 
 export const recoveryKeyApi = {

@@ -144,7 +144,9 @@ func main() {
 
 	// Job scheduler: run verify/prune-GC/sync jobs when their configured
 	// schedule (hourly/daily/weekly/monthly) comes due.
-	go scheduler.New(dsMgr, cfgMgr, sessionMgr).Start(context.Background())
+	sched := scheduler.New(dsMgr, cfgMgr, sessionMgr)
+	dsHandler.SetRecoveryCheckRunner(sched.RunRecoveryCheckNow)
+	go sched.Start(context.Background())
 
 	aclHandler := pkgacl.NewHandler(cfgMgr)
 	aclHandler.RegisterRoutes(http.DefaultServeMux)

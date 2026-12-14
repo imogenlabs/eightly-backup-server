@@ -38,6 +38,21 @@ func (s *Scheduler) maybeRecoveryCheck(store ds.Config, now time.Time) {
 	s.launch(store.Name+":recovery-check", "", func() bool { s.runRecoveryCheck(store); return true }, func(string, bool) error { return nil })
 }
 
+// RunRecoveryCheckNow starts a recovery check of store at once, whatever its
+// schedule (the owner's "Test restore now"). It reports false when a check of
+// the same datastore is already running, and starts nothing then.
+func (s *Scheduler) RunRecoveryCheckNow(store ds.Config) bool {
+	key := store.Name + ":recovery-check"
+	s.mu.Lock()
+	busy := s.running[key]
+	s.mu.Unlock()
+	if busy {
+		return false
+	}
+	s.launch(key, "", func() bool { s.runRecoveryCheck(store); return true }, func(string, bool) error { return nil })
+	return true
+}
+
 // recoveryCheckDueFor reports whether the datastore's built-in recovery check
 // schedule has come round. Follows the same in-memory caching and removable
 // disk rules as cleanupDueFor so an idle datastore is never touched.
