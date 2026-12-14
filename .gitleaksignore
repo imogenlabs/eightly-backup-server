@@ -1,0 +1,8 @@
+# gitleaks findings reviewed and judged false positives. One line per finding
+# (commit:file:rule:line). Add a line only after confirming the value is not a
+# real secret, and say why.
+#
+# Test restores (EBS-240): a made-up sample recovery key (hex bytes counting up by 7)
+# in the dashboard test, and an empty key_used string in a Go test.
+62b25c3f3502758a333c3480bc3421ce10e08bec:web/ebs-dashboard/src/pages/Datastore/tabs/ReadinessTab.test.tsx:generic-api-key:8
+2aee090991050705dd1a575409f58e71c5ef8190:internal/backup/checks_test.go:generic-api-key:441
