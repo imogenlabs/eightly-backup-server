@@ -28,6 +28,7 @@ import (
 	pkgaudit "github.com/imogenlabs/eightly-backup-server/pkg/api/audit"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 	pkgbackup "github.com/imogenlabs/eightly-backup-server/pkg/api/backup"
+	pkgchecks "github.com/imogenlabs/eightly-backup-server/pkg/api/checks"
 	pkgcfg "github.com/imogenlabs/eightly-backup-server/pkg/api/config"
 	pkgds "github.com/imogenlabs/eightly-backup-server/pkg/api/datastore"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/health"
@@ -107,8 +108,8 @@ func main() {
 
 	// Allow programmatic/inter-server access via "Authorization: Bearer <token>"
 	// using the hashed API tokens, alongside the cookie session.
-	authService.TokenVerifier = func(bearer string) (string, string, bool) {
-		return cfgMgr.VerifyAPIToken(bearer, time.Now())
+	authService.TokenInfoVerifier = func(bearer string) (string, string, string, bool) {
+		return cfgMgr.VerifyAPITokenInfo(bearer, time.Now())
 	}
 
 	// The session manager tracks in-flight upload sessions. It is constructed
@@ -156,6 +157,9 @@ func main() {
 
 	readerHandler := pkgreader.NewHandler(dsMgr)
 	readerHandler.RegisterRoutes(http.DefaultServeMux)
+
+	checksHandler := pkgchecks.NewHandler(dsMgr)
+	checksHandler.RegisterRoutes(http.DefaultServeMux)
 
 	auditHandler := pkgaudit.NewHandler(auditStore)
 	auditHandler.RegisterRoutes(http.DefaultServeMux)
