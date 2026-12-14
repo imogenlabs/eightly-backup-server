@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/agent"
 )
@@ -58,6 +59,51 @@ func restoreOutcome(res *agent.RestoreResult, dest string, strict bool) (int, st
 		return exitFailed, "FAILED (-strict): " + done + ", but left off: " + leftOffSummary(res)
 	}
 	return exitPartial, "PARTIAL: " + done + ", but left off: " + leftOffSummary(res)
+}
+
+// checkOutcome returns the exit code and plain one-line result for ebs-agent check.
+// Exit codes match docs/agent.md: 0 everything came back, 3 finished with
+// something left off or could not report to the server, 1 failed.
+func checkOutcome(res *agent.CheckResult) (int, string) {
+	dur := res.Duration.Round(time.Millisecond)
+	stats := fmt.Sprintf("checked %d/%d files, %d bytes in %s", res.FilesChecked, res.FilesTotal, res.BytesChecked, dur)
+	keptNote := ""
+	if res.Kept && res.ScratchDir != "" {
+		keptNote = fmt.Sprintf(" (kept scratch folder: %s)", res.ScratchDir)
+	}
+	reportNote := ""
+	if res.ReportErr != nil {
+		reportNote = "; could not send check report to server"
+	}
+
+	switch res.Outcome {
+	case agent.DryRunFailed:
+		detail := ""
+		if len(res.FailedPaths) > 0 {
+			const maxShown = 10
+			shown := res.FailedPaths
+			more := ""
+			if len(shown) > maxShown {
+				more = fmt.Sprintf(" (+%d more)", len(shown)-maxShown)
+				shown = shown[:maxShown]
+			}
+			detail = fmt.Sprintf("; %d failed: %s%s", res.FailedCount, strings.Join(shown, ", "), more)
+		} else if res.Summary != "" {
+			detail = "; " + res.Summary
+		}
+		return exitFailed, "FAILED: " + stats + detail + reportNote + keptNote
+	case agent.DryRunLeftOff:
+		what := "some details"
+		if res.Restore != nil && res.Restore.LeftOffTotal() > 0 {
+			what = leftOffSummary(res.Restore)
+		}
+		return exitPartial, "PARTIAL: " + stats + "; left off: " + what + reportNote + keptNote
+	default:
+		if res.ReportErr != nil {
+			return exitPartial, "PARTIAL: " + stats + "; everything came back" + reportNote + keptNote
+		}
+		return exitComplete, "OK: " + stats + "; everything came back" + keptNote
+	}
 }
 
 // restoreReport is the one object -json prints on stdout.
