@@ -145,6 +145,81 @@ export const datastoreApi = {
     request<{ success: boolean; data: DatastoreStatus }>(`/api/datastores/${encodeURIComponent(name)}/status`),
 };
 
+export type CheckOutcome = 'all_came_back' | 'left_off' | 'failed' | 'could_not_check';
+
+export interface ReadinessBackup {
+  backup_time: string;
+  time: string;
+  size_bytes: number;
+}
+
+export interface ReadinessStorageCheck {
+  backup_time: string;
+  received_at: string;
+  outcome: CheckOutcome;
+  summary?: string;
+}
+
+export interface ReadinessRecoveryCheck {
+  backup_time: string;
+  received_at: string;
+  outcome: CheckOutcome;
+  reporter: string;
+  sample: boolean;
+  files_checked: number;
+  files_total: number;
+  bytes_checked: number;
+  duration_ms: number;
+  failed_paths?: string[];
+  failed_count: number;
+  left_off_count: number;
+  summary?: string;
+}
+
+export interface MachineReadiness {
+  backup_type: string;
+  backup_id: string;
+  newest_backup: ReadinessBackup;
+  newest_storage_check?: ReadinessStorageCheck;
+  newest_recovery_check?: ReadinessRecoveryCheck;
+  green: boolean;
+  sample_checked: boolean;
+  sealed: boolean;
+  state: 'ready' | 'storage_only' | 'failed' | 'stale' | 'unchecked';
+  reason?: string;
+  estimated_restore_seconds?: number;
+}
+
+export interface ReadinessReport {
+  datastore?: string;
+  answer: 'yes' | 'no';
+  line: string;
+  sample_checked_count: number;
+  recovery_key_confirmed_at?: string;
+  machines: MachineReadiness[];
+}
+
+export const readinessApi = {
+  get: (name: string) =>
+    request<{ success: boolean; data: ReadinessReport }>(`/api/readiness/${encodeURIComponent(name)}`),
+};
+
+export const recoveryKeyApi = {
+  challenge: (name: string) =>
+    request<{ success: boolean; data: { id: string; challenge: string } }>(
+      `/api/datastores/${encodeURIComponent(name)}/recovery-key/challenge`,
+      { method: 'POST' },
+    ),
+  confirm: (name: string, id: string, mac: string) =>
+    request<{ success: boolean; data: { confirmed: boolean; confirmed_at: string } }>(
+      `/api/datastores/${encodeURIComponent(name)}/recovery-key/confirm`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ id, mac }),
+      },
+    ),
+};
+
 export const taskApi = {
   list: () => request<{ success: boolean; data: any[] }>('/api/tasks'),
 };
