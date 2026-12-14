@@ -294,6 +294,9 @@ type CheckReport struct {
 	LeftOffCount   int64      `json:"left_off_count"`
 	Summary        string     `json:"summary,omitempty"`
 	KeyUsed        string     `json:"key_used,omitempty"`
+	// KeyProof is chunkfmt.CheckReportProof made with the recovery key, so the
+	// server can tell the check really ran with the key.
+	KeyProof string `json:"key_proof,omitempty"`
 }
 
 // ReportCheck posts one recovery check record for a snapshot to the server.

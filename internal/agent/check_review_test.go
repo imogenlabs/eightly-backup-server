@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"bytes"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 // From the release review: the scratch folder, which holds restored files, is
@@ -138,5 +142,92 @@ func TestRemoveScratchDirNestedNoPermissionFolders(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("folder still there: %v", err)
+	}
+}
+
+// From the second release review: a report made with the recovery key carries
+// a proof the server can check, bound to the backup and the outcome.
+func TestCheckReportCarriesAKeyProof(t *testing.T) {
+	rs := simpleCheckBackup().server(t)
+	key := signedManifest(t, rs.manifest)
+	srv, cfg := newCheckTestServer(t, rs, "2026-05-10T10:00:00Z")
+	cfg.MasterKey = key
+
+	if _, err := Check(cfg, CheckOptions{Scratch: t.TempDir()}, nil); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if len(srv.reports) != 1 {
+		t.Fatalf("got %d reports, want 1", len(srv.reports))
+	}
+	rep := srv.reports[0]
+	want := chunkfmt.CheckReportProof(key, "ds", "host", "host1", "2026-05-10T10:00:00Z", rep.ManifestSHA256, rep.Outcome)
+	got, err := base64.StdEncoding.DecodeString(rep.KeyProof)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("key_proof = %q, does not prove the key (%v)", rep.KeyProof, err)
+	}
+}
+
+// From the second release review: a check whose scratch folder could not be
+// removed sends no report, so the server never shows it as a pass while
+// restored files are left on the disk.
+func TestCheckSendsNoReportWhenScratchFolderStays(t *testing.T) {
+	rs := simpleCheckBackup().server(t)
+	key := signedManifest(t, rs.manifest)
+	srv, cfg := newCheckTestServer(t, rs, "2026-05-10T10:00:00Z")
+	cfg.MasterKey = key
+	saved := removeScratch
+	t.Cleanup(func() { removeScratch = saved })
+	removeScratch = func(dir string) error { return os.ErrPermission }
+
+	res, err := Check(cfg, CheckOptions{Scratch: t.TempDir()}, nil)
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if res.CleanupErr == nil {
+		t.Fatal("cleanup failure not reported to the caller")
+	}
+	if len(srv.reports) != 0 {
+		t.Fatalf("sent %d report(s) with the scratch folder still on disk", len(srv.reports))
+	}
+	_ = os.RemoveAll(res.ScratchDir)
+}
+
+// Files appear in both the file list and the metadata list; each is counted
+// once in the free-space check.
+func TestCheckFreeSpaceCountsEachEntryOnce(t *testing.T) {
+	rs := simpleCheckBackup().server(t) // 2 files and 3 folders: 5 entries
+	key := signedManifest(t, rs.manifest)
+	_, cfg := newCheckTestServer(t, rs, "2026-05-10T12:00:00Z")
+	cfg.MasterKey = key
+	saved := diskFreeBytes
+	t.Cleanup(func() { diskFreeBytes = saved })
+	// 31 bytes for the contents plus 5 entries of 4 KiB, with a little spare.
+	diskFreeBytes = func(string) (uint64, error) { return 31 + 5*scratchBytesPerEntry + 100, nil }
+
+	if _, err := Check(cfg, CheckOptions{Scratch: t.TempDir()}, nil); err != nil {
+		t.Fatalf("a check that fits was refused: %v", err)
+	}
+}
+
+// The free-space check also needs a free inode for every file and folder.
+func TestCheckRefusesWhenTooFewInodes(t *testing.T) {
+	rs := simpleCheckBackup().server(t)
+	key := signedManifest(t, rs.manifest)
+	srv, cfg := newCheckTestServer(t, rs, "2026-05-10T12:00:00Z")
+	cfg.MasterKey = key
+	saved := diskFreeInodes
+	t.Cleanup(func() { diskFreeInodes = saved })
+	diskFreeInodes = func(string) (uint64, bool, error) { return 3, true, nil }
+
+	scratchParent := filepath.Join(t.TempDir(), "should-not-be-created")
+	_, err := Check(cfg, CheckOptions{Scratch: scratchParent}, nil)
+	if err == nil || !strings.Contains(err.Error(), "free") {
+		t.Fatalf("err = %v, want a refusal for too few free inodes", err)
+	}
+	if _, serr := os.Stat(scratchParent); !os.IsNotExist(serr) {
+		t.Fatalf("scratch folder was created: %v", serr)
+	}
+	if len(srv.reports) != 0 {
+		t.Fatalf("a refused check sent %d report(s)", len(srv.reports))
 	}
 }

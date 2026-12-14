@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -56,6 +57,14 @@ const scratchBytesPerEntry = 4096
 // diskFreeBytes returns available bytes on the filesystem holding path.
 // Swapped in tests to exercise low-space refusal without filling a disk.
 var diskFreeBytes = platformDiskFreeBytes
+
+// diskFreeInodes returns the free inodes on the filesystem holding path, and
+// whether the filesystem reports them at all. Swapped in tests.
+var diskFreeInodes = platformDiskFreeInodes
+
+// removeScratch removes Check's scratch folder. Swapped in tests to make the
+// removal fail.
+var removeScratch = removeScratchDir
 
 // Check restores a backup into a fresh scratch folder using Restore, verifies
 // every restored file's contents and every metadata item's type on disk,
@@ -165,7 +174,12 @@ func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error
 	if err != nil {
 		return nil, fmt.Errorf("check free space in %s: %w", probeDir, err)
 	}
-	entries := uint64(len(files) + len(prep.meta))
+	// The metadata list names every file and folder; an old backup without one
+	// has only its files.
+	entries := uint64(len(prep.meta))
+	if n := uint64(len(files)); n > entries {
+		entries = n
+	}
 	neededBytes := requiredScratchBytes(uint64(realSize))
 	if overhead := entries * scratchBytesPerEntry; neededBytes > math.MaxUint64-overhead {
 		neededBytes = math.MaxUint64
@@ -175,6 +189,12 @@ func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error
 	if freeBytes < neededBytes {
 		return nil, fmt.Errorf("not enough free space in %s: need %s (%s backup plus 10%% headroom and room for %d files and folders), only %s available",
 			probeDir, formatBytesPlain(neededBytes), formatBytesPlain(uint64(realSize)), entries, formatBytesPlain(freeBytes))
+	}
+	if freeInodes, known, ierr := diskFreeInodes(probeDir); ierr != nil {
+		return nil, fmt.Errorf("check free inodes in %s: %w", probeDir, ierr)
+	} else if needInodes := entries + entries/10 + 1; known && freeInodes < needInodes {
+		return nil, fmt.Errorf("not enough free inodes in %s: the check restores %d files and folders and needs %d free, only %d available",
+			probeDir, entries, needInodes, freeInodes)
 	}
 
 	if opts.Scratch != "" {
@@ -194,7 +214,7 @@ func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error
 			return nil
 		}
 		cleaned = true
-		if rerr := removeScratchDir(scratchDir); rerr != nil {
+		if rerr := removeScratch(scratchDir); rerr != nil {
 			logf("could not remove scratch folder %s: %v", scratchDir, rerr)
 			return fmt.Errorf("could not remove scratch folder %s, which holds restored files: %w", scratchDir, rerr)
 		}
@@ -238,7 +258,7 @@ func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error
 			Restore:      restoreRes,
 		}
 		res.CleanupErr = cleanup()
-		res.ReportErr = sendCheckReport(client, cfg, id, ts, manifestSHA256, manifestHashErr, res)
+		res.ReportErr = reportUnlessLeftBehind(client, cfg, id, ts, manifestSHA256, manifestHashErr, res)
 		if res.ReportErr != nil {
 			logf("could not send check report to server: %v", res.ReportErr)
 		}
@@ -336,7 +356,7 @@ func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error
 	}
 	_ = root.Close()
 	res.CleanupErr = cleanup()
-	res.ReportErr = sendCheckReport(client, cfg, id, ts, manifestSHA256, manifestHashErr, res)
+	res.ReportErr = reportUnlessLeftBehind(client, cfg, id, ts, manifestSHA256, manifestHashErr, res)
 	if res.ReportErr != nil {
 		logf("could not send check report to server: %v", res.ReportErr)
 	}
@@ -367,14 +387,26 @@ func fetchManifestSHA256(c *client, ds, typ, id, ts string, masterKey []byte) (s
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// reportUnlessLeftBehind reports the result, unless the scratch folder with
+// the restored files could not be removed: then nothing is reported, so the
+// server never shows that check as a pass.
+func reportUnlessLeftBehind(c *client, cfg Config, id, ts, manifestSHA256 string, manifestErr error, res *CheckResult) error {
+	if res.CleanupErr != nil {
+		return errors.New("not sent, because the scratch folder could not be removed")
+	}
+	return sendCheckReport(c, cfg, id, ts, manifestSHA256, manifestErr, res)
+}
+
 func sendCheckReport(c *client, cfg Config, id, ts, manifestSHA256 string, manifestErr error, res *CheckResult) error {
 	if manifestErr != nil {
 		return manifestErr
 	}
 	now := time.Now().UTC()
-	keyUsed := ""
-	if len(cfg.MasterKey) > 0 {
+	keyUsed, keyProof := "", ""
+	if len(cfg.MasterKey) == 32 {
 		keyUsed = "recovery_key"
+		keyProof = base64.StdEncoding.EncodeToString(chunkfmt.CheckReportProof(
+			cfg.MasterKey, cfg.Datastore, "host", id, ts, manifestSHA256, res.Outcome))
 	}
 	ms := res.Duration.Milliseconds()
 	if ms < 0 {
@@ -395,6 +427,7 @@ func sendCheckReport(c *client, cfg Config, id, ts, manifestSHA256 string, manif
 		LeftOffCount:   res.LeftOffCount,
 		Summary:        res.Summary,
 		KeyUsed:        keyUsed,
+		KeyProof:       keyProof,
 	})
 }
 

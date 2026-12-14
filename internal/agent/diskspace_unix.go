@@ -19,3 +19,16 @@ func platformDiskFreeBytes(path string) (uint64, error) {
 	}
 	return bavail * bsize, nil
 }
+
+// platformDiskFreeInodes returns the free inodes. A filesystem that reports no
+// inode total (btrfs, for one, allocates them as needed) counts as unknown.
+func platformDiskFreeInodes(path string) (uint64, bool, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return 0, false, err
+	}
+	if st.Files == 0 {
+		return 0, false, nil
+	}
+	return uint64(st.Ffree), true, nil
+}

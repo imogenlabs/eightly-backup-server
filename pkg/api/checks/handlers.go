@@ -1,6 +1,8 @@
 package checks
 
 import (
+	"crypto/hmac"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/agents"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
@@ -101,6 +104,9 @@ type reportRequest struct {
 	LeftOffCount   int64            `json:"left_off_count"`
 	Summary        string           `json:"summary,omitempty"`
 	KeyUsed        string           `json:"key_used,omitempty"`
+	// KeyProof is chunkfmt.CheckReportProof made with the recovery key. Only a
+	// report whose proof checks out is recorded as made with the key.
+	KeyProof string `json:"key_proof,omitempty"`
 }
 
 func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName, backupType, backupID, backupTime string) {
@@ -194,7 +200,10 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName
 		FailedCount:    req.FailedCount,
 		LeftOffCount:   req.LeftOffCount,
 		Summary:        req.Summary,
-		KeyUsed:        req.KeyUsed,
+		KeyUsed:        provenKeyUsed(cfg.Path, storeName, backupType, backupID, backupTime, req),
+	}
+	if req.KeyUsed != "" && rec.KeyUsed == "" {
+		auth.LogSecurityEvent(r, "checks.key_claim_unproven", uid, "agent "+agentName+" claimed key_used "+req.KeyUsed+" without a valid proof; recorded as made without a key")
 	}
 
 	if err := bkp.RecordCheck(cfg.Path, rec); err != nil {
@@ -292,4 +301,26 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 		"success": false,
 		"error":   msg,
 	})
+}
+
+// provenKeyUsed returns "recovery_key" only when the report carries a proof
+// made with this datastore's recovery key for this backup and outcome, and ""
+// otherwise. The agent's own key_used field is never taken on its word.
+func provenKeyUsed(storePath, storeName, backupType, backupID, backupTime string, req reportRequest) string {
+	if req.KeyProof == "" {
+		return ""
+	}
+	got, err := base64.StdEncoding.DecodeString(req.KeyProof)
+	if err != nil {
+		return ""
+	}
+	mk, err := chunkfmt.LoadMasterKey(storePath)
+	if err != nil {
+		return ""
+	}
+	want := chunkfmt.CheckReportProof(mk[:], storeName, backupType, backupID, backupTime, req.ManifestSHA256, string(req.Outcome))
+	if !hmac.Equal(got, want) {
+		return ""
+	}
+	return "recovery_key"
 }
