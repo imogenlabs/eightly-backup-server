@@ -16,6 +16,7 @@ interface DatastoreOptions {
   last_seen: string | null;
   mounted: boolean;
   cleanup_schedule: string;
+  recovery_check: string;
 }
 
 export default function OptionsTab({ name }: { name: string }) {
@@ -26,6 +27,7 @@ export default function OptionsTab({ name }: { name: string }) {
   const [removable, setRemovable] = useState({ value: false, edited: false });
   // edited is true only once the schedule was changed here: nothing else may send it.
   const [schedule, setSchedule] = useState({ value: 'daily', edited: false });
+  const [testRestore, setTestRestore] = useState({ value: 'weekly', edited: false });
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
@@ -41,6 +43,7 @@ export default function OptionsTab({ name }: { name: string }) {
           setComment({ value: d.data.comment ?? '', edited: false });
           setRemovable({ value: !!d.data.removable, edited: false });
           setSchedule({ value: d.data.cleanup_schedule ?? 'daily', edited: false });
+          setTestRestore({ value: d.data.recovery_check ?? 'weekly', edited: false });
         } else if (!stale) {
           setError(d.error || 'Could not load this datastore\'s options.');
         }
@@ -63,6 +66,7 @@ export default function OptionsTab({ name }: { name: string }) {
     const sent = schedule;
     const sentRemovable = removable;
     const sentComment = comment;
+    const sentTestRestore = testRestore;
     try {
       const res = await apiFetch(`/api/datastores/${name}/options`, {
         method: 'PUT',
@@ -73,6 +77,7 @@ export default function OptionsTab({ name }: { name: string }) {
           // else has changed since this tab loaded.
           ...(sentRemovable.edited ? { removable: sentRemovable.value } : {}),
           ...(sent.edited ? { cleanup_schedule: sent.value } : {}),
+          ...(sentTestRestore.edited ? { recovery_check: sentTestRestore.value } : {}),
         }),
       });
       const data = await res.json();
@@ -84,6 +89,7 @@ export default function OptionsTab({ name }: { name: string }) {
       // while this save was on its way.
       setRemovable((cur) => (cur === sentRemovable ? { value: !!data.data.removable, edited: false } : cur));
       setSchedule((cur) => (cur === sent ? { value: data.data.cleanup_schedule ?? 'daily', edited: false } : cur));
+      setTestRestore((cur) => (cur === sentTestRestore ? { value: data.data.recovery_check ?? 'weekly', edited: false } : cur));
       setSuccess('Options saved.');
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Unknown error');
@@ -128,6 +134,25 @@ export default function OptionsTab({ name }: { name: string }) {
           <p className="text-xs text-muted-foreground">
             How often expired backups are removed and their space freed. A cleanup that finds nothing changed since the
             last one is skipped without reading the drives. Once the last full cleanup is a week old, the next scheduled one runs in full.
+          </p>
+        </div>
+
+        <div className="space-y-2">
+          <Label htmlFor="test-restore">Test restore</Label>
+          <select
+            id="test-restore"
+            className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm text-foreground"
+            value={testRestore.value}
+            onChange={(e) => setTestRestore({ value: e.target.value, edited: true })}
+          >
+            <option value="daily">Daily</option>
+            <option value="weekly">Weekly</option>
+            <option value="monthly">Monthly</option>
+            <option value="off">Off</option>
+          </select>
+          <p className="text-xs text-muted-foreground">
+            How often the server rebuilds each machine's newest backup and compares it with what the backup recorded,
+            without writing anything to disk. The results are on the Readiness tab.
           </p>
         </div>
 

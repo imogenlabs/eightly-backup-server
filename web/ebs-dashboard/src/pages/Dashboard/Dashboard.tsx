@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
 import { SkeletonStats, SkeletonCard, SkeletonTaskSummary } from '@/components/ui/skeletons';
 import UsageBar from '@/components/UsageBar';
+import DatastoreReadinessCard from './DatastoreReadinessCard';
 import DatastoreUsageCard from './DatastoreUsageCard';
 import { systemApi, type NodeStatus, type ChunkStats } from '../../services/api';
 import { formatBytes } from '@/lib/utils';
@@ -64,6 +65,8 @@ export default function Dashboard() {
       {error && (
         <div className="text-sm text-destructive">{error}</div>
       )}
+
+      <DatastoreReadinessCard />
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {!node ? <SkeletonStats /> : (

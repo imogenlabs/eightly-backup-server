@@ -3,7 +3,6 @@ package agent
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -17,9 +16,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"golang.org/x/text/cases"
-	"golang.org/x/text/unicode/norm"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
@@ -133,38 +129,6 @@ func (r *RestoreResult) clashes(root *os.Root, name string) bool {
 // without TLS pinning; production always uses newClient.
 var newRestoreClient = newClient
 
-// validManifestFilename mirrors the server-side validFilename guard
-// (pkg/api/backup/handlers.go): a manifest filename must be a single path
-// component with no traversal segments and no absolute/volume prefix. A
-// malicious server could otherwise hand us a filename like "..__..__etc__passwd"
-// (which "__"→"/" turns into "../../etc/passwd") or an absolute path; either
-// would let a restore escape dest and clobber arbitrary files — an
-// RCE-adjacent write primitive (EBS-106).
-func validManifestFilename(name string) bool {
-	if name == "" {
-		return false
-	}
-	// Reject absolute paths and Windows volume/UNC prefixes outright.
-	if filepath.IsAbs(name) {
-		return false
-	}
-	if filepath.VolumeName(name) != "" {
-		return false
-	}
-	// A manifest filename is a single component — no directory separators of
-	// either flavour, and no parent-directory traversal segments.
-	if strings.ContainsAny(name, `/\`) {
-		return false
-	}
-	if filepath.Base(name) != name {
-		return false
-	}
-	if strings.Contains(name, "..") {
-		return false
-	}
-	return true
-}
-
 func encodeDynamicIndex(entries []chunkfmt.DynamicEntry) ([]byte, error) {
 	var buf bytes.Buffer
 	if err := chunkfmt.WriteDynamicIndex(&buf, entries); err != nil {
@@ -172,10 +136,6 @@ func encodeDynamicIndex(entries []chunkfmt.DynamicEntry) ([]byte, error) {
 	}
 	return buf.Bytes(), nil
 }
-
-// restoreFile is one file in the backup: its index's name and checksum in the
-// manifest, and its path.
-type restoreFile struct{ name, csum, rel string }
 
 // Restore downloads a snapshot from the EBS server and rebuilds it under dest:
 // files, folders, symbolic links, and each item's permissions, owner, times
@@ -197,85 +157,20 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	}
 	client := newRestoreClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
 
-	if timestamp == "" {
-		snaps, err := client.ListSnapshots(cfg.Datastore, "host", id)
-		if err != nil {
-			return nil, fmt.Errorf("list snapshots: %w", err)
-		}
-		if len(snaps) == 0 {
-			return nil, fmt.Errorf("no snapshots for host/%s", id)
-		}
-		timestamp = snaps[len(snaps)-1] // latest
-	}
-
-	manifest, err := client.GetManifest(cfg.Datastore, "host", id, timestamp)
+	prep, err := prepareRestore(client, prepareOptions{
+		Datastore:  cfg.Datastore,
+		BackupType: "host",
+		BackupID:   id,
+		BackupTime: timestamp,
+		MasterKey:  cfg.MasterKey,
+		KeepLinks:  runtime.GOOS != "windows",
+	})
 	if err != nil {
-		return nil, fmt.Errorf("get manifest: %w", err)
+		return nil, err
 	}
+	timestamp = prep.timestamp
+	verified, files, hdr, meta, plan := prep.verified, prep.files, prep.hdr, prep.meta, prep.plan
 
-	// EBS-106: the manifest is server-supplied and drives every restore path, so
-	// it is untrusted input. Verify its HMAC-SHA256 signature with the datastore
-	// master key before acting on any filename.
-	verified := false
-	if len(cfg.MasterKey) > 0 {
-		if len(cfg.MasterKey) != 32 {
-			return nil, fmt.Errorf("invalid master key: expected 32 bytes, got %d", len(cfg.MasterKey))
-		}
-		var mk chunkfmt.MasterKey
-		copy(mk[:], cfg.MasterKey)
-		// A keyed datastore always signs its manifests, so an unsigned manifest on
-		// a keyed restore is itself suspect (a stripped signature). Require one
-		// (EBS-126 strict semantics for the keyed agent path).
-		if verr := chunkfmt.EnforceManifestSignature(manifest, mk.HMACKey(), true); verr != nil {
-			return nil, fmt.Errorf("refusing to restore: manifest signature invalid: %w", verr)
-		}
-		verified = true
-	}
-
-	if manifest.PathFormat != 0 && manifest.PathFormat != chunkfmt.PathFormatEscaped {
-		return nil, fmt.Errorf("this backup uses path format %d, which this agent is too old to restore", manifest.PathFormat)
-	}
-
-	var files []restoreFile
-	parts := map[int]chunkfmt.ManifestFile{}
-	for _, mf := range manifest.Files {
-		if i, ok := metaPartIndex(mf.Filename); ok {
-			parts[i] = mf
-			continue
-		}
-		if !strings.HasSuffix(strings.ToLower(mf.Filename), ".didx") {
-			continue
-		}
-		// The "__"→"/" rewrite turns "__" sequences into separators, so
-		// traversal segments in the server-supplied filename could otherwise
-		// escape dest (EBS-106).
-		if !validManifestFilename(mf.Filename) {
-			return nil, fmt.Errorf("refusing to restore: unsafe manifest filename %q", mf.Filename)
-		}
-		rel := legacyIndexName(mf.Filename)
-		if manifest.PathFormat == chunkfmt.PathFormatEscaped {
-			var derr error
-			if rel, derr = decodeIndexName(mf.Filename); derr != nil {
-				return nil, fmt.Errorf("refusing to restore: %w", derr)
-			}
-		}
-		rel = filepath.ToSlash(rel)
-		if !validRestorePath(rel) {
-			return nil, fmt.Errorf("refusing to restore %q: the path leaves the restore folder", mf.Filename)
-		}
-		// A verified manifest's checksums are what make each file's chunk list
-		// genuine: without them a server could swap a file's contents under the
-		// signed permissions (a setuid program, say).
-		if verified && mf.CSum == "" {
-			return nil, fmt.Errorf("refusing to restore: %s has no checksum in the signed manifest", mf.Filename)
-		}
-		files = append(files, restoreFile{name: mf.Filename, csum: mf.CSum, rel: rel})
-	}
-
-	hdr, meta, err := loadMeta(client, cfg.Datastore, id, timestamp, parts)
-	if err != nil {
-		return nil, fmt.Errorf("refusing to restore: the list of folders, links and permissions: %w", err)
-	}
 	result := &RestoreResult{HasMetadata: meta != nil, Verified: verified, BackupID: id, BackupTime: timestamp}
 	// Reported whether the restore finishes or stops part-way.
 	defer func() {
@@ -321,11 +216,6 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	}
 	if meta != nil && hdr.OS != "" && hdr.OS != runtime.GOOS && runtime.GOOS != "windows" {
 		logf("this backup was made on %s: its access lists and extended attributes only mean something there, so they are not restored here", hdr.OS)
-	}
-
-	plan, err := planRestore(files, meta, runtime.GOOS != "windows")
-	if err != nil {
-		return nil, fmt.Errorf("refusing to restore: %w", err)
 	}
 
 	if err := os.MkdirAll(dest, 0o755); err != nil {
@@ -389,33 +279,13 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 	}
 
 	fetch := func(dig string) ([]byte, error) {
-		data, err := client.GetChunk(cfg.Datastore, dig)
-		if err != nil {
-			return nil, err
-		}
-		if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != dig {
-			return nil, fmt.Errorf("chunk %.12s does not match its fingerprint", dig)
-		}
-		return data, nil
+		return fetchVerifiedChunk(client, cfg.Datastore, dig)
 	}
 	result.groups, result.followerOf, result.before = plan.groups, plan.leaderOf, plan.before
 	// Each file's own index is read once. Names that are hard links of another
 	// are restored after their first name, once it is in place.
 	getIndex := func(f restoreFile) ([]chunkfmt.DynamicEntry, error) {
-		didx, err := client.GetFile(cfg.Datastore, "host", id, timestamp, f.name)
-		if err != nil {
-			return nil, fmt.Errorf("download index %s: %w", f.name, err)
-		}
-		if f.csum != "" {
-			if sum := sha256.Sum256(didx); !strings.EqualFold(hex.EncodeToString(sum[:]), f.csum) {
-				return nil, fmt.Errorf("refusing to restore %s: its index does not match the backup's list of files", f.rel)
-			}
-		}
-		entries, err := chunkfmt.ParseDynamicIndex(didx) // EOS-2453: both layouts
-		if err != nil {
-			return nil, fmt.Errorf("parse index %s: %w", f.name, err)
-		}
-		return entries, nil
+		return getValidatedIndex(client, cfg.Datastore, "host", id, timestamp, f)
 	}
 	// Before a leader is written into an existing file with several names,
 	// every follower's index must be known to match (see inPlaceUnsafe).
@@ -551,31 +421,6 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		logf("%d extended attributes were left off (access lists and system attributes need -keyfile and root, and a backup from the same kind of system; security labels belong to this system; or an -ignore flag)", result.WithheldAttrs)
 	}
 	return result, nil
-}
-
-// loadMeta downloads the metadata parts, checks each against the manifest,
-// and decodes them. A backup without them returns nil.
-func loadMeta(c *client, ds, id, ts string, parts map[int]chunkfmt.ManifestFile) (metaHeader, map[string]metaEntry, error) {
-	if len(parts) == 0 {
-		return metaHeader{}, nil, nil
-	}
-	var readers []io.Reader
-	for i := 0; i < len(parts); i++ {
-		mf, ok := parts[i]
-		if !ok {
-			return metaHeader{}, nil, fmt.Errorf("part %d of %d is missing", i+1, len(parts))
-		}
-		data, err := c.GetFile(ds, "host", id, ts, mf.Filename)
-		if err != nil {
-			return metaHeader{}, nil, fmt.Errorf("download %s: %w", mf.Filename, err)
-		}
-		sum := sha256.Sum256(data)
-		if mf.CSum == "" || !strings.EqualFold(hex.EncodeToString(sum[:]), mf.CSum) {
-			return metaHeader{}, nil, fmt.Errorf("%s does not match the backup's list of files", mf.Filename)
-		}
-		readers = append(readers, bytes.NewReader(data))
-	}
-	return decodeMeta(io.MultiReader(readers...))
 }
 
 // metaPolicy is what a restore may put back.
@@ -842,89 +687,6 @@ func applyCapability(f *os.File, e metaEntry, pol metaPolicy, res *RestoreResult
 	}
 }
 
-// restorePlan is every path a restore makes, and its kind.
-type restorePlan struct {
-	// before is what each name held when the restore started (precheck),
-	// before anything was downloaded; a name absent then is not in it. Only
-	// those items may be replaced, and only with -overwrite.
-	before           map[string]os.FileInfo
-	kinds            map[string]string
-	dirs             []string // parents first
-	links            []string
-	skippedLinks     int
-	skippedLinkPaths []string
-	// leaderOf maps each name that is a hard link to the first name of its
-	// file; groups is the reverse (see restore_hardlink.go).
-	leaderOf map[string]string
-	groups   map[string][]string
-}
-
-// planRestore lists every path the restore makes. keepLinks is false on
-// Windows, where links are skipped: they are counted and left out of the plan,
-// so a file already at a link's name does not stop the restore.
-func planRestore(files []restoreFile, meta map[string]metaEntry, keepLinks bool) (*restorePlan, error) {
-	p := &restorePlan{kinds: map[string]string{}}
-	for _, f := range files {
-		if _, dup := p.kinds[f.rel]; dup {
-			return nil, fmt.Errorf("%q is in the backup twice", f.rel)
-		}
-		p.kinds[f.rel] = kindFile
-	}
-	for _, e := range meta {
-		switch e.Kind {
-		case kindDir, kindLink:
-			if e.Kind == kindLink && !keepLinks {
-				p.skippedLinks++
-				p.skippedLinkPaths = append(p.skippedLinkPaths, e.Path)
-				continue
-			}
-			if k, ok := p.kinds[e.Path]; ok {
-				return nil, fmt.Errorf("%q is in the backup as both a %s and a %s", e.Path, kindName(k), kindName(e.Kind))
-			}
-			p.kinds[e.Path] = e.Kind
-		}
-	}
-	// Every folder that holds something is made, and must not be a file or a
-	// link in the backup: a link that holds another item would let a later
-	// write go wherever the link points.
-	for name := range p.kinds {
-		for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
-			switch k := p.kinds[dir]; k {
-			case "":
-				p.kinds[dir] = kindDir
-			case kindDir:
-			default:
-				return nil, fmt.Errorf("%q is a %s in the backup but holds %q", dir, kindName(k), name)
-			}
-		}
-	}
-	var dirs []string
-	for name, k := range p.kinds {
-		switch k {
-		case kindDir:
-			dirs = append(dirs, name)
-		case kindLink:
-			p.links = append(p.links, name)
-		}
-	}
-	p.dirs = sortedByDepth(dirs)
-	sort.Strings(p.links)
-	if err := p.planHardLinks(meta); err != nil {
-		return nil, err
-	}
-	return p, nil
-}
-
-func kindName(k string) string {
-	switch k {
-	case kindDir:
-		return "folder"
-	case kindLink:
-		return "symbolic link"
-	}
-	return "file"
-}
-
 // caseInsensitive reports whether dest's file system treats names that differ
 // only in case as the same name (macOS and Windows by default).
 func caseInsensitive(root *os.Root) bool { return folderFoldsCase(root, ".") }
@@ -963,28 +725,15 @@ func folderFoldsCase(root *os.Root, dir string) bool {
 // neither replaces or merges into the other. Only folders that would receive
 // such a pair are probed.
 func checkCollisions(root *os.Root, p *restorePlan) error {
-	names := make([]string, 0, len(p.kinds))
-	for name := range p.kinds {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	first := map[string]string{}
 	probed := map[string]bool{}
-	for _, name := range names {
-		dir := path.Dir(name)
-		key := dir + "\x00" + foldName(path.Base(name))
-		prev, dup := first[key]
-		if !dup {
-			first[key] = name
-			continue
-		}
-		folds, ok := probed[dir]
+	for _, c := range findCaseFoldClashes(p) {
+		folds, ok := probed[c.dir]
 		if !ok {
-			folds = folderFoldsCase(root, dir)
-			probed[dir] = folds
+			folds = folderFoldsCase(root, c.dir)
+			probed[c.dir] = folds
 		}
 		if folds {
-			return fmt.Errorf("refusing to restore: %q and %q are the same name in that folder on this file system; restore onto one that tells them apart", prev, name)
+			return fmt.Errorf("refusing to restore: %q and %q are the same name in that folder on this file system; restore onto one that tells them apart", c.first, c.second)
 		}
 	}
 	return nil
@@ -1558,16 +1307,6 @@ func createRestoreTemp(root *os.Root, dir string, perm os.FileMode) (string, *os
 		return name, f, err
 	}
 	return "", nil, fmt.Errorf("could not create a temporary file in %s", dir)
-}
-
-// foldName is a name as any case-insensitive file system compares it: upper
-// case first (as NTFS and APFS compare, which joins I and dotless ı), then
-// full Unicode case folding (as Linux casefold folders compare, which joins ß
-// and ss, and Σ, σ and ς), on the normalized name. A pair this joins that a
-// particular file system keeps apart is refused only where the folder ignores
-// case, which is the safe side.
-func foldName(s string) string {
-	return norm.NFC.String(cases.Fold().String(strings.ToUpper(norm.NFC.String(s))))
 }
 
 // canAddWithoutReplacing reports whether dest's file system can add a name

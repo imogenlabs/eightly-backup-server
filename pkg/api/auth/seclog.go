@@ -44,6 +44,12 @@ func logSecurityDenial(r *http.Request, event, user, reason string) {
 	})
 }
 
+// LogSecurityEvent records a security denial or refusal to both the journal
+// (with the greppable [SECURITY] tag) and the durable security audit store.
+func LogSecurityEvent(r *http.Request, event, user, reason string) {
+	logSecurityDenial(r, event, user, reason)
+}
+
 // LogHoneytokenTrip records a high-severity honeytoken event: a request reached
 // for the reserved CanaryDatastore. Exported so other packages (datastore,
 // reader) can trip the same tripwire from their own name-resolution paths.

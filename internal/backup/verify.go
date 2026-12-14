@@ -32,11 +32,11 @@ type VerifyResult struct {
 	// SnapshotsAlreadyVerified counts backups a run left unread because they
 	// passed an earlier verify, have not changed since and are not yet due to
 	// be checked again (EBS-188).
-	SnapshotsAlreadyVerified int      `json:"snapshots_already_verified"`
+	SnapshotsAlreadyVerified int `json:"snapshots_already_verified"`
 	// SkippedWhole is set when the run found nothing changed and nothing due
 	// and so opened no file on the datastore.
-	SkippedWhole bool `json:"-"`
-	Errors                   []string `json:"errors"`
+	SkippedWhole bool     `json:"-"`
+	Errors       []string `json:"errors"`
 }
 
 // chunkChecked lets a test see every chunk verify reads.
@@ -182,6 +182,10 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 		return errors.Is(err, fs.ErrNotExist)
 	}
 
+	dsName := opts.Datastore
+	if dsName == "" {
+		dsName = filepath.Base(datastorePath)
+	}
 	// damagedInRemoved is set when a backup removed while it was being read
 	// had already shown a damaged chunk.
 	damagedInRemoved := false
@@ -239,6 +243,7 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 						vs.remove(key)
 						result.SnapshotsChecked++
 						result.Errors = append(result.Errors, problem)
+						recordStorageCheck(datastorePath, dsName, key, manifestHash, 0, &VerifyResult{Errors: []string{problem}})
 						continue
 					}
 					result.SnapshotsAlreadyVerified++
@@ -246,6 +251,7 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 				}
 			}
 		}
+		snapStart := time.Now()
 		one := &VerifyResult{}
 		verifySnapshot(snapPath, manifestData, plainStore, encStore, keyed, hmacKey, one, verifiedChunks, repair)
 		if gone(snapPath) {
@@ -277,6 +283,7 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 		} else {
 			vs.remove(key)
 		}
+		recordStorageCheck(datastorePath, dsName, key, manifestHash, time.Since(snapStart), one)
 	}
 	report(total, total, "verifying snapshots")
 
@@ -451,6 +458,51 @@ func tryRepair(cs *ChunkStore, digest string, encrypted bool, repair RepairSourc
 		return false
 	}
 	return checkChunk(cs, digest, encrypted) == nil
+}
+
+// recordStorageCheck writes one storage CheckRecord for a backup verify just
+// finished checking (passed or failed). Errors are logged, never fatal, so
+// check bookkeeping never blocks or fails a verify pass.
+func recordStorageCheck(datastorePath, dsName, key, manifestHash string, dur time.Duration, one *VerifyResult) {
+	parts := strings.Split(key, "/")
+	if len(parts) != 3 {
+		return
+	}
+	outcome := CheckOutcomeAllCameBack
+	var summary string
+	if len(one.Errors) > 0 {
+		outcome = CheckOutcomeFailed
+		switch {
+		case one.ChunksMissing > 0 || one.ChunksCorrupt > 0:
+			summary = fmt.Sprintf("storage check failed: %d missing, %d corrupt chunk(s)", one.ChunksMissing, one.ChunksCorrupt)
+		default:
+			summary = fmt.Sprintf("storage check failed: %d error(s)", len(one.Errors))
+		}
+	} else if one.ChunksRepaired > 0 {
+		summary = fmt.Sprintf("all %d chunk(s) present and intact (%d repaired)", one.ChunksVerified, one.ChunksRepaired)
+	} else {
+		summary = fmt.Sprintf("all %d chunk(s) present and intact", one.ChunksVerified)
+	}
+	ms := dur.Milliseconds()
+	if ms < 0 {
+		ms = 0
+	}
+	rec := CheckRecord{
+		Datastore:      dsName,
+		BackupType:     parts[0],
+		BackupID:       parts[1],
+		BackupTime:     parts[2],
+		ManifestSHA256: manifestHash,
+		Kind:           CheckKindStorage,
+		Reporter:       "server",
+		DurationMS:     ms,
+		Outcome:        outcome,
+		FailedCount:    int64(len(one.Errors)),
+		Summary:        summary,
+	}
+	if err := RecordCheck(datastorePath, rec); err != nil {
+		log.Printf("[verify] could not record storage check for %s: %v", key, err)
+	}
 }
 
 // newestFileMtime is the newest modification time of the files in dir, or the

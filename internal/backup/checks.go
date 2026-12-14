@@ -1,0 +1,365 @@
+package backup
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
+)
+
+// CheckKind distinguishes the two kinds of backup checks kept apart everywhere:
+// storage checks (every chunk present and unchanged) and recovery checks (the
+// backup is put back together and compared with what it recorded).
+type CheckKind string
+
+const (
+	CheckKindStorage  CheckKind = "storage"
+	CheckKindRecovery CheckKind = "recovery"
+)
+
+// CheckOutcome reports the result of a backup check.
+type CheckOutcome string
+
+const (
+	CheckOutcomeAllCameBack   CheckOutcome = "all_came_back"
+	CheckOutcomeLeftOff       CheckOutcome = "left_off"
+	CheckOutcomeFailed        CheckOutcome = "failed"
+	CheckOutcomeCouldNotCheck CheckOutcome = "could_not_check"
+)
+
+// CheckRecord is one recorded storage or recovery check of a backup snapshot.
+type CheckRecord struct {
+	Datastore      string       `json:"datastore"`
+	BackupType     string       `json:"backup_type"`
+	BackupID       string       `json:"backup_id"`
+	BackupTime     string       `json:"backup_time"`
+	ManifestSHA256 string       `json:"manifest_sha256"`
+	Kind           CheckKind    `json:"kind"`
+	Reporter       string       `json:"reporter"`
+	ReceivedAt     time.Time    `json:"received_at"`
+	ClaimedAt      *time.Time   `json:"claimed_at,omitempty"`
+	FilesChecked   int64        `json:"files_checked"`
+	FilesTotal     int64        `json:"files_total"`
+	Sample         bool         `json:"sample"`
+	BytesChecked   int64        `json:"bytes_checked"`
+	DurationMS     int64        `json:"duration_ms"`
+	Outcome        CheckOutcome `json:"outcome"`
+	FailedPaths    []string     `json:"failed_paths,omitempty"`
+	FailedCount    int64        `json:"failed_count"`
+	LeftOffCount   int64        `json:"left_off_count"`
+	Summary        string       `json:"summary,omitempty"`
+	KeyUsed        string       `json:"key_used,omitempty"`
+}
+
+const (
+	checksFile         = ".ebs-checks.json"
+	maxChecksPerBackup = 10
+	// MaxFailedPaths caps how many failed file paths are stored per check record.
+	MaxFailedPaths   = 200
+	maxFailedPathLen = 512
+	maxSummaryLen    = 512
+	// pathFormatSealed is the manifest path_format for sealed backups whose
+	// filenames must never be stored in plaintext check records.
+	pathFormatSealed = 3
+)
+
+var (
+	// ErrBackupNotFound is returned when the referenced backup snapshot does not exist.
+	ErrBackupNotFound = errors.New("backup not found")
+	// ErrManifestMismatch is returned when ManifestSHA256 does not match index.json.
+	ErrManifestMismatch = errors.New("manifest hash does not match backup")
+	// ErrInvalidCheck is returned when a CheckRecord fails validation.
+	ErrInvalidCheck = errors.New("invalid check record")
+)
+
+// checksNow is the server clock used to stamp ReceivedAt, swappable in tests.
+var checksNow = time.Now
+
+var (
+	checksLocksMu sync.Mutex
+	checksLocks   = map[string]*sync.Mutex{}
+)
+
+func lockChecks(storeRoot string) func() {
+	key := changeKey(storeRoot)
+	checksLocksMu.Lock()
+	m := checksLocks[key]
+	if m == nil {
+		m = &sync.Mutex{}
+		checksLocks[key] = m
+	}
+	checksLocksMu.Unlock()
+	m.Lock()
+	return m.Unlock
+}
+
+type checksFileData struct {
+	Records map[string][]CheckRecord `json:"records"`
+}
+
+// ValidCheckKind reports whether k is a known CheckKind.
+func ValidCheckKind(k CheckKind) bool {
+	return k == CheckKindStorage || k == CheckKindRecovery
+}
+
+// ValidCheckOutcome reports whether o is a known CheckOutcome.
+func ValidCheckOutcome(o CheckOutcome) bool {
+	switch o {
+	case CheckOutcomeAllCameBack, CheckOutcomeLeftOff, CheckOutcomeFailed, CheckOutcomeCouldNotCheck:
+		return true
+	default:
+		return false
+	}
+}
+
+func validKeyUsed(k string) bool {
+	return k == "" || k == "password" || k == "recovery_key"
+}
+
+func validCheckSegment(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	return !strings.ContainsAny(s, `/\`)
+}
+
+func confinedWithinRoot(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func sanitizeSummary(s string) string {
+	s = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ", "\t", " ").Replace(s)
+	s = strings.TrimSpace(s)
+	return truncateUTF8(s, maxSummaryLen)
+}
+
+func capFailedPaths(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	n := len(paths)
+	if n > MaxFailedPaths {
+		n = MaxFailedPaths
+	}
+	out := make([]string, n)
+	for i := 0; i < n; i++ {
+		out[i] = truncateUTF8(paths[i], maxFailedPathLen)
+	}
+	return out
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return s[:maxBytes]
+}
+
+// RecordCheck validates rec against the backup snapshot in storeRoot and appends
+// it to the datastore's .ebs-checks.json file. ReceivedAt is always set from the
+// server clock. Keeps at most 10 newest records per backup and drops records for
+// backups that no longer exist on disk.
+func RecordCheck(storeRoot string, rec CheckRecord) error {
+	if !ValidCheckKind(rec.Kind) {
+		return fmt.Errorf("%w: unknown check kind %q", ErrInvalidCheck, rec.Kind)
+	}
+	if !ValidCheckOutcome(rec.Outcome) {
+		return fmt.Errorf("%w: unknown check outcome %q", ErrInvalidCheck, rec.Outcome)
+	}
+	if !validCheckSegment(rec.BackupType) || !validCheckSegment(rec.BackupID) || !validCheckSegment(rec.BackupTime) {
+		return fmt.Errorf("%w: invalid backup path segments", ErrInvalidCheck)
+	}
+	if strings.TrimSpace(rec.Reporter) == "" {
+		return fmt.Errorf("%w: reporter is required", ErrInvalidCheck)
+	}
+	if rec.FilesChecked < 0 || rec.FilesTotal < 0 || rec.BytesChecked < 0 ||
+		rec.DurationMS < 0 || rec.FailedCount < 0 || rec.LeftOffCount < 0 {
+		return fmt.Errorf("%w: counts and duration must be non-negative", ErrInvalidCheck)
+	}
+	if rec.FilesChecked > rec.FilesTotal {
+		return fmt.Errorf("%w: files_checked exceeds files_total", ErrInvalidCheck)
+	}
+	if !validKeyUsed(rec.KeyUsed) {
+		return fmt.Errorf("%w: invalid key_used %q", ErrInvalidCheck, rec.KeyUsed)
+	}
+
+	snapDir := filepath.Join(storeRoot, rec.BackupType, rec.BackupID, rec.BackupTime)
+	if !confinedWithinRoot(storeRoot, snapDir) {
+		return fmt.Errorf("%w: backup path escapes datastore root", ErrInvalidCheck)
+	}
+	manifestPath := filepath.Join(snapDir, "index.json")
+	manifestData, err := os.ReadFile(manifestPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: %s/%s/%s", ErrBackupNotFound, rec.BackupType, rec.BackupID, rec.BackupTime)
+		}
+		return fmt.Errorf("read backup manifest: %w", err)
+	}
+
+	sum := sha256.Sum256(manifestData)
+	actualHash := hex.EncodeToString(sum[:])
+	if strings.ToLower(strings.TrimSpace(rec.ManifestSHA256)) != actualHash {
+		return fmt.Errorf("%w", ErrManifestMismatch)
+	}
+	rec.ManifestSHA256 = actualHash
+
+	m, err := chunkfmt.ParseManifest(manifestData)
+	if err != nil {
+		return fmt.Errorf("%w: backup manifest cannot be parsed", ErrInvalidCheck)
+	}
+	if m.PathFormat == pathFormatSealed && len(rec.FailedPaths) > 0 {
+		return fmt.Errorf("%w: failed_paths not allowed on sealed backups", ErrInvalidCheck)
+	}
+
+	// Store what a recovery check really showed: one that rebuilt nothing has
+	// not shown that anything comes back, and one of part of a backup is a
+	// sample whatever the report says. (A storage check counts no files.)
+	if rec.Kind == CheckKindRecovery {
+		if rec.Outcome == CheckOutcomeAllCameBack && rec.FilesChecked == 0 {
+			rec.Outcome = CheckOutcomeCouldNotCheck
+			rec.Summary = "nothing in this backup could be rebuilt to test"
+		}
+		if rec.FilesChecked < rec.FilesTotal {
+			rec.Sample = true
+		}
+	}
+
+	rec.ReceivedAt = checksNow().UTC()
+	rec.FailedPaths = capFailedPaths(rec.FailedPaths)
+	rec.Summary = sanitizeSummary(rec.Summary)
+
+	key := rec.BackupType + "/" + rec.BackupID + "/" + rec.BackupTime
+
+	defer lockChecks(storeRoot)()
+
+	fd, _ := loadChecksFile(storeRoot)
+	pruneGoneChecks(storeRoot, fd.Records)
+
+	list := append([]CheckRecord{rec}, fd.Records[key]...)
+	sortChecksNewestFirst(list)
+	if len(list) > maxChecksPerBackup {
+		list = list[:maxChecksPerBackup]
+	}
+	fd.Records[key] = list
+
+	// Like verified.go, writing check bookkeeping does not call MarkChanged so
+	// idle cleanup skips stay intact.
+	return writeJSON(filepath.Join(storeRoot, checksFile), fd)
+}
+
+// ListChecks returns all check records for the given backup group (type/id) in
+// storeRoot, ordered newest first.
+func ListChecks(storeRoot, backupType, backupID string) ([]CheckRecord, error) {
+	if !validCheckSegment(backupType) || !validCheckSegment(backupID) {
+		return []CheckRecord{}, nil
+	}
+	prefix := backupType + "/" + backupID + "/"
+
+	defer lockChecks(storeRoot)()
+
+	fd := loadChecksForRead(storeRoot)
+	return collectChecks(storeRoot, fd.Records, func(k string) bool {
+		return strings.HasPrefix(k, prefix)
+	}), nil
+}
+
+// ListAllChecks returns every check record in storeRoot whose backup still
+// exists, ordered newest first.
+func ListAllChecks(storeRoot string) ([]CheckRecord, error) {
+	defer lockChecks(storeRoot)()
+
+	fd := loadChecksForRead(storeRoot)
+	return collectChecks(storeRoot, fd.Records, nil), nil
+}
+
+func loadChecksFile(storeRoot string) (checksFileData, bool) {
+	path := filepath.Join(storeRoot, checksFile)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return checksFileData{Records: map[string][]CheckRecord{}}, false
+	}
+	if err != nil {
+		log.Printf("[checks] %s ignored: %v", checksFile, err)
+		return checksFileData{Records: map[string][]CheckRecord{}}, true
+	}
+	var fd checksFileData
+	if err := json.Unmarshal(data, &fd); err != nil {
+		log.Printf("[checks] %s ignored: %v", checksFile, err)
+		return checksFileData{Records: map[string][]CheckRecord{}}, true
+	}
+	if fd.Records == nil {
+		fd.Records = map[string][]CheckRecord{}
+	}
+	return fd, false
+}
+
+func loadChecksForRead(storeRoot string) checksFileData {
+	fd, corrupt := loadChecksFile(storeRoot)
+	if corrupt {
+		if err := writeJSON(filepath.Join(storeRoot, checksFile), fd); err != nil {
+			log.Printf("[checks] could not rewrite corrupt %s: %v", checksFile, err)
+		}
+	}
+	return fd
+}
+
+func pruneGoneChecks(storeRoot string, records map[string][]CheckRecord) {
+	for k := range records {
+		if !validRecordKey(k) {
+			delete(records, k)
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(storeRoot, filepath.FromSlash(k))); errors.Is(err, fs.ErrNotExist) {
+			delete(records, k)
+		}
+	}
+}
+
+func collectChecks(storeRoot string, records map[string][]CheckRecord, match func(string) bool) []CheckRecord {
+	keys := make([]string, 0, len(records))
+	for k := range records {
+		if !validRecordKey(k) {
+			continue
+		}
+		if match != nil && !match(k) {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(storeRoot, filepath.FromSlash(k))); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	out := []CheckRecord{}
+	for _, k := range keys {
+		out = append(out, records[k]...)
+	}
+	sortChecksNewestFirst(out)
+	return out
+}
+
+func sortChecksNewestFirst(list []CheckRecord) {
+	sort.SliceStable(list, func(i, j int) bool {
+		return list[i].ReceivedAt.After(list[j].ReceivedAt)
+	})
+}

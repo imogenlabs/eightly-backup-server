@@ -11,7 +11,10 @@ import (
 
 type ctxKey string
 
-const currentUserKey ctxKey = "ebs.currentUser"
+const (
+	currentUserKey      ctxKey = "ebs.currentUser"
+	currentTokenNameKey ctxKey = "ebs.currentTokenName"
+)
 
 type Service struct {
 	Store   *Store
@@ -29,6 +32,12 @@ type Service struct {
 	// cookie session. The role is clamped to the live owner's role in the
 	// middleware so a token can never out-rank its owner (SA-001). Optional.
 	TokenVerifier func(bearer string) (userID, role string, ok bool)
+
+	// TokenInfoVerifier, if set, resolves an "Authorization: Bearer <token>"
+	// credential to a user ID, stamped role, and API token name. Takes
+	// precedence over TokenVerifier when set, and exposes the token name via
+	// CurrentTokenName(r) for bearer-authenticated requests only.
+	TokenInfoVerifier func(bearer string) (userID, role, tokenName string, ok bool)
 
 	// loginLimiter throttles failed logins per IP and per username (SA-017).
 	loginLimiter *loginLimiter
@@ -114,13 +123,23 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 
 		userID, cookieVer := s.Session.UserIDFromRequest(r)
 		tokenRole := ""
+		tokenName := ""
 		usingToken := false
-		if userID == "" && s.TokenVerifier != nil {
+		if userID == "" {
 			if bearer := bearerToken(r); bearer != "" {
-				if uid, role, ok := s.TokenVerifier(bearer); ok {
-					userID = uid
-					tokenRole = role
-					usingToken = true
+				if s.TokenInfoVerifier != nil {
+					if uid, role, name, ok := s.TokenInfoVerifier(bearer); ok {
+						userID = uid
+						tokenRole = role
+						tokenName = name
+						usingToken = true
+					}
+				} else if s.TokenVerifier != nil {
+					if uid, role, ok := s.TokenVerifier(bearer); ok {
+						userID = uid
+						tokenRole = role
+						usingToken = true
+					}
 				}
 			}
 		}
@@ -203,6 +222,9 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 		}
 
 		ctx := context.WithValue(r.Context(), currentUserKey, &effective)
+		if usingToken && tokenName != "" {
+			ctx = context.WithValue(ctx, currentTokenNameKey, tokenName)
+		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -299,6 +321,28 @@ func CurrentUser(r *http.Request) *User {
 // Intended for use in tests that need to simulate authenticated requests.
 func WithUser(r *http.Request, u *User) *http.Request {
 	ctx := context.WithValue(r.Context(), currentUserKey, u)
+	return r.WithContext(ctx)
+}
+
+// CurrentTokenName returns the name of the API token that authenticated the
+// request, or "" when the request used a browser session cookie or had no token
+// name attached.
+func CurrentTokenName(r *http.Request) string {
+	v := r.Context().Value(currentTokenNameKey)
+	if v == nil {
+		return ""
+	}
+	name, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	return name
+}
+
+// WithTokenName returns a copy of r with the given API token name set in
+// context. Intended for use in tests.
+func WithTokenName(r *http.Request, tokenName string) *http.Request {
+	ctx := context.WithValue(r.Context(), currentTokenNameKey, tokenName)
 	return r.WithContext(ctx)
 }
 

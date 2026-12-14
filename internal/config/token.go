@@ -36,8 +36,16 @@ func HashToken(plaintext string) string {
 // to "user" when unset); the caller must additionally clamp it to the live
 // owner's role so a token can never out-rank its owner.
 func (m *Manager) VerifyAPIToken(plaintext string, now time.Time) (userID, role string, ok bool) {
+	uid, r, _, ok := m.VerifyAPITokenInfo(plaintext, now)
+	return uid, r, ok
+}
+
+// VerifyAPITokenInfo resolves a plaintext bearer token to its owning user ID,
+// stamped role, and token name. Returns ok=false for malformed, unknown,
+// disabled, or expired tokens.
+func (m *Manager) VerifyAPITokenInfo(plaintext string, now time.Time) (userID, role, name string, ok bool) {
 	if !strings.HasPrefix(plaintext, TokenPrefix) {
-		return "", "", false
+		return "", "", "", false
 	}
 	want := HashToken(plaintext)
 	for _, t := range m.APITokens.List() {
@@ -54,17 +62,17 @@ func (m *Manager) VerifyAPIToken(plaintext string, now time.Time) (userID, role 
 				// non-expiring (that would let a corrupt/tampered timestamp
 				// grant a permanent token). Reject the token. (EBS-113)
 				log.Printf("[auth] rejecting API token %q (id=%s): unparseable expiry %q: %v", t.Name, t.TokenID, t.Expire, err)
-				return "", "", false
+				return "", "", "", false
 			}
 			if now.After(exp) {
-				return "", "", false
+				return "", "", "", false
 			}
 		}
 		r := t.Role
 		if r == "" {
 			r = "user"
 		}
-		return t.UserID, r, true
+		return t.UserID, r, t.Name, true
 	}
-	return "", "", false
+	return "", "", "", false
 }

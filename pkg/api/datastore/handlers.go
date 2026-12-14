@@ -35,6 +35,15 @@ type Handler struct {
 	pullFromRemote  func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
 	pushToCloud     func(ctx context.Context, path string, t cloud.Target, progress func(int, int, string)) (*cloud.PushResult, error)
 	importFromCloud func(ctx context.Context, path string, t cloud.Target, mk chunkfmt.MasterKey, progress func(int, int, string)) (*cloud.ImportResult, error)
+
+	// Recovery key confirmation challenges and per-datastore rate limiter (EBS-240).
+	recoveryChallenges     *bkp.RecoveryKeyChallengeStore
+	recoveryConfirmLimiter *bkp.RecoveryKeyConfirmLimiter
+	now                    func() time.Time
+
+	// runRecoveryCheck starts a test restore at once (the scheduler's), set
+	// in main once the scheduler exists.
+	runRecoveryCheck func(ds.Config) bool
 }
 
 // NewHandler builds the datastore handler. active supplies the in-flight upload
@@ -49,8 +58,11 @@ func NewHandler(mgr *ds.Manager, cfgMgr *cfg.Manager, active bkp.ActiveSessions)
 		pullFromRemote: func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error) {
 			return syncengine.RunSync(path, c, remoteDS, progress)
 		},
-		pushToCloud:     cloud.PushDatastore,
-		importFromCloud: cloud.ImportDatastore,
+		pushToCloud:            cloud.PushDatastore,
+		importFromCloud:        cloud.ImportDatastore,
+		recoveryChallenges:     bkp.NewRecoveryKeyChallengeStore(),
+		recoveryConfirmLimiter: bkp.NewRecoveryKeyConfirmLimiter(),
+		now:                    time.Now,
 	}
 }
 
@@ -217,7 +229,18 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 	case "cloud-import":
 		h.handleCloudImport(w, r, name)
 	case "recovery-key":
-		h.handleRecoveryKey(w, r, name)
+		switch subName {
+		case "":
+			h.handleRecoveryKey(w, r, name)
+		case "challenge":
+			h.handleRecoveryKeyChallenge(w, r, name)
+		case "confirm":
+			h.handleRecoveryKeyConfirm(w, r, name)
+		default:
+			writeErr(w, http.StatusNotFound, "unknown resource: recovery-key/"+subName)
+		}
+	case "recovery-check":
+		h.handleRecoveryCheckNow(w, r, name)
 	case "prune":
 		h.handlePrune(w, r, name)
 	case "prune-gc":
@@ -320,6 +343,8 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request, name str
 			Removable *bool   `json:"removable"`
 			// CleanupSchedule is how often the built-in cleanup runs (EBS-189).
 			CleanupSchedule *string `json:"cleanup_schedule"`
+			// RecoveryCheck is how often the built-in recovery check runs (EBS-240).
+			RecoveryCheck *string `json:"recovery_check"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
@@ -330,12 +355,17 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request, name str
 				*req.CleanupSchedule, strings.Join(ds.Schedules, ", ")))
 			return
 		}
+		if req.RecoveryCheck != nil && !ds.ValidRecoveryCheck(*req.RecoveryCheck) {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid recovery check schedule %q: must be %s or one of %s",
+				*req.RecoveryCheck, ds.RecoveryCheckOff, strings.Join(ds.Schedules, ", ")))
+			return
+		}
 		// Any option can change what the next cleanup would do (a disk now
 		// removable, a different cadence), so the datastore counts as changed.
 		bkp.MarkChanged(c.Path)
 		// One call, one save: chaining two updates could commit the comment and
 		// then fail on removable, leaving the datastore half-updated.
-		updated, err := h.mgr.UpdateOptions(name, req.Comment, req.Removable, req.CleanupSchedule)
+		updated, err := h.mgr.UpdateOptions(name, req.Comment, req.Removable, req.CleanupSchedule, req.RecoveryCheck)
 		if err != nil {
 			apierr.WriteError(w, r, http.StatusBadRequest, "could not update datastore options", err)
 			return
@@ -356,6 +386,7 @@ func optionsResponse(c ds.Config) map[string]interface{} {
 		"created_at":       c.CreatedAt,
 		"removable":        c.Removable,
 		"cleanup_schedule": c.EffectiveCleanupSchedule(),
+		"recovery_check":   c.EffectiveRecoveryCheck(),
 		"last_seen":        c.LastSeen,
 		"mounted":          ds.IsMountpoint(c.Path),
 	}
