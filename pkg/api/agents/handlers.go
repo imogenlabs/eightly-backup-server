@@ -131,7 +131,7 @@ func (h *Handler) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	// The agent sends its hostname, and hostnames carry dots ("Mac.local",
 	// "db1.example.com") that token names do not allow. The enrollment token
 	// is already spent, so the name must not be a reason to fail.
-	agentName := tokenNameUnsafe.ReplaceAllString(req.Agent, "-")
+	agentName := SanitizeAgentName(req.Agent)
 	at := cfg.APIToken{
 		Name: "agent-" + agentName, UserID: uid, Role: "user", Enabled: true, SecretHash: hash,
 		Comment: "enrolled agent " + req.Agent, CreatedAt: time.Now().UTC(),
@@ -149,6 +149,12 @@ func (h *Handler) handleEnroll(w http.ResponseWriter, r *http.Request) {
 }
 
 var tokenNameUnsafe = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
+
+// SanitizeAgentName converts an agent name or backup ID into the token-safe
+// form used in enrolled agent API token names ("agent-<sanitized>").
+func SanitizeAgentName(name string) string {
+	return tokenNameUnsafe.ReplaceAllString(name, "-")
+}
 
 func writeOK(w http.ResponseWriter, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")

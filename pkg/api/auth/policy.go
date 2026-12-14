@@ -72,6 +72,8 @@ func buildPolicy() []rule {
 		//     enforced inside the handlers (SA-002). ---
 		{Method: "", Prefix: "/api/reader/", Level: accessUser},
 		{Method: "", Prefix: "/api/backup", Level: accessUser},
+		{Method: http.MethodGet, Prefix: "/api/checks/", Level: accessUser},
+		{Method: http.MethodPost, Prefix: "/api/checks/", Level: accessUser},
 
 		// Datastores: list/read for any user (filtered to owned), but create,
 		// delete and all maintenance operations are admin-only.
