@@ -230,6 +230,19 @@ func RecordCheck(storeRoot string, rec CheckRecord) error {
 		return fmt.Errorf("%w: failed_paths not allowed on sealed backups", ErrInvalidCheck)
 	}
 
+	// Store what a recovery check really showed: one that rebuilt nothing has
+	// not shown that anything comes back, and one of part of a backup is a
+	// sample whatever the report says. (A storage check counts no files.)
+	if rec.Kind == CheckKindRecovery {
+		if rec.Outcome == CheckOutcomeAllCameBack && rec.FilesChecked == 0 {
+			rec.Outcome = CheckOutcomeCouldNotCheck
+			rec.Summary = "nothing in this backup could be rebuilt to test"
+		}
+		if rec.FilesChecked < rec.FilesTotal {
+			rec.Sample = true
+		}
+	}
+
 	rec.ReceivedAt = checksNow().UTC()
 	rec.FailedPaths = capFailedPaths(rec.FailedPaths)
 	rec.Summary = sanitizeSummary(rec.Summary)
