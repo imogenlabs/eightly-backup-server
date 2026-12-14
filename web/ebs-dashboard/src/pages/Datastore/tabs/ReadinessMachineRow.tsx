@@ -77,7 +77,8 @@ export default function ReadinessMachineRow({
 
   const storage = machine.newest_storage_check;
   const recovery = machine.newest_recovery_check;
-  const isSealedStorageOnly = machine.sealed && !recovery;
+  const isSealedStorageOnly =
+    machine.sealed && (!recovery || recovery.outcome === 'could_not_check');
 
   const failedPaths = !machine.sealed && recovery?.failed_paths ? recovery.failed_paths : [];
   const visiblePaths = showAllFailed ? failedPaths : failedPaths.slice(0, COLLAPSE_AFTER);

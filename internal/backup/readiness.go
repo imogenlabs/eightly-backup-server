@@ -466,7 +466,7 @@ func evaluateMachineState(
 			row.Reason = fmt.Sprintf("%s: the last storage check failed", id)
 			return
 		}
-		if row.Sealed && newestRecovery == nil {
+		if row.Sealed && newestUnproven == nil {
 			row.State = MachineStateStorageOnly
 			if decisiveStorage != nil && decisiveStorage.Outcome == CheckOutcomeAllCameBack {
 				row.Reason = fmt.Sprintf("%s: storage checked; recovery not yet checked", id)
@@ -509,13 +509,26 @@ func evaluateMachineState(
 
 	// 2b. An older passing recovery check must not hide a newer backup with a
 	//     standing failure or left-off, and a sample pass on a backup does not
-	//     clear an earlier failure or left-off on that same backup.
+	//     clear an earlier failure or left-off on that same backup. A standing
+	//     failure on a backup does not block when a newer backup has a decisive
+	//     pass (full or sample, never a keyless agent pass) and no standing
+	//     failure of its own.
+	var newestCleanPassAt time.Time
+	hasCleanPass := false
 	for _, snap := range g.snapshots {
 		if snap.at.Before(recBackupAt) {
 			continue
 		}
-		rec := standingRecoveryFailure(snapDecisiveRecovery[snap.backupTime])
+		recs := snapDecisiveRecovery[snap.backupTime]
+		rec := standingRecoveryFailure(recs)
 		if rec == nil {
+			if hasDecisiveRecoveryPass(recs) && (!hasCleanPass || snap.at.After(newestCleanPassAt)) {
+				newestCleanPassAt = snap.at
+				hasCleanPass = true
+			}
+			continue
+		}
+		if hasCleanPass && newestCleanPassAt.After(snap.at) {
 			continue
 		}
 		row.Green = false
@@ -615,6 +628,18 @@ func standingRecoveryFailure(recs []*CheckRecord) *CheckRecord {
 		return rec
 	}
 	return nil
+}
+
+// hasDecisiveRecoveryPass reports whether a backup's decisive recovery records
+// include at least one passing check (full or sample; keyless agent passes and
+// could_not_check are excluded before calling).
+func hasDecisiveRecoveryPass(recs []*CheckRecord) bool {
+	for _, rec := range recs {
+		if rec.Outcome == CheckOutcomeAllCameBack {
+			return true
+		}
+	}
+	return false
 }
 
 // unprovenAgentPass reports an agent's passing recovery check made with no key.

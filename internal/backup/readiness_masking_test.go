@@ -802,3 +802,164 @@ func TestReadiness_SamplePassDoesNotClearSameBackupFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestReadiness_NewerPassClearsOlderFailure(t *testing.T) {
+	now := time.Date(2026, 4, 16, 12, 0, 0, 0, time.UTC)
+	monday := "2026-04-13T12:00:00Z"
+	tuesday := "2026-04-14T12:00:00Z"
+	wednesday := "2026-04-15T12:00:00Z"
+
+	setupThreeDays := func(t *testing.T) (string, map[string]string) {
+		t.Helper()
+		root := t.TempDir()
+		hashes := map[string]string{
+			monday:    makeReadinessSnapshot(t, root, "host", "laptop", monday, chunkfmt.PathFormatEscaped, 10_000),
+			tuesday:   makeReadinessSnapshot(t, root, "host", "laptop", tuesday, chunkfmt.PathFormatEscaped, 12_000),
+			wednesday: makeReadinessSnapshot(t, root, "host", "laptop", wednesday, chunkfmt.PathFormatEscaped, 14_000),
+		}
+		for _, day := range []string{monday, tuesday, wednesday} {
+			recordCheckAt(t, root, now.Add(-6*time.Hour), CheckRecord{
+				Datastore:      "main",
+				BackupType:     "host",
+				BackupID:       "laptop",
+				BackupTime:     day,
+				ManifestSHA256: hashes[day],
+				Kind:           CheckKindStorage,
+				Reporter:       "server",
+				Outcome:        CheckOutcomeAllCameBack,
+			})
+		}
+		return root, hashes
+	}
+
+	recordRec := func(t *testing.T, root string, at time.Time, day, hash, reporter, keyUsed string, sample bool, outcome CheckOutcome) {
+		t.Helper()
+		rec := CheckRecord{
+			Datastore:      "main",
+			BackupType:     "host",
+			BackupID:       "laptop",
+			BackupTime:     day,
+			ManifestSHA256: hash,
+			Kind:           CheckKindRecovery,
+			Reporter:       reporter,
+			KeyUsed:        keyUsed,
+			Sample:         sample,
+			FilesChecked:   5,
+			FilesTotal:     10,
+			BytesChecked:   5_000,
+			DurationMS:     100,
+			Outcome:        outcome,
+		}
+		if outcome == CheckOutcomeFailed {
+			rec.FailedCount = 1
+		}
+		recordCheckAt(t, root, at, rec)
+	}
+
+	t.Run("tuesday fails, wednesday passes, monday passes is ready", func(t *testing.T) {
+		root, h := setupThreeDays(t)
+		recordRec(t, root, now.Add(-4*time.Hour), tuesday, h[tuesday], "server", "", false, CheckOutcomeFailed)
+		recordRec(t, root, now.Add(-2*time.Hour), wednesday, h[wednesday], "server", "", false, CheckOutcomeAllCameBack)
+		recordRec(t, root, now.Add(-1*time.Hour), monday, h[monday], "laptop", "recovery_key", false, CheckOutcomeAllCameBack)
+
+		rep, err := Readiness(root, now)
+		if err != nil {
+			t.Fatalf("Readiness: %v", err)
+		}
+		if rep.Answer != ReadinessAnswerYes || !rep.Machines[0].Green || rep.Machines[0].State != MachineStateReady {
+			t.Fatalf("got answer=%q green=%v state=%q reason=%q, want ready", rep.Answer, rep.Machines[0].Green, rep.Machines[0].State, rep.Machines[0].Reason)
+		}
+	})
+
+	t.Run("tuesday fails, wednesday sample passes, monday passes is ready", func(t *testing.T) {
+		root, h := setupThreeDays(t)
+		recordRec(t, root, now.Add(-4*time.Hour), tuesday, h[tuesday], "server", "", false, CheckOutcomeFailed)
+		recordRec(t, root, now.Add(-2*time.Hour), wednesday, h[wednesday], "server", "", true, CheckOutcomeAllCameBack)
+		recordRec(t, root, now.Add(-1*time.Hour), monday, h[monday], "laptop", "recovery_key", false, CheckOutcomeAllCameBack)
+
+		rep, err := Readiness(root, now)
+		if err != nil {
+			t.Fatalf("Readiness: %v", err)
+		}
+		if rep.Answer != ReadinessAnswerYes || !rep.Machines[0].Green || rep.Machines[0].State != MachineStateReady {
+			t.Fatalf("got answer=%q green=%v state=%q reason=%q, want ready", rep.Answer, rep.Machines[0].Green, rep.Machines[0].State, rep.Machines[0].Reason)
+		}
+	})
+
+	t.Run("tuesday fails, monday passes, nothing on wednesday is failed", func(t *testing.T) {
+		root, h := setupThreeDays(t)
+		recordRec(t, root, now.Add(-4*time.Hour), tuesday, h[tuesday], "server", "", false, CheckOutcomeFailed)
+		recordRec(t, root, now.Add(-1*time.Hour), monday, h[monday], "laptop", "recovery_key", false, CheckOutcomeAllCameBack)
+
+		rep, err := Readiness(root, now)
+		if err != nil {
+			t.Fatalf("Readiness: %v", err)
+		}
+		m := rep.Machines[0]
+		if rep.Answer != ReadinessAnswerNo || m.Green || m.State != MachineStateFailed {
+			t.Fatalf("got answer=%q green=%v state=%q reason=%q, want failed", rep.Answer, m.Green, m.State, m.Reason)
+		}
+		if !strings.Contains(m.Reason, tuesday) {
+			t.Fatalf("Reason = %q, want it to name %s", m.Reason, tuesday)
+		}
+	})
+
+	t.Run("tuesday fails, wednesday passes then fails later, monday passes is failed", func(t *testing.T) {
+		root, h := setupThreeDays(t)
+		recordRec(t, root, now.Add(-4*time.Hour), tuesday, h[tuesday], "server", "", false, CheckOutcomeFailed)
+		recordRec(t, root, now.Add(-3*time.Hour), wednesday, h[wednesday], "server", "", false, CheckOutcomeAllCameBack)
+		recordRec(t, root, now.Add(-2*time.Hour), wednesday, h[wednesday], "server", "", false, CheckOutcomeFailed)
+		recordRec(t, root, now.Add(-1*time.Hour), monday, h[monday], "laptop", "recovery_key", false, CheckOutcomeAllCameBack)
+
+		rep, err := Readiness(root, now)
+		if err != nil {
+			t.Fatalf("Readiness: %v", err)
+		}
+		m := rep.Machines[0]
+		if rep.Answer != ReadinessAnswerNo || m.Green || m.State != MachineStateFailed {
+			t.Fatalf("got answer=%q green=%v state=%q reason=%q, want failed", rep.Answer, m.Green, m.State, m.Reason)
+		}
+		if !strings.Contains(m.Reason, wednesday) {
+			t.Fatalf("Reason = %q, want it to name %s", m.Reason, wednesday)
+		}
+	})
+
+	t.Run("tuesday fails, wednesday keyless agent pass, monday passes is failed", func(t *testing.T) {
+		root, h := setupThreeDays(t)
+		recordRec(t, root, now.Add(-4*time.Hour), tuesday, h[tuesday], "server", "", false, CheckOutcomeFailed)
+		recordRec(t, root, now.Add(-2*time.Hour), wednesday, h[wednesday], "laptop", "", false, CheckOutcomeAllCameBack)
+		recordRec(t, root, now.Add(-1*time.Hour), monday, h[monday], "server", "", false, CheckOutcomeAllCameBack)
+
+		rep, err := Readiness(root, now)
+		if err != nil {
+			t.Fatalf("Readiness: %v", err)
+		}
+		m := rep.Machines[0]
+		if rep.Answer != ReadinessAnswerNo || m.Green || m.State != MachineStateFailed {
+			t.Fatalf("got answer=%q green=%v state=%q reason=%q, want failed", rep.Answer, m.Green, m.State, m.Reason)
+		}
+		if !strings.Contains(m.Reason, tuesday) {
+			t.Fatalf("Reason = %q, want it to name %s", m.Reason, tuesday)
+		}
+	})
+
+	t.Run("tuesday fails, wednesday fails then sample passes, monday passes is failed", func(t *testing.T) {
+		root, h := setupThreeDays(t)
+		recordRec(t, root, now.Add(-5*time.Hour), tuesday, h[tuesday], "server", "", false, CheckOutcomeFailed)
+		recordRec(t, root, now.Add(-4*time.Hour), wednesday, h[wednesday], "server", "", true, CheckOutcomeFailed)
+		recordRec(t, root, now.Add(-2*time.Hour), wednesday, h[wednesday], "server", "", true, CheckOutcomeAllCameBack)
+		recordRec(t, root, now.Add(-1*time.Hour), monday, h[monday], "server", "", false, CheckOutcomeAllCameBack)
+
+		rep, err := Readiness(root, now)
+		if err != nil {
+			t.Fatalf("Readiness: %v", err)
+		}
+		m := rep.Machines[0]
+		if rep.Answer != ReadinessAnswerNo || m.Green || m.State != MachineStateFailed {
+			t.Fatalf("got answer=%q green=%v state=%q reason=%q, want failed", rep.Answer, m.Green, m.State, m.Reason)
+		}
+		if !strings.Contains(m.Reason, wednesday) {
+			t.Fatalf("Reason = %q, want it to name %s", m.Reason, wednesday)
+		}
+	})
+}
