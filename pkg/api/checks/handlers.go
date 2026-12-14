@@ -114,7 +114,7 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName
 		writeErr(w, http.StatusForbidden, "only an enrolled agent token may report checks")
 		return
 	}
-	agentName := strings.TrimPrefix(tokenName, agentTokenPrefix)
+	agentName := agentNameFromToken(tokenName)
 
 	// Rate limit: at most 30 reports per agent token per hour.
 	if retry, ok := h.limiter.allow(tokenName); !ok {
@@ -243,6 +243,20 @@ func callerIdentity(r *http.Request) (userID string, isAdmin bool) {
 		return "", false
 	}
 	return u.ID, u.Role == "admin"
+}
+
+// agentNameFromToken returns the machine name an enrolled agent's token was
+// issued for. A machine that enrolls again while agent-<name> exists is given
+// agent-<name>-<YYYYMMDDhhmmss> (pkg/api/agents handleEnroll); that suffix is
+// the enrollment's time, not part of the name.
+func agentNameFromToken(tokenName string) string {
+	name := strings.TrimPrefix(tokenName, agentTokenPrefix)
+	if i := len(name) - len("-20060102150405"); i > 0 && name[i] == '-' {
+		if _, err := time.Parse("20060102150405", name[i+1:]); err == nil {
+			return name[:i]
+		}
+	}
+	return name
 }
 
 func validSegment(s string) bool {
