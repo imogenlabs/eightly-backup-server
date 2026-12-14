@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
-import { Check, CheckCircle2, AlertTriangle, Copy, Lock, ShieldAlert, Clock } from 'lucide-react';
+import { CheckCircle2, AlertTriangle, Lock, ShieldAlert, Clock } from 'lucide-react';
 import { formatBytes, formatDate } from '@/lib/utils';
 import type { CheckOutcome, MachineReadiness } from '../../../services/api';
 
@@ -69,29 +69,16 @@ function outcomeBadgeStyle(outcome: CheckOutcome): React.CSSProperties {
 }
 
 export default function ReadinessMachineRow({
-  datastoreName,
   machine,
 }: {
-  datastoreName: string;
+  datastoreName?: string;
   machine: MachineReadiness;
 }) {
   const [showAllFailed, setShowAllFailed] = useState(false);
-  const [copied, setCopied] = useState(false);
 
   const storage = machine.newest_storage_check;
   const recovery = machine.newest_recovery_check;
   const isSealedStorageOnly = machine.sealed && !recovery;
-  const agentCommand = `ebs-agent check -datastore ${datastoreName}`;
-
-  const copyCommand = async () => {
-    try {
-      await navigator.clipboard.writeText(agentCommand);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // Clipboard unavailable in restricted contexts; command remains selectable.
-    }
-  };
 
   const failedPaths = !machine.sealed && recovery?.failed_paths ? recovery.failed_paths : [];
   const visiblePaths = showAllFailed ? failedPaths : failedPaths.slice(0, COLLAPSE_AFTER);
@@ -161,24 +148,9 @@ export default function ReadinessMachineRow({
             </div>
 
             {isSealedStorageOnly ? (
-              <div className="space-y-2">
-                <p className="text-foreground">
-                  {`Storage checked ${storage ? formatDate(storage.received_at) : 'never'}; recovery not yet checked: run a recovery check from an agent that has the key`}
-                </p>
-                <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-background px-2.5 py-1.5">
-                  <code className="font-mono text-xs text-foreground break-all">{agentCommand}</code>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    className="h-6 px-2 text-xs shrink-0 gap-1"
-                    onClick={copyCommand}
-                  >
-                    {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                    {copied ? 'Copied' : 'Copy'}
-                  </Button>
-                </div>
-              </div>
+              <p className="text-foreground">
+                {`Storage checked ${storage ? formatDate(storage.received_at) : 'never'}. Test restores for sealed backups are not available yet.`}
+              </p>
             ) : recovery ? (
               <div className="space-y-1 text-muted-foreground">
                 <p>
@@ -236,7 +208,7 @@ export default function ReadinessMachineRow({
         {machine.estimated_restore_seconds != null && machine.estimated_restore_seconds > 0 && (
           <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
             <Clock className="h-3.5 w-3.5 shrink-0" />
-            <span>about {formatEstimateDuration(machine.estimated_restore_seconds)} to restore everything (estimate)</span>
+            <span>about {formatEstimateDuration(machine.estimated_restore_seconds)} to read everything back (from the last test restore)</span>
           </div>
         )}
       </CardContent>
