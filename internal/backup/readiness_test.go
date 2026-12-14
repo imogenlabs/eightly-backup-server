@@ -523,4 +523,85 @@ func TestReadiness_EmptyDatastore(t *testing.T) {
 	}
 }
 
+func TestReadiness_SealedWithCouldNotCheckIsStorageOnly(t *testing.T) {
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	ts := "2026-04-14T12:00:00Z"
+
+	t.Run("with passing storage check", func(t *testing.T) {
+		root := t.TempDir()
+		h := makeReadinessSnapshot(t, root, "host", "office", ts, pathFormatSealed, 25_000)
+		recordCheckAt(t, root, now.Add(-12*time.Hour), CheckRecord{
+			Datastore:      "main",
+			BackupType:     "host",
+			BackupID:       "office",
+			BackupTime:     ts,
+			ManifestSHA256: h,
+			Kind:           CheckKindStorage,
+			Reporter:       "server",
+			Outcome:        CheckOutcomeAllCameBack,
+		})
+		recordCheckAt(t, root, now.Add(-2*time.Hour), CheckRecord{
+			Datastore:      "main",
+			BackupType:     "host",
+			BackupID:       "office",
+			BackupTime:     ts,
+			ManifestSHA256: h,
+			Kind:           CheckKindRecovery,
+			Reporter:       "server",
+			Outcome:        CheckOutcomeCouldNotCheck,
+			Summary:        "this backup is sealed; only the machine with its passphrase can run a recovery check",
+		})
+
+		rep, err := Readiness(root, now)
+		if err != nil {
+			t.Fatalf("Readiness: %v", err)
+		}
+		if rep.Answer != ReadinessAnswerNo {
+			t.Fatalf("Answer = %q, want %q", rep.Answer, ReadinessAnswerNo)
+		}
+		wantReason := "office: storage checked; recovery not yet checked"
+		if rep.Line != wantReason {
+			t.Fatalf("Line = %q, want %q", rep.Line, wantReason)
+		}
+		if len(rep.Machines) != 1 {
+			t.Fatalf("len(Machines) = %d, want 1", len(rep.Machines))
+		}
+		m := rep.Machines[0]
+		if m.Green || !m.Sealed || m.State != MachineStateStorageOnly || m.Reason != wantReason {
+			t.Fatalf("got green=%v sealed=%v state=%q reason=%q, want green=false sealed=true state=%q reason=%q",
+				m.Green, m.Sealed, m.State, m.Reason, MachineStateStorageOnly, wantReason)
+		}
+	})
+
+	t.Run("without storage check", func(t *testing.T) {
+		root := t.TempDir()
+		h := makeReadinessSnapshot(t, root, "host", "office", ts, pathFormatSealed, 25_000)
+		recordCheckAt(t, root, now.Add(-2*time.Hour), CheckRecord{
+			Datastore:      "main",
+			BackupType:     "host",
+			BackupID:       "office",
+			BackupTime:     ts,
+			ManifestSHA256: h,
+			Kind:           CheckKindRecovery,
+			Reporter:       "server",
+			Outcome:        CheckOutcomeCouldNotCheck,
+			Summary:        "this backup is sealed; only the machine with its passphrase can run a recovery check",
+		})
+
+		rep, err := Readiness(root, now)
+		if err != nil {
+			t.Fatalf("Readiness: %v", err)
+		}
+		wantReason := "office: recovery not yet checked"
+		if rep.Answer != ReadinessAnswerNo || rep.Line != wantReason {
+			t.Fatalf("got answer=%q line=%q, want no / %q", rep.Answer, rep.Line, wantReason)
+		}
+		m := rep.Machines[0]
+		if m.Green || !m.Sealed || m.State != MachineStateStorageOnly || m.Reason != wantReason {
+			t.Fatalf("got green=%v sealed=%v state=%q reason=%q, want green=false sealed=true state=%q reason=%q",
+				m.Green, m.Sealed, m.State, m.Reason, MachineStateStorageOnly, wantReason)
+		}
+	})
+}
+
 func ptrInt64(v int64) *int64 { return &v }
