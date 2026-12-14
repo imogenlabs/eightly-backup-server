@@ -58,11 +58,13 @@ func TestMiddleware_NonAdminDeniedOnAdminRoutes(t *testing.T) {
 		{http.MethodPost, "/api/agents/enroll-tokens"},
 		{http.MethodPost, "/api/config/certificates"},
 		{http.MethodPost, "/api/config/remotes"},
-		{http.MethodPost, "/api/datastores"},        // create
-		{http.MethodDelete, "/api/datastores/foo"},  // delete
-		{http.MethodPost, "/api/datastores/foo/gc"}, // maintenance
-		{http.MethodPost, "/api/node/notes"},        // node write
-		{http.MethodPost, "/api/users"},             // user mgmt
+		{http.MethodPost, "/api/datastores"},                            // create
+		{http.MethodDelete, "/api/datastores/foo"},                      // delete
+		{http.MethodPost, "/api/datastores/foo/gc"},                     // maintenance
+		{http.MethodPost, "/api/datastores/foo/recovery-key/challenge"}, // recovery key challenge
+		{http.MethodPost, "/api/datastores/foo/recovery-key/confirm"},   // recovery key confirm
+		{http.MethodPost, "/api/node/notes"},                            // node write
+		{http.MethodPost, "/api/users"},                                 // user mgmt
 	}
 	for _, rt := range adminRoutes {
 		req := httptest.NewRequest(rt.method, rt.path, nil)
@@ -238,6 +240,12 @@ func TestRequiredAccess_ChecksRoutes(t *testing.T) {
 		{http.MethodPost, "/api/checks/mystore/host/box1/2026-04-01T00:00:00Z", accessUser, true},
 		{http.MethodDelete, "/api/checks/mystore", accessUnknown, false},
 		{http.MethodPut, "/api/checks/mystore", accessUnknown, false},
+		{http.MethodGet, "/api/readiness/mystore", accessUser, true},
+		{http.MethodPost, "/api/readiness/mystore", accessUnknown, false},
+		{http.MethodDelete, "/api/readiness/mystore", accessUnknown, false},
+		{http.MethodPut, "/api/readiness/mystore", accessUnknown, false},
+		{http.MethodPost, "/api/datastores/mystore/recovery-key/challenge", accessAdmin, true},
+		{http.MethodPost, "/api/datastores/mystore/recovery-key/confirm", accessAdmin, true},
 	}
 	for _, c := range cases {
 		got, matched := requiredAccess(c.method, c.path)

@@ -35,6 +35,11 @@ type Handler struct {
 	pullFromRemote  func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
 	pushToCloud     func(ctx context.Context, path string, t cloud.Target, progress func(int, int, string)) (*cloud.PushResult, error)
 	importFromCloud func(ctx context.Context, path string, t cloud.Target, mk chunkfmt.MasterKey, progress func(int, int, string)) (*cloud.ImportResult, error)
+
+	// Recovery key confirmation challenges and per-datastore rate limiter (EBS-240).
+	recoveryChallenges     *bkp.RecoveryKeyChallengeStore
+	recoveryConfirmLimiter *bkp.RecoveryKeyConfirmLimiter
+	now                    func() time.Time
 }
 
 // NewHandler builds the datastore handler. active supplies the in-flight upload
@@ -49,8 +54,11 @@ func NewHandler(mgr *ds.Manager, cfgMgr *cfg.Manager, active bkp.ActiveSessions)
 		pullFromRemote: func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error) {
 			return syncengine.RunSync(path, c, remoteDS, progress)
 		},
-		pushToCloud:     cloud.PushDatastore,
-		importFromCloud: cloud.ImportDatastore,
+		pushToCloud:            cloud.PushDatastore,
+		importFromCloud:        cloud.ImportDatastore,
+		recoveryChallenges:     bkp.NewRecoveryKeyChallengeStore(),
+		recoveryConfirmLimiter: bkp.NewRecoveryKeyConfirmLimiter(),
+		now:                    time.Now,
 	}
 }
 
@@ -217,7 +225,16 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
 	case "cloud-import":
 		h.handleCloudImport(w, r, name)
 	case "recovery-key":
-		h.handleRecoveryKey(w, r, name)
+		switch subName {
+		case "":
+			h.handleRecoveryKey(w, r, name)
+		case "challenge":
+			h.handleRecoveryKeyChallenge(w, r, name)
+		case "confirm":
+			h.handleRecoveryKeyConfirm(w, r, name)
+		default:
+			writeErr(w, http.StatusNotFound, "unknown resource: recovery-key/"+subName)
+		}
 	case "prune":
 		h.handlePrune(w, r, name)
 	case "prune-gc":

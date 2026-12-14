@@ -22,17 +22,20 @@ const (
 type Handler struct {
 	stores  *ds.Manager
 	limiter *reportLimiter
+	now     func() time.Time
 }
 
 func NewHandler(stores *ds.Manager) *Handler {
 	return &Handler{
 		stores:  stores,
 		limiter: newReportLimiter(),
+		now:     time.Now,
 	}
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/checks/", h.handleRouter)
+	mux.HandleFunc("/api/readiness/", h.handleReadinessRouter)
 }
 
 func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request) {
