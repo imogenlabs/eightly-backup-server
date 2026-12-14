@@ -466,7 +466,7 @@ func evaluateMachineState(
 			row.Reason = fmt.Sprintf("%s: the last storage check failed", id)
 			return
 		}
-		if row.Sealed && newestRecovery == nil {
+		if row.Sealed && newestUnproven == nil {
 			row.State = MachineStateStorageOnly
 			if decisiveStorage != nil && decisiveStorage.Outcome == CheckOutcomeAllCameBack {
 				row.Reason = fmt.Sprintf("%s: storage checked; recovery not yet checked", id)
