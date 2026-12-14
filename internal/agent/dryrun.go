@@ -50,7 +50,12 @@ type DryRunResult struct {
 	MetadataEntries int             `json:"metadata_entries"`
 	Failed          []DryRunFailure `json:"failed,omitempty"`
 	MetaProblems    []string        `json:"meta_problems,omitempty"`
-	Outcome         string          `json:"outcome"`
+	// Notes are things worth knowing that do not make the backup any less
+	// recoverable, such as two names that differ only in case: they come back
+	// side by side on a file system that tells them apart, and a restore onto
+	// one that does not refuses them before writing anything.
+	Notes   []string `json:"notes,omitempty"`
+	Outcome string   `json:"outcome"`
 
 	hasMetadata bool
 }
@@ -118,14 +123,16 @@ func DryRunRestore(src RestoreSource, opts DryRunOptions) (*DryRunResult, error)
 	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
 
 	metaProblems := append([]string(nil), prep.metaProblems...)
+	var notes []string
 	for _, c := range findCaseFoldClashes(prep.plan) {
-		metaProblems = append(metaProblems, fmt.Sprintf("%q and %q are the same name on a case-insensitive file system", c.first, c.second))
+		notes = append(notes, fmt.Sprintf("%q and %q differ only in case: they cannot both be restored onto a file system that ignores case", c.first, c.second))
 	}
 
 	result := &DryRunResult{
 		FilesTotal:      int64(len(files)),
 		MetadataEntries: len(prep.meta),
 		MetaProblems:    metaProblems,
+		Notes:           notes,
 		hasMetadata:     prep.meta != nil,
 	}
 

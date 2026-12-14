@@ -317,7 +317,8 @@ func TestDryRunRestore_MetaMismatchAndCaseFoldClash(t *testing.T) {
 		t.Fatalf("MetaProblems = %v, want 2 entries", res.MetaProblems)
 	}
 
-	// Case-fold clash in same folder.
+	// Two names that differ only in case are ordinary on a file system that
+	// tells them apart: a note, never a reason to call the backup incomplete.
 	clash := metaBackup{
 		files: map[string]string{
 			"dir/Report.txt": "upper",
@@ -339,8 +340,8 @@ func TestDryRunRestore_MetaMismatchAndCaseFoldClash(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DryRunRestore: %v", err)
 	}
-	if res2.Outcome != "left_off" || len(res2.MetaProblems) == 0 {
-		t.Fatalf("expected left_off with case-fold clash problem, got outcome=%q metaProblems=%v", res2.Outcome, res2.MetaProblems)
+	if res2.Outcome != "all_came_back" || len(res2.MetaProblems) != 0 || len(res2.Notes) != 1 {
+		t.Fatalf("expected all_came_back with one case note, got outcome=%q metaProblems=%v notes=%v", res2.Outcome, res2.MetaProblems, res2.Notes)
 	}
 }
 
