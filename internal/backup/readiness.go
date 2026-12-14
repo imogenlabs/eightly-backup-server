@@ -305,7 +305,7 @@ func evaluateMachineReadiness(
 	var decisiveRecovery *CheckRecord
 	var newestServerRecovery *CheckRecord
 	var newestUnproven *CheckRecord // newest keyless agent pass
-	snapDecisiveRecovery := make(map[string]*CheckRecord)
+	snapDecisiveRecovery := make(map[string][]*CheckRecord)
 
 	// records are already sorted newest-first by ReceivedAt.
 	for i := range records {
@@ -335,9 +335,7 @@ func evaluateMachineReadiness(
 				if decisiveRecovery == nil {
 					decisiveRecovery = rec
 				}
-				if _, exists := snapDecisiveRecovery[rec.BackupTime]; !exists {
-					snapDecisiveRecovery[rec.BackupTime] = rec
-				}
+				snapDecisiveRecovery[rec.BackupTime] = append(snapDecisiveRecovery[rec.BackupTime], rec)
 			}
 			if newestServerRecovery == nil && rec.Reporter == "server" && rec.BytesChecked > 0 && rec.DurationMS > 0 {
 				newestServerRecovery = rec
@@ -418,7 +416,7 @@ func evaluateMachineState(
 	g readinessGroup,
 	snapTimeByName map[string]time.Time,
 	snapStorage map[string][]CheckRecord,
-	snapDecisiveRecovery map[string]*CheckRecord,
+	snapDecisiveRecovery map[string][]*CheckRecord,
 	newestStorage, newestRecovery, decisiveStorage, decisiveRecovery, newestUnproven *CheckRecord,
 	now time.Time,
 	window time.Duration,
@@ -509,14 +507,15 @@ func evaluateMachineState(
 		recBackupAt, _ = time.Parse(time.RFC3339, decisiveRecovery.BackupTime)
 	}
 
-	// 2b. An older passing recovery check must not hide a newer backup whose
-	//     newest decisive recovery check failed or left files off.
+	// 2b. An older passing recovery check must not hide a newer backup with a
+	//     standing failure or left-off, and a sample pass on a backup does not
+	//     clear an earlier failure or left-off on that same backup.
 	for _, snap := range g.snapshots {
 		if snap.at.Before(recBackupAt) {
 			continue
 		}
-		rec := snapDecisiveRecovery[snap.backupTime]
-		if rec == nil || rec.Outcome == CheckOutcomeAllCameBack {
+		rec := standingRecoveryFailure(snapDecisiveRecovery[snap.backupTime])
+		if rec == nil {
 			continue
 		}
 		row.Green = false
@@ -598,6 +597,24 @@ func evaluateMachineState(
 	row.Green = true
 	row.SampleChecked = decisiveRecovery.Sample
 	row.State = MachineStateReady
+}
+
+// standingRecoveryFailure walks a backup's decisive recovery records
+// newest-first and returns the newest failure or left-off that has not been
+// cleared by a later full pass (Sample == false) of that same backup.
+// A sample pass only reads part of the backup, so it never clears an earlier
+// failure on the same backup.
+func standingRecoveryFailure(recs []*CheckRecord) *CheckRecord {
+	for _, rec := range recs {
+		if rec.Outcome == CheckOutcomeAllCameBack {
+			if !rec.Sample {
+				return nil
+			}
+			continue
+		}
+		return rec
+	}
+	return nil
 }
 
 // unprovenAgentPass reports an agent's passing recovery check made with no key.

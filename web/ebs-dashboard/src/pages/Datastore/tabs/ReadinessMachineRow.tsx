@@ -71,7 +71,6 @@ function outcomeBadgeStyle(outcome: CheckOutcome): React.CSSProperties {
 export default function ReadinessMachineRow({
   machine,
 }: {
-  datastoreName?: string;
   machine: MachineReadiness;
 }) {
   const [showAllFailed, setShowAllFailed] = useState(false);
