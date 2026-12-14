@@ -287,6 +287,7 @@ func evaluateMachineReadiness(
 	var decisiveRecovery *CheckRecord
 	var newestServerRecovery *CheckRecord
 	var newestUnproven *CheckRecord // newest keyless agent pass
+	snapDecisiveRecovery := make(map[string]*CheckRecord)
 
 	// records are already sorted newest-first by ReceivedAt.
 	for i := range records {
@@ -312,8 +313,13 @@ func evaluateMachineReadiness(
 				if newestUnproven == nil {
 					newestUnproven = rec
 				}
-			} else if decisiveRecovery == nil && rec.Outcome != CheckOutcomeCouldNotCheck {
-				decisiveRecovery = rec
+			} else if rec.Outcome != CheckOutcomeCouldNotCheck {
+				if decisiveRecovery == nil {
+					decisiveRecovery = rec
+				}
+				if _, exists := snapDecisiveRecovery[rec.BackupTime]; !exists {
+					snapDecisiveRecovery[rec.BackupTime] = rec
+				}
 			}
 			if newestServerRecovery == nil && rec.Reporter == "server" && rec.BytesChecked > 0 && rec.DurationMS > 0 {
 				newestServerRecovery = rec
@@ -370,7 +376,7 @@ func evaluateMachineReadiness(
 		}
 	}
 
-	evaluateMachineState(&row, g, snapTimeByName, snapStorage, newestStorage, newestRecovery, decisiveStorage, decisiveRecovery, newestUnproven, now)
+	evaluateMachineState(&row, g, snapTimeByName, snapStorage, snapDecisiveRecovery, newestStorage, newestRecovery, decisiveStorage, decisiveRecovery, newestUnproven, now)
 	return row
 }
 
@@ -394,6 +400,7 @@ func evaluateMachineState(
 	g readinessGroup,
 	snapTimeByName map[string]time.Time,
 	snapStorage map[string][]CheckRecord,
+	snapDecisiveRecovery map[string]*CheckRecord,
 	newestStorage, newestRecovery, decisiveStorage, decisiveRecovery, newestUnproven *CheckRecord,
 	now time.Time,
 ) {
@@ -477,6 +484,31 @@ func evaluateMachineState(
 		return
 	}
 
+	recBackupAt, ok := snapTimeByName[decisiveRecovery.BackupTime]
+	if !ok {
+		recBackupAt, _ = time.Parse(time.RFC3339, decisiveRecovery.BackupTime)
+	}
+
+	// 2b. An older passing recovery check must not hide a newer backup whose
+	//     newest decisive recovery check failed or left files off.
+	for _, snap := range g.snapshots {
+		if snap.at.Before(recBackupAt) {
+			continue
+		}
+		rec := snapDecisiveRecovery[snap.backupTime]
+		if rec == nil || rec.Outcome == CheckOutcomeAllCameBack {
+			continue
+		}
+		row.Green = false
+		row.State = MachineStateFailed
+		if rec.Outcome == CheckOutcomeLeftOff {
+			row.Reason = fmt.Sprintf("%s: the test restore of backup %s left files off", id, snap.backupTime)
+		} else {
+			row.Reason = fmt.Sprintf("%s: the test restore of backup %s failed", id, snap.backupTime)
+		}
+		return
+	}
+
 	// 3. We have a decisive passing recovery check. Verify freshness by received_at
 	//    (never claimed_at).
 	if now.Sub(decisiveRecovery.ReceivedAt) > ReadinessWindow {
@@ -493,10 +525,6 @@ func evaluateMachineState(
 
 	// 4. Every backup made after the backup that recovery check ran against must
 	//    have a decisive passing storage check.
-	recBackupAt, ok := snapTimeByName[decisiveRecovery.BackupTime]
-	if !ok {
-		recBackupAt, _ = time.Parse(time.RFC3339, decisiveRecovery.BackupTime)
-	}
 
 	// A failed storage check of the recovery-checked backup itself means that
 	// backup is damaged.
