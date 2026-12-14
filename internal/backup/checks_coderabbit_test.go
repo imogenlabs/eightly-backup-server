@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,5 +72,88 @@ func TestReadinessCountsANewerBackupWithADamagedManifest(t *testing.T) {
 	}
 	if rep.Answer == ReadinessAnswerYes {
 		t.Fatalf("a damaged newer backup was left out: %+v", rep.Machines)
+	}
+}
+
+// From CodeRabbit's release review: a full verify of many backups saves its
+// storage checks in batches, not by rewriting the whole history once per
+// backup.
+func TestVerifySavesStorageChecksInBatches(t *testing.T) {
+	dir, cs := setupVerifyStore(t)
+	chunk := []byte("batched-storage-check-chunk")
+	dig := hexDigest(chunk)
+	if _, err := cs.PutChunk(dig, chunk); err != nil {
+		t.Fatal(err)
+	}
+	fidx := indexBytes(t, []string{dig}, ".fidx")
+	const n = 30
+	for i := 0; i < n; i++ {
+		createSnapshot(t, dir, "host", "box1", time.Date(2026, 5, 1, 0, i, 0, 0, time.UTC).Format(time.RFC3339),
+			map[string][]byte{"file.fidx": fidx}, 1)
+	}
+	writes := 0
+	saved := afterChecksWrite
+	t.Cleanup(func() { afterChecksWrite = saved })
+	afterChecksWrite = func() { writes++ }
+
+	if _, err := RunVerifyWithSessions(dir, nil, nil, VerifyOptions{Full: true, Datastore: "main"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	checks, err := ListChecks(dir, "host", "box1")
+	if err != nil || len(checks) != n {
+		t.Fatalf("saved %d storage checks (%v), want %d", len(checks), err, n)
+	}
+	if writes > 2 {
+		t.Fatalf("the check history was rewritten %d times for %d backups", writes, n)
+	}
+}
+
+// From CodeRabbit's release review: when the datastore's state file cannot be
+// read, saving a new fact keeps a copy of the old file instead of losing it.
+func TestUpdateStateKeepsACopyOfAnUnreadableStateFile(t *testing.T) {
+	root := t.TempDir()
+	old := []byte(`{"last_gc_time": "2026-01-0`)
+	if err := os.WriteFile(filepath.Join(root, stateFile), old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordRecoveryKeyConfirmed(root, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := os.ReadDir(root)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), stateFile+".damaged-") {
+			if b, _ := os.ReadFile(filepath.Join(root, e.Name())); string(b) == string(old) {
+				return
+			}
+		}
+	}
+	t.Fatal("the unreadable state file was replaced without keeping a copy")
+}
+
+// From CodeRabbit's release review: a check of a backup that is not in the
+// list readiness just read (published after the scan, or without a manifest)
+// does not decide the answer.
+func TestReadinessIgnoresChecksOfBackupsNotInItsList(t *testing.T) {
+	root := t.TempDir()
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	makeReadinessSnapshot(t, root, "host", "laptop", "2026-04-10T12:00:00Z", chunkfmt.PathFormatEscaped, 10_000)
+	tB := "2026-04-14T12:00:00Z"
+	hB := makeReadinessSnapshot(t, root, "host", "laptop", tB, chunkfmt.PathFormatEscaped, 10_000)
+	recordCheckAt(t, root, now.Add(-1*time.Hour), CheckRecord{
+		Datastore: "main", BackupType: "host", BackupID: "laptop", BackupTime: tB,
+		ManifestSHA256: hB, Kind: CheckKindRecovery, Reporter: "server",
+		FilesChecked: 1, FilesTotal: 1, BytesChecked: 10_000, DurationMS: 100,
+		Outcome: CheckOutcomeAllCameBack,
+	})
+	// B is not in the list readiness reads: its manifest is not there.
+	if err := os.Remove(filepath.Join(root, "host", "laptop", tB, "index.json")); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Readiness(root, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Answer == ReadinessAnswerYes {
+		t.Fatalf("a check of a backup not in the list made the answer Yes: %+v", rep.Machines)
 	}
 }

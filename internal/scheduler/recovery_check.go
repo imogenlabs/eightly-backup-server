@@ -48,6 +48,9 @@ func (s *Scheduler) RunRecoveryCheckNow(store ds.Config) bool {
 	return s.launch(store.Name+":recovery-check", "", func() bool { s.runRecoveryCheck(store); return true }, func(string, bool) error { return nil })
 }
 
+// recordCheck saves one result; a test swaps it to make a save fail.
+var recordCheck = bkp.RecordCheck
+
 // afterRecoveryTargetChecked lets a test act between checking a backup and
 // recording the result, the moment a cleanup could remove that backup.
 var afterRecoveryTargetChecked func(snapDir string)
@@ -150,7 +153,7 @@ func (s *Scheduler) runRecoveryCheck(store ds.Config) {
 	}
 
 	src := bkp.NewDryRunSource(store.Path)
-	var checked, failed, couldNot int
+	var checked, failed, couldNot, unsaved int
 
 	tasks.Default.Progress(t, 0, total, "starting recovery check", time.Now())
 	for i, tgt := range targets {
@@ -174,7 +177,7 @@ func (s *Scheduler) runRecoveryCheck(store ds.Config) {
 				continue
 			}
 		}
-		if err := bkp.RecordCheck(store.Path, rec); err != nil {
+		if err := recordCheck(store.Path, rec); err != nil {
 			if _, serr := os.Stat(tgt.snapDir); errors.Is(err, bkp.ErrBackupNotFound) && errors.Is(serr, fs.ErrNotExist) {
 				// Removed by cleanup while it was being checked: gone, not damaged.
 				log.Printf("[scheduler] %s: %s/%s/%s was removed during its test restore; not counted",
@@ -188,6 +191,7 @@ func (s *Scheduler) runRecoveryCheck(store ds.Config) {
 			if rec.Outcome == bkp.CheckOutcomeFailed || rec.Outcome == bkp.CheckOutcomeLeftOff {
 				s.alertRecoveryCheck(store, rec)
 			}
+			unsaved++
 			continue
 		}
 		checked++
@@ -202,10 +206,10 @@ func (s *Scheduler) runRecoveryCheck(store ds.Config) {
 		}
 	}
 
-	if checked == 0 {
-		// Nothing to check yet (a new datastore, or every backup still arriving).
-		// Do not count this as the week's test restore, so the first backup is
-		// checked within recoveryCheckEmptyRetry instead of a week later.
+	if checked == 0 || unsaved > 0 {
+		// Nothing to check yet (a new datastore, or every backup still
+		// arriving), or a result could not be saved. Do not count this as the
+		// week's test restore: try again within recoveryCheckEmptyRetry.
 		s.mu.Lock()
 		s.recoveryRetryAt[cleanupKey(store)] = started.Add(recoveryCheckEmptyRetry)
 		delete(s.recoveryLast, cleanupKey(store))

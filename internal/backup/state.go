@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,7 +92,16 @@ func updateState(datastorePath string, fn func(*State)) error {
 	defer stateMu.Unlock()
 	st, err := loadStateLocked(datastorePath)
 	if err != nil {
-		// An unreadable record is replaced rather than blocking the new fact.
+		// An unreadable record is replaced rather than blocking the new fact,
+		// but a copy of it is kept first so nothing in it is lost.
+		path := filepath.Join(datastorePath, stateFile)
+		if _, serr := os.Stat(path); serr == nil {
+			keep := path + ".damaged-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+			if rerr := os.Rename(path, keep); rerr != nil {
+				return fmt.Errorf("keep unreadable %s: %w", stateFile, rerr)
+			}
+			log.Printf("[state] %s could not be read (%v); kept it as %s", stateFile, err, filepath.Base(keep))
+		}
 		st = &State{}
 	}
 	fn(st)

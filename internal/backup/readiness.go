@@ -283,6 +283,11 @@ func evaluateMachineReadiness(
 	// records are already sorted newest-first by ReceivedAt.
 	for i := range records {
 		rec := &records[i]
+		if _, listed := snapTimeByName[rec.BackupTime]; !listed {
+			// A check of a backup that is not in the list just read (published
+			// since, or without a manifest) cannot decide this answer.
+			continue
+		}
 		switch rec.Kind {
 		case CheckKindStorage:
 			if newestStorage == nil {

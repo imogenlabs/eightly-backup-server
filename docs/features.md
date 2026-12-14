@@ -72,9 +72,9 @@ It restores the newest backup into a scratch folder, compares everything, remove
 
 **Your recovery key.** The same tab lets you confirm that the recovery key you saved is the right one. Paste it or pick the file: your browser proves it holds the key without ever sending it, and the screen shows "recovery key confirmed" with the date.
 
-When a test restore fails or leaves something out, the server sends the same kind of alert as a missed backup (see Alerts).
+When the server's own test restore fails or leaves something out, it sends the same kind of alert as a missed backup (see Alerts). A failure reported by `ebs-agent check` shows on the Readiness tab and makes the command exit with 1, so a script that runs it can alert too.
 
-The results are kept in a small file, `.ebs-checks.json`, in the datastore's folder: the newest 10 for each backup. A result reported by an agent is that agent's word; the server checks that it names a real backup and the machine the agent belongs to, but cannot see the agent's work.
+The results are kept in a small file, `.ebs-checks.json`, in the datastore's folder: the newest 10 for each backup. A result reported by an agent is that agent's word; the server checks that it names a real backup and the machine the agent belongs to, but cannot see the agent's work. A pass counts toward "ready" only when the agent proves, with a code made from the recovery key, that it ran with the key.
 
 ## Immutable cloud copies
 
