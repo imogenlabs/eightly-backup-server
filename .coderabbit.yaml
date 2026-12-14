@@ -4,3 +4,8 @@
 reviews:
   auto_review:
     auto_pause_after_reviewed_commits: 0
+    # Work merges into dev first, so review pull requests into dev too. On its
+    # own CodeRabbit reviews only pull requests into main, and skipped the
+    # test-restore work (EBS-240) for that reason.
+    base_branches:
+      - "^dev$"
