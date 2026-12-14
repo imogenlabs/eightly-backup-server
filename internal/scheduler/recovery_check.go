@@ -222,6 +222,14 @@ func checkOneBackup(store ds.Config, tgt recoveryTarget, src *bkp.DryRunSource, 
 		rec.Summary = "could not load the datastore key"
 		return rec, true
 	}
+	if m.Signature == "" && !chunkfmt.RequireSignedManifests() {
+		// Made before backups were signed. Verify accepts it unless signed
+		// backups are required, and a restore cannot authenticate it, so it is
+		// not tested; that is not a failure.
+		rec.Outcome = bkp.CheckOutcomeCouldNotCheck
+		rec.Summary = "this backup was made before backups were signed, so it cannot be test-restored; the next backup can be"
+		return rec, true
+	}
 	if isDiskImageOnlyManifest(m) {
 		rec.Outcome = bkp.CheckOutcomeCouldNotCheck
 		rec.Summary = "disk image backups are checked by storage verify rather than file recovery check"
