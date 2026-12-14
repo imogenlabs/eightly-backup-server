@@ -184,6 +184,14 @@ func (s *Scheduler) runRecoveryCheck(store ds.Config) {
 					store.Name, tgt.backupType, tgt.backupID, tgt.backupTime)
 				continue
 			}
+			if errors.Is(err, bkp.ErrBackupNotFound) {
+				// The folder is still there but its index.json is gone: the
+				// backup cannot be restored any more, whatever its files showed.
+				rec.Outcome = bkp.CheckOutcomeFailed
+				rec.FailedCount = 1
+				rec.FailedPaths = nil
+				rec.Summary = "the backup's index.json disappeared; it cannot be restored"
+			}
 			// A result that could not be saved does not count as this week's
 			// test restore, so the run is retried soon. A failure still alerts.
 			log.Printf("[scheduler] %s: could not record recovery check for %s/%s/%s: %v",

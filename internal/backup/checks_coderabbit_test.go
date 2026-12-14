@@ -157,3 +157,60 @@ func TestReadinessIgnoresChecksOfBackupsNotInItsList(t *testing.T) {
 		t.Fatalf("a check of a backup not in the list made the answer Yes: %+v", rep.Machines)
 	}
 }
+
+// From CodeRabbit's review of the fixes: a backup that passed its recovery
+// check and then had its index.json damaged cannot make the machine ready.
+func TestReadinessDamagedManifestOnTheTestedBackupIsNotReady(t *testing.T) {
+	root := t.TempDir()
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	t1 := "2026-04-10T12:00:00Z"
+	h1 := makeReadinessSnapshot(t, root, "host", "laptop", t1, chunkfmt.PathFormatEscaped, 10_000)
+	recordCheckAt(t, root, now.Add(-1*time.Hour), CheckRecord{
+		Datastore: "main", BackupType: "host", BackupID: "laptop", BackupTime: t1,
+		ManifestSHA256: h1, Kind: CheckKindRecovery, Reporter: "server",
+		FilesChecked: 1, FilesTotal: 1, BytesChecked: 10_000, DurationMS: 100,
+		Outcome: CheckOutcomeAllCameBack,
+	})
+	if err := os.WriteFile(filepath.Join(root, "host", "laptop", t1, "index.json"), []byte(`{"bac`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Readiness(root, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Answer == ReadinessAnswerYes || rep.Machines[0].Green {
+		t.Fatalf("a backup with a damaged index.json made the machine ready: %+v", rep.Machines[0])
+	}
+}
+
+// From CodeRabbit's review of the fixes: a failed storage check is saved at
+// once, not held in the batch while verify works through other backups, and
+// every batched record keeps the time its check finished.
+func TestVerifySavesFailuresAtOnceAndKeepsCheckTimes(t *testing.T) {
+	root := t.TempDir()
+	b := &storageCheckBatch{datastorePath: root}
+	h := makeReadinessSnapshot(t, root, "host", "laptop", "2026-04-10T12:00:00Z", chunkfmt.PathFormatEscaped, 10)
+	h2 := makeReadinessSnapshot(t, root, "host", "laptop", "2026-04-11T12:00:00Z", chunkfmt.PathFormatEscaped, 10)
+	finished := time.Date(2026, 4, 12, 9, 0, 0, 0, time.UTC)
+	prev := checksNow
+	t.Cleanup(func() { checksNow = prev })
+	checksNow = func() time.Time { return finished }
+	b.add(&CheckRecord{Datastore: "main", BackupType: "host", BackupID: "laptop", BackupTime: "2026-04-10T12:00:00Z",
+		ManifestSHA256: h, Kind: CheckKindStorage, Reporter: "server", Outcome: CheckOutcomeAllCameBack})
+	b.add(&CheckRecord{Datastore: "main", BackupType: "host", BackupID: "laptop", BackupTime: "2026-04-11T12:00:00Z",
+		ManifestSHA256: h2, Kind: CheckKindStorage, Reporter: "server", Outcome: CheckOutcomeFailed, FailedCount: 1})
+	checksNow = func() time.Time { return finished.Add(time.Hour) } // the batch is saved later
+
+	recs, err := ListChecks(root, "host", "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("after a failure, %d record(s) saved, want both saved at once", len(recs))
+	}
+	for _, r := range recs {
+		if !r.ReceivedAt.Equal(finished) {
+			t.Fatalf("record time = %v, want the time its check finished %v", r.ReceivedAt, finished)
+		}
+	}
+}

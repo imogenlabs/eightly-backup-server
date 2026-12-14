@@ -281,7 +281,12 @@ func prepareCheck(storeRoot string, rec *CheckRecord) error {
 		}
 	}
 
-	rec.ReceivedAt = checksNow().UTC()
+	// The server's own checks may carry the time they finished (a batched
+	// verify saves them later); everyone else gets the time of receipt.
+	if rec.Reporter != "server" || rec.ReceivedAt.IsZero() {
+		rec.ReceivedAt = checksNow()
+	}
+	rec.ReceivedAt = rec.ReceivedAt.UTC()
 	rec.FailedPaths = capFailedPaths(rec.FailedPaths)
 	rec.Summary = sanitizeSummary(rec.Summary)
 	return nil

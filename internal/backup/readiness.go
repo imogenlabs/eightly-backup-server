@@ -98,6 +98,7 @@ type readinessSnapshot struct {
 	at         time.Time
 	dir        string
 	pathFormat int
+	damaged    bool // its index.json does not parse
 }
 
 type readinessGroup struct {
@@ -220,10 +221,10 @@ func scanGroupSnapshots(groupPath string) ([]readinessSnapshot, error) {
 		}
 		// A published backup whose manifest is damaged is still a backup: it
 		// stays in the list, so it needs its own passing check like any other.
-		pathFormat := 0
+		pathFormat, damaged := 0, false
 		m, err := chunkfmt.ParseManifest(data)
 		if err != nil {
-			m = nil
+			m, damaged = nil, true
 		} else {
 			pathFormat = m.PathFormat
 		}
@@ -233,6 +234,7 @@ func scanGroupSnapshots(groupPath string) ([]readinessSnapshot, error) {
 			at:         snapTime,
 			dir:        snapDir,
 			pathFormat: pathFormat,
+			damaged:    damaged,
 		})
 	}
 	// Newest first.
@@ -391,6 +393,27 @@ func evaluateMachineState(
 ) {
 	id := g.backupID
 	gKey := g.backupType + "/" + g.backupID
+
+	// 0. A backup whose index.json no longer parses cannot be restored: if it
+	//    is the newest, the one the recovery check ran on, or newer than that
+	//    one, the machine is not ready, whatever an earlier check found.
+	for _, sn := range g.snapshots {
+		if !sn.damaged {
+			continue
+		}
+		decides := sn.backupTime == g.snapshots[0].backupTime
+		if decisiveRecovery != nil {
+			if recAt, ok := snapTimeByName[decisiveRecovery.BackupTime]; ok && !sn.at.Before(recAt) {
+				decides = true
+			}
+		}
+		if decides {
+			row.Green = false
+			row.State = MachineStateFailed
+			row.Reason = fmt.Sprintf("%s: backup %s cannot be read (its index.json is damaged)", id, sn.backupTime)
+			return
+		}
+	}
 
 	// 1. A decisive recovery check that did not come back completely is a failure.
 	if decisiveRecovery != nil && decisiveRecovery.Outcome != CheckOutcomeAllCameBack {

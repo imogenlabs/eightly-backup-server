@@ -518,8 +518,10 @@ func (b *storageCheckBatch) add(rec *CheckRecord) {
 	if rec == nil {
 		return
 	}
+	rec.ReceivedAt = checksNow().UTC() // when this backup's check finished
 	b.recs = append(b.recs, *rec)
-	if len(b.recs) >= storageCheckBatchSize {
+	// A failure is saved at once, so readiness sees it while verify goes on.
+	if rec.Outcome != CheckOutcomeAllCameBack || len(b.recs) >= storageCheckBatchSize {
 		b.flush()
 	}
 }

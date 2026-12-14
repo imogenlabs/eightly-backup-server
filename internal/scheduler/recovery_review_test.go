@@ -162,8 +162,8 @@ func TestRecoveryCheckMixedBackupWithDiskImageIsASample(t *testing.T) {
 	if err != nil || len(checks) != 1 {
 		t.Fatalf("ListChecks: %d %v", len(checks), err)
 	}
-	if c := checks[0]; c.Outcome == bkp.CheckOutcomeAllCameBack && (!c.Sample || c.FilesChecked >= c.FilesTotal) {
-		t.Fatalf("a backup with an unchecked disk image was recorded as a full pass: %+v", c)
+	if c := checks[0]; c.Outcome != bkp.CheckOutcomeAllCameBack || !c.Sample || c.FilesChecked >= c.FilesTotal {
+		t.Fatalf("want a passing sample that counts the disk image as not checked, got %+v", c)
 	}
 }
 
@@ -210,5 +210,25 @@ func TestRecoveryCheckRetriesWhenAnyResultWasNotSaved(t *testing.T) {
 	s.runRecoveryCheck(store)
 	if !s.recoveryCheckDueFor(store, now.Add(recoveryCheckEmptyRetry+time.Minute)) {
 		t.Fatal("a run with an unsaved result counted as the week's test restore")
+	}
+}
+
+// From CodeRabbit's review of the fixes: a kept backup whose index.json
+// vanishes after its files checked out is damaged, and alerts.
+func TestRecoveryCheckManifestLostAfterAPassAlerts(t *testing.T) {
+	s, store, alerts := newJobFixture(t, t.Name())
+	snapDir, _ := addSignedBackup(t, store.Path, "web01", "2026-05-03T12:00:00Z", map[string][]byte{
+		"data/a.txt": []byte("contents a"),
+	})
+	saved := afterRecoveryTargetChecked
+	t.Cleanup(func() { afterRecoveryTargetChecked = saved })
+	afterRecoveryTargetChecked = func(dir string) {
+		if dir == snapDir {
+			_ = os.Remove(filepath.Join(snapDir, "index.json"))
+		}
+	}
+	s.runRecoveryCheck(store)
+	if got := alerts(); len(got) != 1 {
+		t.Fatalf("a kept backup that lost its index.json raised %d alert(s), want 1", len(got))
 	}
 }
