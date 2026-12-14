@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -43,11 +44,27 @@ type CheckResult struct {
 	Summary      string         `json:"summary"`
 	Restore      *RestoreResult `json:"-"`
 	ReportErr    error          `json:"-"`
+	// CleanupErr is set when the scratch folder, which holds restored files,
+	// could not be removed. The command then fails and names the folder.
+	CleanupErr error `json:"-"`
 }
+
+// scratchBytesPerEntry is what a file system spends on each restored file and
+// folder beyond its contents (a block and its bookkeeping), counted in the
+// free-space check so many small files cannot fill a disk that passed it.
+const scratchBytesPerEntry = 4096
 
 // diskFreeBytes returns available bytes on the filesystem holding path.
 // Swapped in tests to exercise low-space refusal without filling a disk.
 var diskFreeBytes = platformDiskFreeBytes
+
+// diskFreeInodes returns the free inodes on the filesystem holding path, and
+// whether the filesystem reports them at all. Swapped in tests.
+var diskFreeInodes = platformDiskFreeInodes
+
+// removeScratch removes Check's scratch folder. Swapped in tests to make the
+// removal fail.
+var removeScratch = removeScratchDir
 
 // Check restores a backup into a fresh scratch folder using Restore, verifies
 // every restored file's contents and every metadata item's type on disk,
@@ -157,10 +174,27 @@ func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error
 	if err != nil {
 		return nil, fmt.Errorf("check free space in %s: %w", probeDir, err)
 	}
+	// The metadata list names every file and folder; an old backup without one
+	// has only its files.
+	entries := uint64(len(prep.meta))
+	if n := uint64(len(files)); n > entries {
+		entries = n
+	}
 	neededBytes := requiredScratchBytes(uint64(realSize))
+	if overhead := entries * scratchBytesPerEntry; neededBytes > math.MaxUint64-overhead {
+		neededBytes = math.MaxUint64
+	} else {
+		neededBytes += overhead
+	}
 	if freeBytes < neededBytes {
-		return nil, fmt.Errorf("not enough free space in %s: need %s (%s backup plus 10%% headroom), only %s available",
-			probeDir, formatBytesPlain(neededBytes), formatBytesPlain(uint64(realSize)), formatBytesPlain(freeBytes))
+		return nil, fmt.Errorf("not enough free space in %s: need %s (%s backup plus 10%% headroom and room for %d files and folders), only %s available",
+			probeDir, formatBytesPlain(neededBytes), formatBytesPlain(uint64(realSize)), entries, formatBytesPlain(freeBytes))
+	}
+	if freeInodes, known, ierr := diskFreeInodes(probeDir); ierr != nil {
+		return nil, fmt.Errorf("check free inodes in %s: %w", probeDir, ierr)
+	} else if needInodes := entries + entries/10 + 1; known && freeInodes < needInodes {
+		return nil, fmt.Errorf("not enough free inodes in %s: the check restores %d files and folders and needs %d free, only %d available",
+			probeDir, entries, needInodes, freeInodes)
 	}
 
 	if opts.Scratch != "" {
@@ -172,13 +206,21 @@ func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error
 	if err != nil {
 		return nil, fmt.Errorf("create scratch folder: %w", err)
 	}
-	if !opts.Keep {
-		defer func() {
-			if rerr := removeScratchDir(scratchDir); rerr != nil {
-				logf("could not remove scratch folder %s: %v", scratchDir, rerr)
-			}
-		}()
+	// The scratch folder holds restored files. It is removed before any result
+	// is reported; the deferred call covers the early error returns.
+	cleaned := opts.Keep
+	cleanup := func() error {
+		if cleaned {
+			return nil
+		}
+		cleaned = true
+		if rerr := removeScratch(scratchDir); rerr != nil {
+			logf("could not remove scratch folder %s: %v", scratchDir, rerr)
+			return fmt.Errorf("could not remove scratch folder %s, which holds restored files: %w", scratchDir, rerr)
+		}
+		return nil
 	}
+	defer func() { _ = cleanup() }()
 
 	restoreRes, rerr := Restore(restoreCfg, ts, scratchDir, log)
 	if rerr != nil {
@@ -215,7 +257,8 @@ func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error
 			Summary:      rerr.Error(),
 			Restore:      restoreRes,
 		}
-		res.ReportErr = sendCheckReport(client, cfg, id, ts, manifestSHA256, manifestHashErr, res)
+		res.CleanupErr = cleanup()
+		res.ReportErr = reportUnlessLeftBehind(client, cfg, id, ts, manifestSHA256, manifestHashErr, res)
 		if res.ReportErr != nil {
 			logf("could not send check report to server: %v", res.ReportErr)
 		}
@@ -225,11 +268,16 @@ func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error
 	// Verify every restored file's contents on disk against its validated index
 	// chunk digests and size, and confirm every metadata item exists with its
 	// recorded type.
+	// Restored permissions may deny the owner reading a file or opening a
+	// folder (a backed-up 0000 file, checked without root). The check is about
+	// the contents, so give the owner read access to its own scratch copy.
+	if runtime.GOOS != "windows" {
+		grantOwnerRead(scratchDir)
+	}
 	root, err := os.OpenRoot(scratchDir)
 	if err != nil {
 		return nil, fmt.Errorf("open scratch folder for verification: %w", err)
 	}
-	defer root.Close()
 
 	failedSet := map[string]bool{}
 	var failedPaths []string
@@ -306,7 +354,9 @@ func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error
 		Summary:      summary,
 		Restore:      restoreRes,
 	}
-	res.ReportErr = sendCheckReport(client, cfg, id, ts, manifestSHA256, manifestHashErr, res)
+	_ = root.Close()
+	res.CleanupErr = cleanup()
+	res.ReportErr = reportUnlessLeftBehind(client, cfg, id, ts, manifestSHA256, manifestHashErr, res)
 	if res.ReportErr != nil {
 		logf("could not send check report to server: %v", res.ReportErr)
 	}
@@ -337,14 +387,30 @@ func fetchManifestSHA256(c *client, ds, typ, id, ts string, masterKey []byte) (s
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// reportUnlessLeftBehind reports the result, except a pass whose scratch folder
+// with the restored files could not be removed: that is not reported, so the
+// server never shows it as a pass. A failure is always reported.
+func reportUnlessLeftBehind(c *client, cfg Config, id, ts, manifestSHA256 string, manifestErr error, res *CheckResult) error {
+	if res.CleanupErr != nil && res.Outcome == DryRunAllCameBack {
+		return errors.New("not sent, because the scratch folder could not be removed")
+	}
+	return sendCheckReport(c, cfg, id, ts, manifestSHA256, manifestErr, res)
+}
+
 func sendCheckReport(c *client, cfg Config, id, ts, manifestSHA256 string, manifestErr error, res *CheckResult) error {
 	if manifestErr != nil {
 		return manifestErr
 	}
-	now := time.Now().UTC()
-	keyUsed := ""
-	if len(cfg.MasterKey) > 0 {
+	now := time.Now().UTC().Truncate(time.Second)
+	keyUsed, keyProof := "", ""
+	if len(cfg.MasterKey) == 32 {
 		keyUsed = "recovery_key"
+		keyProof = base64.StdEncoding.EncodeToString(chunkfmt.CheckReportProof(cfg.MasterKey, chunkfmt.CheckReportProofInput{
+			Datastore: cfg.Datastore, BackupType: "host", BackupID: id, BackupTime: ts,
+			ManifestSHA256: manifestSHA256, Outcome: res.Outcome, Sample: false,
+			FilesChecked: res.FilesChecked, FilesTotal: res.FilesTotal,
+			ClaimedAt: now.Format(time.RFC3339),
+		}))
 	}
 	ms := res.Duration.Milliseconds()
 	if ms < 0 {
@@ -365,6 +431,7 @@ func sendCheckReport(c *client, cfg Config, id, ts, manifestSHA256 string, manif
 		LeftOffCount:   res.LeftOffCount,
 		Summary:        res.Summary,
 		KeyUsed:        keyUsed,
+		KeyProof:       keyProof,
 	})
 }
 
@@ -507,6 +574,27 @@ func requiredScratchBytes(backupBytes uint64) uint64 {
 		return math.MaxUint64
 	}
 	return backupBytes + headroom
+}
+
+// grantOwnerRead adds owner read access to every file, and owner read, write
+// and search access to every folder, under dir. Folders are opened up before
+// they are entered, so a folder with no permissions is walked too.
+func grantOwnerRead(dir string) {
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(p, info.Mode().Perm()|0o700)
+		} else {
+			_ = os.Chmod(p, info.Mode().Perm()|0o400)
+		}
+		return nil
+	})
 }
 
 // removeScratchDir deletes a scratch directory created by Check, relaxing

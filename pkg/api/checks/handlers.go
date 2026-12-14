@@ -1,6 +1,8 @@
 package checks
 
 import (
+	"crypto/hmac"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/agents"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
@@ -101,6 +104,9 @@ type reportRequest struct {
 	LeftOffCount   int64            `json:"left_off_count"`
 	Summary        string           `json:"summary,omitempty"`
 	KeyUsed        string           `json:"key_used,omitempty"`
+	// KeyProof is chunkfmt.CheckReportProof made with the recovery key. Only a
+	// report whose proof checks out is recorded as made with the key.
+	KeyProof string `json:"key_proof,omitempty"`
 }
 
 func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName, backupType, backupID, backupTime string) {
@@ -136,8 +142,9 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName
 		return
 	}
 
-	// An agent may report only for its own machine.
-	if agents.SanitizeAgentName(backupID) != agentName {
+	// An agent may report only for its own machine, which it backs up as a
+	// host backup.
+	if backupType != "host" || agents.SanitizeAgentName(backupID) != agentName {
 		auth.LogSecurityEvent(r, "checks.report_refused", uid, "agent "+agentName+" attempted to report for backup "+backupID)
 		writeErr(w, http.StatusForbidden, "agent may only report checks for its own machine")
 		return
@@ -193,7 +200,10 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName
 		FailedCount:    req.FailedCount,
 		LeftOffCount:   req.LeftOffCount,
 		Summary:        req.Summary,
-		KeyUsed:        req.KeyUsed,
+		KeyUsed:        provenKeyUsed(cfg.Path, storeName, backupType, backupID, backupTime, req),
+	}
+	if req.KeyUsed != "" && rec.KeyUsed == "" {
+		auth.LogSecurityEvent(r, "checks.key_claim_unproven", uid, "agent "+agentName+" claimed key_used "+req.KeyUsed+" without a valid proof; recorded as made without a key")
 	}
 
 	if err := bkp.RecordCheck(cfg.Path, rec); err != nil {
@@ -291,4 +301,39 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 		"success": false,
 		"error":   msg,
 	})
+}
+
+// keyProofClockSkew is how far a report's claimed time may be from the
+// server's clock for its key proof to count, so a captured report cannot be
+// replayed later to look fresh.
+const keyProofClockSkew = 15 * time.Minute
+
+// provenKeyUsed returns "recovery_key" only when the report carries a fresh
+// proof made with this datastore's recovery key for exactly this report, and ""
+// otherwise. The agent's own key_used field is never taken on its word.
+func provenKeyUsed(storePath, storeName, backupType, backupID, backupTime string, req reportRequest) string {
+	if req.KeyProof == "" || req.ClaimedAt == nil {
+		return ""
+	}
+	if d := time.Since(*req.ClaimedAt); d > keyProofClockSkew || d < -keyProofClockSkew {
+		return ""
+	}
+	got, err := base64.StdEncoding.DecodeString(req.KeyProof)
+	if err != nil {
+		return ""
+	}
+	mk, err := chunkfmt.LoadMasterKey(storePath)
+	if err != nil {
+		return ""
+	}
+	want := chunkfmt.CheckReportProof(mk[:], chunkfmt.CheckReportProofInput{
+		Datastore: storeName, BackupType: backupType, BackupID: backupID, BackupTime: backupTime,
+		ManifestSHA256: req.ManifestSHA256, Outcome: string(req.Outcome), Sample: req.Sample,
+		FilesChecked: req.FilesChecked, FilesTotal: req.FilesTotal,
+		ClaimedAt: req.ClaimedAt.UTC().Format(time.RFC3339),
+	})
+	if !hmac.Equal(got, want) {
+		return ""
+	}
+	return "recovery_key"
 }

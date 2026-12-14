@@ -15,3 +15,6 @@ func platformDiskFreeBytes(path string) (uint64, error) {
 	}
 	return freeAvail, nil
 }
+
+// platformDiskFreeInodes: NTFS has no fixed inode count, so it is unknown.
+func platformDiskFreeInodes(string) (uint64, bool, error) { return 0, false, nil }

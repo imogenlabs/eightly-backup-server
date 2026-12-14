@@ -251,7 +251,15 @@ func RecordCheck(storeRoot string, rec CheckRecord) error {
 
 	defer lockChecks(storeRoot)()
 
-	fd, _ := loadChecksFile(storeRoot)
+	fd, damaged, err := loadChecksFile(storeRoot)
+	if err != nil {
+		return err
+	}
+	if damaged {
+		if err := keepDamagedChecks(storeRoot); err != nil {
+			return err
+		}
+	}
 	pruneGoneChecks(storeRoot, fd.Records)
 
 	list := append([]CheckRecord{rec}, fd.Records[key]...)
@@ -276,7 +284,10 @@ func ListChecks(storeRoot, backupType, backupID string) ([]CheckRecord, error) {
 
 	defer lockChecks(storeRoot)()
 
-	fd := loadChecksForRead(storeRoot)
+	fd, err := loadChecksForRead(storeRoot)
+	if err != nil {
+		return nil, err
+	}
 	return collectChecks(storeRoot, fd.Records, func(k string) bool {
 		return strings.HasPrefix(k, prefix)
 	}), nil
@@ -287,39 +298,61 @@ func ListChecks(storeRoot, backupType, backupID string) ([]CheckRecord, error) {
 func ListAllChecks(storeRoot string) ([]CheckRecord, error) {
 	defer lockChecks(storeRoot)()
 
-	fd := loadChecksForRead(storeRoot)
+	fd, err := loadChecksForRead(storeRoot)
+	if err != nil {
+		return nil, err
+	}
 	return collectChecks(storeRoot, fd.Records, nil), nil
 }
 
-func loadChecksFile(storeRoot string) (checksFileData, bool) {
+// loadChecksFile reads the check history. A missing file is an empty history.
+// A file that cannot be read returns the error; a file that reads but does not
+// parse reports damaged, and the caller decides what to do with it.
+func loadChecksFile(storeRoot string) (fd checksFileData, damaged bool, err error) {
 	path := filepath.Join(storeRoot, checksFile)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return checksFileData{Records: map[string][]CheckRecord{}}, false
+		return checksFileData{Records: map[string][]CheckRecord{}}, false, nil
 	}
 	if err != nil {
-		log.Printf("[checks] %s ignored: %v", checksFile, err)
-		return checksFileData{Records: map[string][]CheckRecord{}}, true
+		return checksFileData{}, false, fmt.Errorf("read %s: %w", checksFile, err)
 	}
-	var fd checksFileData
 	if err := json.Unmarshal(data, &fd); err != nil {
-		log.Printf("[checks] %s ignored: %v", checksFile, err)
-		return checksFileData{Records: map[string][]CheckRecord{}}, true
+		log.Printf("[checks] %s is damaged and is not used: %v", checksFile, err)
+		return checksFileData{Records: map[string][]CheckRecord{}}, true, nil
 	}
 	if fd.Records == nil {
 		fd.Records = map[string][]CheckRecord{}
 	}
-	return fd, false
+	return fd, false, nil
 }
 
-func loadChecksForRead(storeRoot string) checksFileData {
-	fd, corrupt := loadChecksFile(storeRoot)
-	if corrupt {
-		if err := writeJSON(filepath.Join(storeRoot, checksFile), fd); err != nil {
-			log.Printf("[checks] could not rewrite corrupt %s: %v", checksFile, err)
-		}
+// loadChecksForRead returns the check history. A file that cannot be read is
+// an error and is left alone. A damaged file is first kept under a new name for
+// diagnosis, then replaced with an empty history, so no record is ever lost.
+func loadChecksForRead(storeRoot string) (checksFileData, error) {
+	fd, damaged, err := loadChecksFile(storeRoot)
+	if err != nil || !damaged {
+		return fd, err
 	}
-	return fd
+	if err := keepDamagedChecks(storeRoot); err != nil {
+		return fd, err
+	}
+	if err := writeJSON(filepath.Join(storeRoot, checksFile), fd); err != nil {
+		log.Printf("[checks] could not start a new %s: %v", checksFile, err)
+	}
+	return fd, nil
+}
+
+// keepDamagedChecks moves a damaged check history aside under a timestamped name.
+func keepDamagedChecks(storeRoot string) error {
+	path := filepath.Join(storeRoot, checksFile)
+	keep := path + ".damaged-" + checksNow().UTC().Format("20060102T150405.000000000Z")
+	if err := os.Rename(path, keep); err != nil {
+		return fmt.Errorf("keep damaged %s: %w", checksFile, err)
+	}
+	log.Printf("[checks] kept the damaged %s as %s", checksFile, filepath.Base(keep))
+	return nil
 }
 
 func pruneGoneChecks(storeRoot string, records map[string][]CheckRecord) {

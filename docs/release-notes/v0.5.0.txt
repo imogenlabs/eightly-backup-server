@@ -3,4 +3,4 @@
 - A button on the Readiness tab runs a recovery check at once, for example right after a datastore's first backup.
 - If a recovery check fails, you get one alert that names the files that would not come back.
 - You can confirm you hold the right recovery key for a datastore. The key never leaves your browser.
-- New ebs-agent check: runs a recovery check on your own machine into a scratch folder, permissions included, then removes the folder. It exits with 0, 3 or 1 just as a restore does.
+- New ebs-agent check: runs a recovery check on your own machine into a scratch folder, permissions included, then removes the folder. It exits with 0, 3 or 1 just as a restore does. Give it your recovery key with -keyfile: only a check made with the key marks a machine ready.
