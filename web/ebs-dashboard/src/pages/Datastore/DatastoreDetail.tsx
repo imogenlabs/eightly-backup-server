@@ -1,8 +1,8 @@
-import { useState } from 'react';
-import { useParams } from 'react-router-dom';
+import { useParams, useSearchParams } from 'react-router-dom';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 import SummaryTab from './tabs/SummaryTab';
+import ReadinessTab from './tabs/ReadinessTab';
 import ContentTab from './tabs/ContentTab';
 import PruneGCTab from './tabs/PruneGCTab';
 import SyncJobsTab from './tabs/SyncJobsTab';
@@ -12,6 +12,7 @@ import PermissionsTab from './tabs/PermissionsTab';
 
 const tabs = [
   { id: 'summary', label: 'Summary' },
+  { id: 'readiness', label: 'Readiness' },
   { id: 'content', label: 'Content' },
   { id: 'prune-gc', label: 'Prune & GC' },
   { id: 'sync-jobs', label: 'Sync Jobs' },
@@ -22,7 +23,19 @@ const tabs = [
 
 export default function DatastoreDetail() {
   const { name } = useParams<{ name: string }>();
-  const [activeTab, setActiveTab] = useState('summary');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedTab = searchParams.get('tab');
+  const activeTab = tabs.some((t) => t.id === requestedTab) ? requestedTab! : 'summary';
+
+  const setActiveTab = (tabId: string) => {
+    const next = new URLSearchParams(searchParams);
+    if (tabId === 'summary') {
+      next.delete('tab');
+    } else {
+      next.set('tab', tabId);
+    }
+    setSearchParams(next, { replace: true });
+  };
 
   if (!name) return null;
 
@@ -55,6 +68,7 @@ export default function DatastoreDetail() {
       </div>
 
       {activeTab === 'summary' && <SummaryTab key={name} name={name} />}
+      {activeTab === 'readiness' && <ReadinessTab key={name} name={name} />}
       {activeTab === 'content' && <ContentTab name={name} />}
       {activeTab === 'prune-gc' && <PruneGCTab name={name} />}
       {activeTab === 'sync-jobs' && <SyncJobsTab name={name} />}

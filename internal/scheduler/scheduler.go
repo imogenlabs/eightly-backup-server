@@ -53,6 +53,16 @@ type Scheduler struct {
 	cleanupDisk map[string]os.FileInfo
 	diskAt      func(path string) os.FileInfo
 
+	// Built-in recovery check tracking, mirroring cleanupLast / cleanupAway /
+	// cleanupDisk so an idle datastore is never opened when nothing is due.
+	recoveryLast    map[string]*time.Time
+	recoveryRetryAt map[string]time.Time // after a run that found nothing to check
+	recoveryUnsaved map[string]int       // runs in a row whose results could not be saved
+	recoveryOne     chan struct{}        // one test restore at a time, server-wide
+	recoveryAway    map[string]bool
+	recoveryDisk    map[string]os.FileInfo
+	recoveryAlerted map[string]bool
+
 	// The three copy engines, swappable so tests can fail a single snapshot.
 	pushToRemote   func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
 	pullFromRemote func(path string, c *syncengine.Client, remoteDS string, progress func(int, int, string)) (*syncengine.SyncResult, error)
@@ -70,9 +80,16 @@ func New(dsMgr *ds.Manager, cfgMgr *cfg.Manager, active bkp.ActiveSessions) *Sch
 		interval: DefaultInterval,
 		running:  map[string]bool{},
 
-		cleanupLast: map[string]*time.Time{},
-		cleanupAway: map[string]bool{},
-		cleanupDisk: map[string]os.FileInfo{},
+		cleanupLast:     map[string]*time.Time{},
+		cleanupAway:     map[string]bool{},
+		cleanupDisk:     map[string]os.FileInfo{},
+		recoveryLast:    map[string]*time.Time{},
+		recoveryRetryAt: map[string]time.Time{},
+		recoveryUnsaved: map[string]int{},
+		recoveryOne:     make(chan struct{}, 1),
+		recoveryAway:    map[string]bool{},
+		recoveryDisk:    map[string]os.FileInfo{},
+		recoveryAlerted: map[string]bool{},
 		diskAt: func(path string) os.FileInfo {
 			fi, _ := os.Stat(filepath.Join(path, ".chunks"))
 			return fi
@@ -108,6 +125,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 func (s *Scheduler) tick(now time.Time) {
 	for _, store := range s.dsMgr.List() {
 		s.maybeCleanup(store, now)
+		s.maybeRecoveryCheck(store, now)
 		jm, err := ds.NewJobManager(store.Name)
 		if err != nil {
 			log.Printf("[scheduler] %s: load jobs failed: %v", store.Name, err)
@@ -293,11 +311,13 @@ func (s *Scheduler) runCleanup(store ds.Config) {
 // next_run when the run finishes. fn reports whether the run did anything: the
 // next run time of one that did nothing is kept in memory and not written, so
 // a skipped verify does not wake the disk the job files are on.
-func (s *Scheduler) launch(key, schedule string, fn func() bool, setNext func(next string, persist bool) error) {
+// launch starts fn unless a run with the same key is going, and reports
+// whether it started one.
+func (s *Scheduler) launch(key, schedule string, fn func() bool, setNext func(next string, persist bool) error) bool {
 	s.mu.Lock()
 	if s.running[key] {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	s.running[key] = true
 	s.mu.Unlock()
@@ -314,6 +334,7 @@ func (s *Scheduler) launch(key, schedule string, fn func() bool, setNext func(ne
 			log.Printf("[scheduler] %s: persist next_run failed: %v", key, err)
 		}
 	}()
+	return true
 }
 
 // due reports whether a job is due: never-run (empty next_run), an unparseable
@@ -406,7 +427,7 @@ func (s *Scheduler) runVerify(store ds.Config, job ds.VerifyJob) bool {
 		warnBadReverifyAge(store.Name, job.Name, job.OutdatedAfter, label)
 	}
 	t := tasks.Default.Start(store.Name, "verify", time.Now())
-	res, err := bkp.RunVerifyWithSessions(store.Path, s.repairSourceFor(store.Name), s.active, bkp.VerifyOptions{ReverifyAfter: age}, func(cur, total int, stage string) {
+	res, err := bkp.RunVerifyWithSessions(store.Path, s.repairSourceFor(store.Name), s.active, bkp.VerifyOptions{ReverifyAfter: age, Datastore: store.Name}, func(cur, total int, stage string) {
 		tasks.Default.Progress(t, cur, total, stage, time.Now())
 	})
 	tasks.Default.Finish(t, err, time.Now())

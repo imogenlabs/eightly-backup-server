@@ -8,7 +8,7 @@ Each datastore has its own encryption key, created the first time it is used and
 
 Datastores belong to the user who created them. Another user cannot see, list or read them, and a datastore that is not theirs looks the same as one that does not exist. Admins grant access under a datastore's **Permissions** tab.
 
-A datastore's page has tabs for **Summary**, **Content** (every snapshot, with restore and delete), **Prune & GC**, **Sync Jobs**, **Verify Jobs**, **Options** and **Permissions**.
+A datastore's page has tabs for **Summary**, **Readiness** (can these backups be restored?), **Content** (every snapshot, with restore and delete), **Prune & GC**, **Sync Jobs**, **Verify Jobs**, **Options** and **Permissions**.
 
 ## What can be backed up
 
@@ -49,6 +49,33 @@ Skipping what has already passed has a cost. A backup that passed is not read ag
 
 What a run has checked is kept in a small file, `.ebs-verified.json`, in the datastore's folder. It is a hint that saves work, never proof: it is ignored when the datastore's key changes, and each entry is tied to the exact contents of the backup's index file. After the server restarts, the first scheduled verify lists the backups and reads each one's index file, and reads the chunks only of backups that are new, changed or due.
 
+## Test restores and the readiness screen
+
+A backup you have never restored is a hope, not a backup. The server answers one question for each datastore: if this server died tonight, could you get everything back?
+
+It uses two kinds of check, and always says which one was done:
+
+- A **storage check** is a verify (above): every piece of a backup is present and unchanged. It proves the pieces are intact, not that they make a backup you can restore.
+- A **recovery check** puts the backup back together and compares it with what the backup recorded. Only a recovery check earns the word "verified".
+
+**The server's weekly test restore.** Once a week, for each machine in a datastore, the server runs a recovery check of that machine's newest backup. It uses the same restore code an agent runs, reads every piece, opens it, rebuilds each file and compares it with the backup's record, and reads the list of folders, links and permissions and matches it with the files. It writes nothing to disk while it does this, so it cannot fill the disk or leave anything behind. It runs gently, one backup at a time with its reads limited so backups are not slowed, and it leaves a backup that is still arriving alone. Over 50 GiB it checks a sample of files, always including the largest, and says it was a sample. Change how often it runs, or turn it off, with **Test restore** on the datastore's **Options** tab. An admin can also start one at once with **Test restore now** on the **Readiness** tab, for example after a datastore's first backup.
+
+What it does not prove: the server applies no permissions, because it runs without root and restores nothing to disk. Its result therefore reads "contents rebuilt and matched; folder and permission list read and matched", never "permissions restored". To prove that a restore puts permissions back on, run a recovery check on a machine of your own with the agent:
+
+```
+ebs-agent check -server your-server -port 8007 -datastore main -keyfile recovery-key.txt
+```
+
+It restores the newest backup into a scratch folder, compares everything, removes the folder and reports the result to the server, which shows it as "reported by <machine>". Schedule it with cron, launchd or Task Scheduler, the same way as backups (see [Test a restore](agent.md#test-a-restore-ebs-agent-check)). It refuses to start when the disk has too little room for the backup. Give it the recovery key with `-keyfile`: with the key it also proves that the backup's record was not changed on the server, and only then does a passing check make the machine ready.
+
+**The readiness screen.** Each datastore's **Readiness** tab gives one answer at the top: "Yes: every machine's backups came back in a test this week", or the first thing that is wrong. A machine counts as ready only when a recovery check passed in the last 7 days and every backup it made since then passed its storage check. Below the answer there is a row for each machine: its newest backup and size, the time and result of each kind of check, who ran the recovery check, whether it was the whole backup or a sample, the paths of anything that failed, and an estimate of how long a full restore would take, from the speed the server measured.
+
+**Your recovery key.** The same tab lets you confirm that the recovery key you saved is the right one. Paste it or pick the file: your browser proves it holds the key without ever sending it, and the screen shows "recovery key confirmed" with the date.
+
+When the server's own test restore fails or leaves something out, it sends the same kind of alert as a missed backup (see Alerts). A failure reported by `ebs-agent check` shows on the Readiness tab and makes the command exit with 1, so a script that runs it can alert too.
+
+The results are kept in a small file, `.ebs-checks.json`, in the datastore's folder: the newest 10 for each backup. A result reported by an agent is that agent's word; the server checks that it names a real backup and the machine the agent belongs to, but cannot see the agent's work. A pass counts toward "ready" only when the agent proves, with a code made from the recovery key, that it ran with the key.
+
 ## Immutable cloud copies
 
 Under **Configuration, Cloud Targets**, add an S3-compatible bucket: Amazon S3, Backblaze B2, Cloudflare R2, or your own gateway. Enter the endpoint, bucket, region, access key and secret, and an optional prefix.
@@ -71,7 +98,7 @@ A datastore on a removable disk can run its jobs automatically when the disk is 
 
 ## Alerts
 
-Under **Configuration, Notifications**, add a webhook, Gotify or email target. The server alerts when a sync or cloud job fails, and when a machine has not backed up for 24 hours: because the server receives backups rather than starting them, a missed backup is a group that stopped growing. Each alert is sent once and not repeated until the machine recovers.
+Under **Configuration, Notifications**, add a webhook, Gotify or email target. The server alerts when a sync or cloud job fails, when a test restore fails or leaves something out, and when a machine has not backed up for 24 hours: because the server receives backups rather than starting them, a missed backup is a group that stopped growing. Each alert is sent once and not repeated until the machine recovers.
 
 ## Traffic control
 

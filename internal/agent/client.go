@@ -277,6 +277,38 @@ func (c *client) GetChunk(datastore, digest string) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
+// CheckReport is the JSON payload sent to POST /api/checks/... after an agent
+// recovery check finishes.
+type CheckReport struct {
+	ManifestSHA256 string     `json:"manifest_sha256"`
+	Kind           string     `json:"kind"`
+	ClaimedAt      *time.Time `json:"claimed_at,omitempty"`
+	FilesChecked   int64      `json:"files_checked"`
+	FilesTotal     int64      `json:"files_total"`
+	Sample         bool       `json:"sample"`
+	BytesChecked   int64      `json:"bytes_checked"`
+	DurationMS     int64      `json:"duration_ms"`
+	Outcome        string     `json:"outcome"`
+	FailedPaths    []string   `json:"failed_paths,omitempty"`
+	FailedCount    int64      `json:"failed_count"`
+	LeftOffCount   int64      `json:"left_off_count"`
+	Summary        string     `json:"summary,omitempty"`
+	KeyUsed        string     `json:"key_used,omitempty"`
+	// KeyProof is chunkfmt.CheckReportProof made with the recovery key, so the
+	// server can tell the check really ran with the key.
+	KeyProof string `json:"key_proof,omitempty"`
+}
+
+// ReportCheck posts one recovery check record for a snapshot to the server.
+func (c *client) ReportCheck(datastore, typ, id, ts string, report CheckReport) error {
+	p := fmt.Sprintf("/api/checks/%s/%s/%s/%s",
+		url.PathEscape(datastore), url.PathEscape(typ), url.PathEscape(id), url.PathEscape(ts))
+	var out struct {
+		Recorded bool `json:"recorded"`
+	}
+	return c.postJSON(p, report, &out)
+}
+
 // enroll exchanges a single-use enrollment token for a per-agent API token via
 // the public /api/agents/enroll endpoint (no Authorization header needed).
 func (c *client) enroll(enrollToken, agentName string) (string, error) {

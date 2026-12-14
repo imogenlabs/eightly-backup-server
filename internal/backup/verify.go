@@ -32,11 +32,11 @@ type VerifyResult struct {
 	// SnapshotsAlreadyVerified counts backups a run left unread because they
 	// passed an earlier verify, have not changed since and are not yet due to
 	// be checked again (EBS-188).
-	SnapshotsAlreadyVerified int      `json:"snapshots_already_verified"`
+	SnapshotsAlreadyVerified int `json:"snapshots_already_verified"`
 	// SkippedWhole is set when the run found nothing changed and nothing due
 	// and so opened no file on the datastore.
-	SkippedWhole bool `json:"-"`
-	Errors                   []string `json:"errors"`
+	SkippedWhole bool     `json:"-"`
+	Errors       []string `json:"errors"`
 }
 
 // chunkChecked lets a test see every chunk verify reads.
@@ -182,9 +182,17 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 		return errors.Is(err, fs.ErrNotExist)
 	}
 
+	dsName := opts.Datastore
+	if dsName == "" {
+		dsName = filepath.Base(datastorePath)
+	}
 	// damagedInRemoved is set when a backup removed while it was being read
 	// had already shown a damaged chunk.
 	damagedInRemoved := false
+	// Storage checks are saved in batches: one history rewrite per batch, not
+	// one per backup.
+	checks := &storageCheckBatch{datastorePath: datastorePath}
+	defer checks.flush()
 	total := len(snapPaths)
 	report(0, total, "verifying snapshots")
 	for i, snapPath := range snapPaths {
@@ -239,6 +247,7 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 						vs.remove(key)
 						result.SnapshotsChecked++
 						result.Errors = append(result.Errors, problem)
+						checks.add(storageCheckRecord(dsName, key, manifestHash, 0, &VerifyResult{Errors: []string{problem}}))
 						continue
 					}
 					result.SnapshotsAlreadyVerified++
@@ -246,6 +255,7 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 				}
 			}
 		}
+		snapStart := time.Now()
 		one := &VerifyResult{}
 		verifySnapshot(snapPath, manifestData, plainStore, encStore, keyed, hmacKey, one, verifiedChunks, repair)
 		if gone(snapPath) {
@@ -277,6 +287,7 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 		} else {
 			vs.remove(key)
 		}
+		checks.add(storageCheckRecord(dsName, key, manifestHash, time.Since(snapStart), one))
 	}
 	report(total, total, "verifying snapshots")
 
@@ -451,6 +462,78 @@ func tryRepair(cs *ChunkStore, digest string, encrypted bool, repair RepairSourc
 		return false
 	}
 	return checkChunk(cs, digest, encrypted) == nil
+}
+
+// storageCheckRecord builds the storage CheckRecord for a backup verify just
+// finished checking (passed or failed). Saving it is left to storageCheckBatch,
+// whose errors are logged, never fatal, so bookkeeping never fails a verify.
+func storageCheckRecord(dsName, key, manifestHash string, dur time.Duration, one *VerifyResult) *CheckRecord {
+	parts := strings.Split(key, "/")
+	if len(parts) != 3 {
+		return nil
+	}
+	outcome := CheckOutcomeAllCameBack
+	var summary string
+	if len(one.Errors) > 0 {
+		outcome = CheckOutcomeFailed
+		switch {
+		case one.ChunksMissing > 0 || one.ChunksCorrupt > 0:
+			summary = fmt.Sprintf("storage check failed: %d missing, %d corrupt chunk(s)", one.ChunksMissing, one.ChunksCorrupt)
+		default:
+			summary = fmt.Sprintf("storage check failed: %d error(s)", len(one.Errors))
+		}
+	} else if one.ChunksRepaired > 0 {
+		summary = fmt.Sprintf("all %d chunk(s) present and intact (%d repaired)", one.ChunksVerified, one.ChunksRepaired)
+	} else {
+		summary = fmt.Sprintf("all %d chunk(s) present and intact", one.ChunksVerified)
+	}
+	ms := dur.Milliseconds()
+	if ms < 0 {
+		ms = 0
+	}
+	return &CheckRecord{
+		Datastore:      dsName,
+		BackupType:     parts[0],
+		BackupID:       parts[1],
+		BackupTime:     parts[2],
+		ManifestSHA256: manifestHash,
+		Kind:           CheckKindStorage,
+		Reporter:       "server",
+		DurationMS:     ms,
+		Outcome:        outcome,
+		FailedCount:    int64(len(one.Errors)),
+		Summary:        summary,
+	}
+}
+
+// storageCheckBatch collects verify's storage checks and saves them together.
+type storageCheckBatch struct {
+	datastorePath string
+	recs          []CheckRecord
+}
+
+const storageCheckBatchSize = 500
+
+func (b *storageCheckBatch) add(rec *CheckRecord) {
+	if rec == nil {
+		return
+	}
+	rec.ReceivedAt = checksNow().UTC() // when this backup's check finished
+	b.recs = append(b.recs, *rec)
+	// A failure is saved at once, so readiness sees it while verify goes on.
+	if rec.Outcome != CheckOutcomeAllCameBack || len(b.recs) >= storageCheckBatchSize {
+		b.flush()
+	}
+}
+
+func (b *storageCheckBatch) flush() {
+	if len(b.recs) == 0 {
+		return
+	}
+	if err := RecordChecks(b.datastorePath, b.recs); err != nil {
+		log.Printf("[verify] could not record storage checks: %v", err)
+	}
+	b.recs = nil
 }
 
 // newestFileMtime is the newest modification time of the files in dir, or the

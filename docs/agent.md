@@ -2,13 +2,14 @@
 
 `ebs-agent` runs on the machine you want to back up. It cuts files into chunks, asks the server which chunks it is missing, sends only those, and later brings files back. It works on Linux, macOS and Windows. [Install it](installation.md#the-agent) first.
 
-Three commands do the work:
+Four commands do the work:
 
 | Command | What it does |
 |:--|:--|
 | `ebs-agent enroll` | Trades a one-time enrollment token for a long-lived token for this machine |
 | `ebs-agent backup` | Backs up files and Docker volumes |
 | `ebs-agent restore` | Brings a backup back |
+| `ebs-agent check` | Runs a real test restore into a temporary folder, verifies every file, and reports the result to the server |
 | `ebs-agent version` | Prints the version |
 
 ## Connect a machine
@@ -173,6 +174,101 @@ A restore never writes or changes anything outside `-dest`, even if a backup wer
 | `-ignore-permissions` | Do not put back permissions |
 
 If the access list of a file cannot be set (a file system without them, such as some network shares), the restore stops at that file and names `-ignore-acls`.
+
+## Test a restore (`ebs-agent check`)
+
+```bash
+EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent check -server your-server -port 8007 \
+  -datastore main -id "$(hostname)" -keyfile recovery-key.txt
+```
+
+`ebs-agent check` tests that your backup really restores on this machine:
+
+1. It sizes the backup from its verified file indexes and refuses to start if the scratch disk has less free space than the backup size plus 10%, plus 4 KiB for each file and folder.
+2. It runs a real restore into a fresh temporary folder (under the system temp directory, or inside `-scratch`), applying permissions and metadata just as `ebs-agent restore` does.
+3. It hashes every restored file on disk against the backup's record and confirms every file, folder, and link in the metadata list exists with the recorded type.
+4. It removes the scratch folder afterwards, including after a partial failure, unless you pass `-keep`. It removes the folder before it reports the result. If the folder cannot be removed, the check fails and names the folder so you can delete it.
+5. It sends a recovery check report to the server so the dashboard shows the backup as verified by a real restore.
+
+`-pre` and `-post` hooks are not part of `check`.
+
+### Flags
+
+`ebs-agent check` takes the same connection and metadata flags as `restore` (`-server`, `-port`, `-token`, `-fingerprint`, `-datastore`, `-id`, `-keyfile`, `-ignore-acls`, `-ignore-xattrs`, `-ignore-ownership`, `-ignore-permissions`), plus:
+
+| Flag | Meaning |
+|:--|:--|
+| `-time` | Snapshot timestamp to check. Defaults to the newest backup for `-id` |
+| `-scratch` | Folder to create the temporary restore folder inside. Defaults to the system temp directory |
+| `-keep` | Keep the temporary restore folder after the check finishes so you can inspect it |
+
+### Exit codes
+
+`ebs-agent check` uses the same exit codes as `restore`:
+
+| Exit code | Last line starts with | Meaning |
+|:--|:--|:--|
+| 0 | `OK:` | Every file came back, matched the backup's record, and the server recorded the check. |
+| 3 | `PARTIAL:` | Every file came back and matched, but some permissions or details were left off, or the report could not be sent to the server. |
+| 1 | `FAILED:` or `check failed:` | The check failed (for example a missing or damaged piece, a file mismatch, not enough free space on the scratch disk, or a scratch folder that could not be removed). |
+| 2 | (usage) | The command line could not be used. |
+
+### Scheduling regular recovery checks
+
+Run `ebs-agent check` on a schedule (for example once a week) from the machine that owns the backup.
+
+**Linux (cron)** — add a weekly entry to root's crontab (`crontab -e`):
+
+```cron
+0 4 * * 0 EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" /usr/local/bin/ebs-agent check -server your-server -port 8007 -datastore main -id "$(hostname)" -keyfile /etc/ebs-recovery.key >> /var/log/ebs-check.log 2>&1
+```
+
+**macOS (launchd)** — save a plist at `/Library/LaunchDaemons/com.eightly.ebs-check.plist` and load it with `sudo launchctl load -w /Library/LaunchDaemons/com.eightly.ebs-check.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.eightly.ebs-check</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" /usr/local/bin/ebs-agent check -server your-server -port 8007 -datastore main -id "$(hostname)" -keyfile /etc/ebs-recovery.key</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Weekday</key>
+    <integer>0</integer>
+    <key>Hour</key>
+    <integer>4</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/var/log/ebs-check.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/ebs-check.log</string>
+</dict>
+</plist>
+```
+
+**Windows (Task Scheduler)** — create a weekly PowerShell script `C:\ProgramData\ebs-agent\check.ps1`:
+
+```powershell
+$env:EBS_AGENT_TOKEN = (Get-Content C:\ProgramData\ebs-agent\token -Raw).Trim()
+& "C:\Program Files\ebs-agent\ebs-agent.exe" check -server your-server -port 8007 -datastore main -keyfile C:\ProgramData\ebs-agent\recovery.key
+```
+
+Then register a weekly scheduled task from an elevated PowerShell prompt:
+
+```powershell
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\ebs-agent\check.ps1"
+$trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At 4am
+Register-ScheduledTask -TaskName "EightlyBackupCheck" -Action $action -Trigger $trigger -User "SYSTEM" -RunLevel Highest
+```
 
 ## How the agent trusts the server
 

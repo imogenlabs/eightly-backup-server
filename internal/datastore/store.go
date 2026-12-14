@@ -47,6 +47,9 @@ type Config struct {
 	// collection pass runs: one of Schedules. Empty means daily, for datastores
 	// created before the option existed too (EBS-189).
 	CleanupSchedule string `json:"cleanup_schedule,omitempty"`
+	// RecoveryCheck is how often the built-in recovery check pass runs: one of
+	// Schedules or "off". Empty means "weekly" (EBS-240).
+	RecoveryCheck string `json:"recovery_check,omitempty"`
 	// Inventoried is set once the server has written this datastore's list of
 	// backups (<path>/.ebs-inventory.json). The list can itself be on an array
 	// disk that is absent, so that it exists is kept here too (EBS-220).
@@ -56,6 +59,17 @@ type Config struct {
 // DefaultCleanupSchedule is what an unset CleanupSchedule means.
 const DefaultCleanupSchedule = "daily"
 
+// DefaultRecoveryCheck is what an unset RecoveryCheck means.
+const (
+	DefaultRecoveryCheck = "weekly"
+	RecoveryCheckOff     = "off"
+)
+
+// ValidRecoveryCheck reports whether s is "off" or one of Schedules.
+func ValidRecoveryCheck(s string) bool {
+	return s == RecoveryCheckOff || ValidSchedule(s)
+}
+
 // EffectiveCleanupSchedule is the cleanup cadence in force, with the default
 // filled in.
 func (c Config) EffectiveCleanupSchedule() string {
@@ -63,6 +77,15 @@ func (c Config) EffectiveCleanupSchedule() string {
 		return DefaultCleanupSchedule
 	}
 	return c.CleanupSchedule
+}
+
+// EffectiveRecoveryCheck is the recovery check cadence in force, with the
+// default ("weekly") filled in.
+func (c Config) EffectiveRecoveryCheck() string {
+	if c.RecoveryCheck == "" {
+		return DefaultRecoveryCheck
+	}
+	return c.RecoveryCheck
 }
 
 type Manager struct {
@@ -199,9 +222,12 @@ func (m *Manager) Create(name, path, comment, owner string) (*Config, error) {
 // Prefer this over chaining UpdateComment + SetRemovable, which takes the lock
 // and writes the file twice — if the second write fails, the first is already
 // committed and the datastore is left half-updated.
-func (m *Manager) UpdateOptions(name string, comment *string, removable *bool, cleanupSchedule *string) (*Config, error) {
+func (m *Manager) UpdateOptions(name string, comment *string, removable *bool, cleanupSchedule *string, recoveryCheck *string) (*Config, error) {
 	if cleanupSchedule != nil && !ValidSchedule(*cleanupSchedule) {
 		return nil, fmt.Errorf("invalid cleanup schedule %q: must be one of %s", *cleanupSchedule, strings.Join(Schedules, ", "))
+	}
+	if recoveryCheck != nil && !ValidRecoveryCheck(*recoveryCheck) {
+		return nil, fmt.Errorf("invalid recovery check schedule %q: must be %s or one of %s", *recoveryCheck, RecoveryCheckOff, strings.Join(Schedules, ", "))
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -218,6 +244,9 @@ func (m *Manager) UpdateOptions(name string, comment *string, removable *bool, c
 		}
 		if cleanupSchedule != nil {
 			m.stores[i].CleanupSchedule = *cleanupSchedule
+		}
+		if recoveryCheck != nil {
+			m.stores[i].RecoveryCheck = *recoveryCheck
 		}
 		if err := m.save(); err != nil {
 			m.stores[i] = old // don't leave memory disagreeing with disk

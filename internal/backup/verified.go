@@ -47,6 +47,9 @@ type VerifyOptions struct {
 	ReverifyAfter time.Duration
 	// Full reads every chunk of every backup, whatever was verified before.
 	Full bool
+	// Datastore is the datastore name stamped on recorded storage checks.
+	// Optional; defaults to the base name of the datastore path when empty.
+	Datastore string
 }
 
 type verifiedRecord struct {

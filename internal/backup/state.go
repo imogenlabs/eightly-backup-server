@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -57,6 +60,16 @@ type State struct {
 	// GCPaused is set while cleanup refuses to delete because backups have
 	// gone that the server did not remove (EBS-220).
 	GCPaused *GCPause `json:"gc_paused,omitempty"`
+	// RecoveryKeyConfirmedAt is when the owner last confirmed their saved
+	// recovery key matches this datastore's key without sending the key to the
+	// server (EBS-240).
+	RecoveryKeyConfirmedAt *time.Time `json:"recovery_key_confirmed_at,omitempty"`
+	// LastRecoveryCheck is when the built-in recovery check pass last finished.
+	LastRecoveryCheck *time.Time `json:"last_recovery_check,omitempty"`
+	// RecoveryAlerts remembers which backup+outcome alerts have already been
+	// sent (keyed "type/id/time|outcome") so a repeat check or server restart
+	// never alerts twice for the same backup and outcome (EBS-240).
+	RecoveryAlerts map[string]bool `json:"recovery_alerts,omitempty"`
 }
 
 // LoadState reads the state; a datastore that has never been cleaned returns an
@@ -80,7 +93,20 @@ func updateState(datastorePath string, fn func(*State)) error {
 	defer stateMu.Unlock()
 	st, err := loadStateLocked(datastorePath)
 	if err != nil {
-		// An unreadable record is replaced rather than blocking the new fact.
+		var syn *json.SyntaxError
+		var typ *json.UnmarshalTypeError
+		if !errors.As(err, &syn) && !errors.As(err, &typ) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			// A disk or permission error: leave the file alone and say so.
+			return fmt.Errorf("read %s: %w", stateFile, err)
+		}
+		// A damaged record is replaced rather than blocking the new fact, but
+		// a copy of it is kept first so nothing in it is lost.
+		path := filepath.Join(datastorePath, stateFile)
+		keep := path + ".damaged-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+		if rerr := os.Rename(path, keep); rerr != nil {
+			return fmt.Errorf("keep damaged %s: %w", stateFile, rerr)
+		}
+		log.Printf("[state] %s is damaged (%v); kept it as %s", stateFile, err, filepath.Base(keep))
 		st = &State{}
 	}
 	fn(st)
@@ -92,6 +118,56 @@ func recordGC(datastorePath string, res *GCResult, at time.Time) error {
 		st.LastGCTime = &at
 		st.LastGC = res
 		st.GCPaused = nil
+	})
+}
+
+// RecordRecoveryKeyConfirmed stores when the owner last proved possession of
+// this datastore's recovery key. Like check bookkeeping, it does not bump the
+// datastore change counter.
+func RecordRecoveryKeyConfirmed(datastorePath string, at time.Time) error {
+	utc := at.UTC()
+	return updateState(datastorePath, func(st *State) {
+		st.RecoveryKeyConfirmedAt = &utc
+	})
+}
+
+// RecordRecoveryCheckRun persists when the built-in recovery check pass last
+// finished, without calling MarkChanged so idle cleanup skips stay intact.
+func RecordRecoveryCheckRun(datastorePath string, at time.Time) error {
+	t := at.UTC()
+	return updateState(datastorePath, func(st *State) {
+		st.LastRecoveryCheck = &t
+	})
+}
+
+// RecoveryAlertSent reports whether an alert for backup+outcome was already
+// persisted in the datastore's state file.
+func RecoveryAlertSent(datastorePath, alertKey string) bool {
+	st, err := LoadState(datastorePath)
+	if err != nil || st == nil {
+		return false
+	}
+	return st.RecoveryAlerts[alertKey]
+}
+
+// RecordRecoveryAlert marks backup+outcome as alerted in the datastore's state
+// file and drops entries for backups that no longer exist on disk.
+func RecordRecoveryAlert(datastorePath, alertKey string) error {
+	return updateState(datastorePath, func(st *State) {
+		if st.RecoveryAlerts == nil {
+			st.RecoveryAlerts = map[string]bool{}
+		}
+		for k := range st.RecoveryAlerts {
+			snap, _, ok := strings.Cut(k, "|")
+			if !ok || !validRecordKey(snap) {
+				delete(st.RecoveryAlerts, k)
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(datastorePath, filepath.FromSlash(snap))); errors.Is(err, os.ErrNotExist) {
+				delete(st.RecoveryAlerts, k)
+			}
+		}
+		st.RecoveryAlerts[alertKey] = true
 	})
 }
 

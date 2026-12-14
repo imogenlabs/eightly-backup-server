@@ -74,9 +74,9 @@ func TestVerifyAPIToken_MalformedExpiryFailsClosed(t *testing.T) {
 
 	badExpiries := []string{
 		"not-a-timestamp",
-		"99999999999",                  // bare epoch, not RFC3339
-		"2026-13-45T99:99:99Z",         // out-of-range fields
-		"2026-06-05",                   // date only, no time/zone
+		"99999999999",                   // bare epoch, not RFC3339
+		"2026-13-45T99:99:99Z",          // out-of-range fields
+		"2026-06-05",                    // date only, no time/zone
 		"Thu, 05 Jun 2026 12:00:00 GMT", // RFC1123, wrong format
 		"garbage",
 	}
@@ -88,5 +88,22 @@ func TestVerifyAPIToken_MalformedExpiryFailsClosed(t *testing.T) {
 		if _, _, ok := m.VerifyAPIToken(pt, now); ok {
 			t.Errorf("token with unparseable expiry %q must be rejected (fail closed), but it verified", bad)
 		}
+	}
+}
+
+func TestVerifyAPITokenInfo(t *testing.T) {
+	pt, hash, _ := GenerateAPIToken()
+	now := time.Date(2026, 6, 5, 12, 0, 0, 0, time.UTC)
+
+	m := &Manager{APITokens: tokenStore(
+		APIToken{Name: "agent-laptop", UserID: "u1", Role: "user", SecretHash: hash, Enabled: true},
+	)}
+
+	uid, role, name, ok := m.VerifyAPITokenInfo(pt, now)
+	if !ok || uid != "u1" || role != "user" || name != "agent-laptop" {
+		t.Fatalf("VerifyAPITokenInfo = (%q, %q, %q, %v), want (u1, user, agent-laptop, true)", uid, role, name, ok)
+	}
+	if _, _, _, ok := m.VerifyAPITokenInfo("ebs_wrong", now); ok {
+		t.Fatal("unknown token must fail")
 	}
 }

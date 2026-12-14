@@ -58,11 +58,13 @@ func TestMiddleware_NonAdminDeniedOnAdminRoutes(t *testing.T) {
 		{http.MethodPost, "/api/agents/enroll-tokens"},
 		{http.MethodPost, "/api/config/certificates"},
 		{http.MethodPost, "/api/config/remotes"},
-		{http.MethodPost, "/api/datastores"},        // create
-		{http.MethodDelete, "/api/datastores/foo"},  // delete
-		{http.MethodPost, "/api/datastores/foo/gc"}, // maintenance
-		{http.MethodPost, "/api/node/notes"},        // node write
-		{http.MethodPost, "/api/users"},             // user mgmt
+		{http.MethodPost, "/api/datastores"},                            // create
+		{http.MethodDelete, "/api/datastores/foo"},                      // delete
+		{http.MethodPost, "/api/datastores/foo/gc"},                     // maintenance
+		{http.MethodPost, "/api/datastores/foo/recovery-key/challenge"}, // recovery key challenge
+		{http.MethodPost, "/api/datastores/foo/recovery-key/confirm"},   // recovery key confirm
+		{http.MethodPost, "/api/node/notes"},                            // node write
+		{http.MethodPost, "/api/users"},                                 // user mgmt
 	}
 	for _, rt := range adminRoutes {
 		req := httptest.NewRequest(rt.method, rt.path, nil)
@@ -225,5 +227,76 @@ func TestRequiredAccess_Table(t *testing.T) {
 		if got != c.want || matched != c.matched {
 			t.Errorf("requiredAccess(%s,%s)=(%d,%v) want (%d,%v)", c.method, c.path, got, matched, c.want, c.matched)
 		}
+	}
+}
+
+func TestRequiredAccess_ChecksRoutes(t *testing.T) {
+	cases := []struct {
+		method, path string
+		want         access
+		matched      bool
+	}{
+		{http.MethodGet, "/api/checks/mystore", accessUser, true},
+		{http.MethodPost, "/api/checks/mystore/host/box1/2026-04-01T00:00:00Z", accessUser, true},
+		{http.MethodDelete, "/api/checks/mystore", accessUnknown, false},
+		{http.MethodPut, "/api/checks/mystore", accessUnknown, false},
+		{http.MethodGet, "/api/readiness/mystore", accessUser, true},
+		{http.MethodPost, "/api/readiness/mystore", accessUnknown, false},
+		{http.MethodDelete, "/api/readiness/mystore", accessUnknown, false},
+		{http.MethodPut, "/api/readiness/mystore", accessUnknown, false},
+		{http.MethodPost, "/api/datastores/mystore/recovery-key/challenge", accessAdmin, true},
+		{http.MethodPost, "/api/datastores/mystore/recovery-key/confirm", accessAdmin, true},
+	}
+	for _, c := range cases {
+		got, matched := requiredAccess(c.method, c.path)
+		if got != c.want || matched != c.matched {
+			t.Errorf("requiredAccess(%s,%s)=(%d,%v) want (%d,%v)", c.method, c.path, got, matched, c.want, c.matched)
+		}
+	}
+}
+
+func TestMiddleware_TokenNameContext(t *testing.T) {
+	svc := tempService(t)
+	user, _ := svc.Store.Create("bob", "", "user", "secret123", false)
+	cookie := cookieFor(t, svc, user.ID)
+
+	svc.TokenInfoVerifier = func(bearer string) (string, string, string, bool) {
+		if bearer == "agent-tok" {
+			return user.ID, "user", "agent-laptop", true
+		}
+		return "", "", "", false
+	}
+
+	var gotTokenName string
+	handler := svc.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTokenName = CurrentTokenName(r)
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Bearer token populates CurrentTokenName.
+	req := httptest.NewRequest(http.MethodPost, "/api/checks/s/host/laptop/ts", nil)
+	req.Header.Set("Authorization", "Bearer agent-tok")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bearer request: expected 200, got %d", rec.Code)
+	}
+	if gotTokenName != "agent-laptop" {
+		t.Fatalf("CurrentTokenName = %q, want %q", gotTokenName, "agent-laptop")
+	}
+
+	// Browser cookie session leaves CurrentTokenName empty, even if an
+	// Authorization header is also attached.
+	gotTokenName = "sentinel"
+	req2 := httptest.NewRequest(http.MethodGet, "/api/checks/s", nil)
+	req2.AddCookie(cookie)
+	req2.Header.Set("Authorization", "Bearer agent-tok")
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("cookie request: expected 200, got %d", rec2.Code)
+	}
+	if gotTokenName != "" {
+		t.Fatalf("cookie session CurrentTokenName = %q, want empty", gotTokenName)
 	}
 }
