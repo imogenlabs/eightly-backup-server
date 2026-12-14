@@ -189,6 +189,10 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 	// damagedInRemoved is set when a backup removed while it was being read
 	// had already shown a damaged chunk.
 	damagedInRemoved := false
+	// Storage checks are saved in batches: one history rewrite per batch, not
+	// one per backup.
+	checks := &storageCheckBatch{datastorePath: datastorePath}
+	defer checks.flush()
 	total := len(snapPaths)
 	report(0, total, "verifying snapshots")
 	for i, snapPath := range snapPaths {
@@ -243,7 +247,7 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 						vs.remove(key)
 						result.SnapshotsChecked++
 						result.Errors = append(result.Errors, problem)
-						recordStorageCheck(datastorePath, dsName, key, manifestHash, 0, &VerifyResult{Errors: []string{problem}})
+						checks.add(storageCheckRecord(dsName, key, manifestHash, 0, &VerifyResult{Errors: []string{problem}}))
 						continue
 					}
 					result.SnapshotsAlreadyVerified++
@@ -283,7 +287,7 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 		} else {
 			vs.remove(key)
 		}
-		recordStorageCheck(datastorePath, dsName, key, manifestHash, time.Since(snapStart), one)
+		checks.add(storageCheckRecord(dsName, key, manifestHash, time.Since(snapStart), one))
 	}
 	report(total, total, "verifying snapshots")
 
@@ -460,13 +464,13 @@ func tryRepair(cs *ChunkStore, digest string, encrypted bool, repair RepairSourc
 	return checkChunk(cs, digest, encrypted) == nil
 }
 
-// recordStorageCheck writes one storage CheckRecord for a backup verify just
-// finished checking (passed or failed). Errors are logged, never fatal, so
-// check bookkeeping never blocks or fails a verify pass.
-func recordStorageCheck(datastorePath, dsName, key, manifestHash string, dur time.Duration, one *VerifyResult) {
+// storageCheckRecord builds the storage CheckRecord for a backup verify just
+// finished checking (passed or failed). Saving it is left to storageCheckBatch,
+// whose errors are logged, never fatal, so bookkeeping never fails a verify.
+func storageCheckRecord(dsName, key, manifestHash string, dur time.Duration, one *VerifyResult) *CheckRecord {
 	parts := strings.Split(key, "/")
 	if len(parts) != 3 {
-		return
+		return nil
 	}
 	outcome := CheckOutcomeAllCameBack
 	var summary string
@@ -487,7 +491,7 @@ func recordStorageCheck(datastorePath, dsName, key, manifestHash string, dur tim
 	if ms < 0 {
 		ms = 0
 	}
-	rec := CheckRecord{
+	return &CheckRecord{
 		Datastore:      dsName,
 		BackupType:     parts[0],
 		BackupID:       parts[1],
@@ -500,9 +504,36 @@ func recordStorageCheck(datastorePath, dsName, key, manifestHash string, dur tim
 		FailedCount:    int64(len(one.Errors)),
 		Summary:        summary,
 	}
-	if err := RecordCheck(datastorePath, rec); err != nil {
-		log.Printf("[verify] could not record storage check for %s: %v", key, err)
+}
+
+// storageCheckBatch collects verify's storage checks and saves them together.
+type storageCheckBatch struct {
+	datastorePath string
+	recs          []CheckRecord
+}
+
+const storageCheckBatchSize = 500
+
+func (b *storageCheckBatch) add(rec *CheckRecord) {
+	if rec == nil {
+		return
 	}
+	rec.ReceivedAt = checksNow().UTC() // when this backup's check finished
+	b.recs = append(b.recs, *rec)
+	// A failure is saved at once, so readiness sees it while verify goes on.
+	if rec.Outcome != CheckOutcomeAllCameBack || len(b.recs) >= storageCheckBatchSize {
+		b.flush()
+	}
+}
+
+func (b *storageCheckBatch) flush() {
+	if len(b.recs) == 0 {
+		return
+	}
+	if err := RecordChecks(b.datastorePath, b.recs); err != nil {
+		log.Printf("[verify] could not record storage checks: %v", err)
+	}
+	b.recs = nil
 }
 
 // newestFileMtime is the newest modification time of the files in dir, or the

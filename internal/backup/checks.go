@@ -179,6 +179,37 @@ func truncateUTF8(s string, maxBytes int) string {
 // server clock. Keeps at most 10 newest records per backup and drops records for
 // backups that no longer exist on disk.
 func RecordCheck(storeRoot string, rec CheckRecord) error {
+	if err := prepareCheck(storeRoot, &rec); err != nil {
+		return err
+	}
+	return applyChecks(storeRoot, []CheckRecord{rec})
+}
+
+// RecordChecks saves several check records with one read and one write of the
+// history, which a full verify of many backups needs. Records that fail
+// validation are left out and their errors returned; the rest are saved.
+func RecordChecks(storeRoot string, recs []CheckRecord) error {
+	var errs []error
+	ok := make([]CheckRecord, 0, len(recs))
+	for i := range recs {
+		rec := recs[i]
+		if err := prepareCheck(storeRoot, &rec); err != nil {
+			errs = append(errs, fmt.Errorf("%s/%s/%s: %w", rec.BackupType, rec.BackupID, rec.BackupTime, err))
+			continue
+		}
+		ok = append(ok, rec)
+	}
+	if len(ok) > 0 {
+		if err := applyChecks(storeRoot, ok); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// prepareCheck validates rec against the backup it names and fills in the
+// fields the server decides.
+func prepareCheck(storeRoot string, rec *CheckRecord) error {
 	if !ValidCheckKind(rec.Kind) {
 		return fmt.Errorf("%w: unknown check kind %q", ErrInvalidCheck, rec.Kind)
 	}
@@ -224,7 +255,14 @@ func RecordCheck(storeRoot string, rec CheckRecord) error {
 
 	m, err := chunkfmt.ParseManifest(manifestData)
 	if err != nil {
-		return fmt.Errorf("%w: backup manifest cannot be parsed", ErrInvalidCheck)
+		// The server's own failure of a backup whose manifest is damaged is
+		// kept, without paths, so the history shows it. Nothing else is.
+		if rec.Reporter == "server" && rec.Outcome == CheckOutcomeFailed {
+			rec.FailedPaths = nil
+			m = &chunkfmt.Manifest{}
+		} else {
+			return fmt.Errorf("%w: backup manifest cannot be parsed", ErrInvalidCheck)
+		}
 	}
 	if m.PathFormat == pathFormatSealed && len(rec.FailedPaths) > 0 {
 		return fmt.Errorf("%w: failed_paths not allowed on sealed backups", ErrInvalidCheck)
@@ -243,12 +281,19 @@ func RecordCheck(storeRoot string, rec CheckRecord) error {
 		}
 	}
 
-	rec.ReceivedAt = checksNow().UTC()
+	// The server's own checks may carry the time they finished (a batched
+	// verify saves them later); everyone else gets the time of receipt.
+	if rec.Reporter != "server" || rec.ReceivedAt.IsZero() {
+		rec.ReceivedAt = checksNow()
+	}
+	rec.ReceivedAt = rec.ReceivedAt.UTC()
 	rec.FailedPaths = capFailedPaths(rec.FailedPaths)
 	rec.Summary = sanitizeSummary(rec.Summary)
+	return nil
+}
 
-	key := rec.BackupType + "/" + rec.BackupID + "/" + rec.BackupTime
-
+// applyChecks adds prepared records to the history in one read and one write.
+func applyChecks(storeRoot string, recs []CheckRecord) error {
 	defer lockChecks(storeRoot)()
 
 	fd, damaged, err := loadChecksFile(storeRoot)
@@ -262,17 +307,27 @@ func RecordCheck(storeRoot string, rec CheckRecord) error {
 	}
 	pruneGoneChecks(storeRoot, fd.Records)
 
-	list := append([]CheckRecord{rec}, fd.Records[key]...)
-	sortChecksNewestFirst(list)
-	if len(list) > maxChecksPerBackup {
-		list = list[:maxChecksPerBackup]
+	for _, rec := range recs {
+		key := rec.BackupType + "/" + rec.BackupID + "/" + rec.BackupTime
+		list := append([]CheckRecord{rec}, fd.Records[key]...)
+		sortChecksNewestFirst(list)
+		if len(list) > maxChecksPerBackup {
+			list = list[:maxChecksPerBackup]
+		}
+		fd.Records[key] = list
 	}
-	fd.Records[key] = list
 
 	// Like verified.go, writing check bookkeeping does not call MarkChanged so
 	// idle cleanup skips stay intact.
-	return writeJSON(filepath.Join(storeRoot, checksFile), fd)
+	err = writeJSON(filepath.Join(storeRoot, checksFile), fd)
+	if afterChecksWrite != nil {
+		afterChecksWrite()
+	}
+	return err
 }
+
+// afterChecksWrite lets a test count how often the history is rewritten.
+var afterChecksWrite func()
 
 // ListChecks returns all check records for the given backup group (type/id) in
 // storeRoot, ordered newest first.

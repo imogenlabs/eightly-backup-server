@@ -57,6 +57,7 @@ type Scheduler struct {
 	// cleanupDisk so an idle datastore is never opened when nothing is due.
 	recoveryLast    map[string]*time.Time
 	recoveryRetryAt map[string]time.Time // after a run that found nothing to check
+	recoveryUnsaved map[string]int       // runs in a row whose results could not be saved
 	recoveryOne     chan struct{}        // one test restore at a time, server-wide
 	recoveryAway    map[string]bool
 	recoveryDisk    map[string]os.FileInfo
@@ -84,6 +85,7 @@ func New(dsMgr *ds.Manager, cfgMgr *cfg.Manager, active bkp.ActiveSessions) *Sch
 		cleanupDisk:     map[string]os.FileInfo{},
 		recoveryLast:    map[string]*time.Time{},
 		recoveryRetryAt: map[string]time.Time{},
+		recoveryUnsaved: map[string]int{},
 		recoveryOne:     make(chan struct{}, 1),
 		recoveryAway:    map[string]bool{},
 		recoveryDisk:    map[string]os.FileInfo{},

@@ -48,6 +48,9 @@ func (s *Scheduler) RunRecoveryCheckNow(store ds.Config) bool {
 	return s.launch(store.Name+":recovery-check", "", func() bool { s.runRecoveryCheck(store); return true }, func(string, bool) error { return nil })
 }
 
+// recordCheck saves one result; a test swaps it to make a save fail.
+var recordCheck = bkp.RecordCheck
+
 // afterRecoveryTargetChecked lets a test act between checking a backup and
 // recording the result, the moment a cleanup could remove that backup.
 var afterRecoveryTargetChecked func(snapDir string)
@@ -150,7 +153,7 @@ func (s *Scheduler) runRecoveryCheck(store ds.Config) {
 	}
 
 	src := bkp.NewDryRunSource(store.Path)
-	var checked, failed, couldNot int
+	var checked, failed, couldNot, unsaved int
 
 	tasks.Default.Progress(t, 0, total, "starting recovery check", time.Now())
 	for i, tgt := range targets {
@@ -168,18 +171,26 @@ func (s *Scheduler) runRecoveryCheck(store ds.Config) {
 		if rec.Outcome == bkp.CheckOutcomeFailed || rec.Outcome == bkp.CheckOutcomeLeftOff {
 			// A backup that cleanup removed while it was being checked is gone,
 			// not damaged: no failure, no alert.
-			if _, err := os.Stat(filepath.Join(tgt.snapDir, "index.json")); errors.Is(err, fs.ErrNotExist) {
+			if _, err := os.Stat(tgt.snapDir); errors.Is(err, fs.ErrNotExist) {
 				log.Printf("[scheduler] %s: %s/%s/%s was removed during its test restore; not counted",
 					store.Name, tgt.backupType, tgt.backupID, tgt.backupTime)
 				continue
 			}
 		}
-		if err := bkp.RecordCheck(store.Path, rec); err != nil {
-			if errors.Is(err, bkp.ErrBackupNotFound) {
+		if err := recordCheck(store.Path, rec); err != nil {
+			if _, serr := os.Stat(tgt.snapDir); errors.Is(err, bkp.ErrBackupNotFound) && errors.Is(serr, fs.ErrNotExist) {
 				// Removed by cleanup while it was being checked: gone, not damaged.
 				log.Printf("[scheduler] %s: %s/%s/%s was removed during its test restore; not counted",
 					store.Name, tgt.backupType, tgt.backupID, tgt.backupTime)
 				continue
+			}
+			if errors.Is(err, bkp.ErrBackupNotFound) {
+				// The folder is still there but its index.json is gone: the
+				// backup cannot be restored any more, whatever its files showed.
+				rec.Outcome = bkp.CheckOutcomeFailed
+				rec.FailedCount = 1
+				rec.FailedPaths = nil
+				rec.Summary = "the backup's index.json disappeared; it cannot be restored"
 			}
 			// A result that could not be saved does not count as this week's
 			// test restore, so the run is retried soon. A failure still alerts.
@@ -188,6 +199,7 @@ func (s *Scheduler) runRecoveryCheck(store ds.Config) {
 			if rec.Outcome == bkp.CheckOutcomeFailed || rec.Outcome == bkp.CheckOutcomeLeftOff {
 				s.alertRecoveryCheck(store, rec)
 			}
+			unsaved++
 			continue
 		}
 		checked++
@@ -202,17 +214,31 @@ func (s *Scheduler) runRecoveryCheck(store ds.Config) {
 		}
 	}
 
-	if checked == 0 {
-		// Nothing to check yet (a new datastore, or every backup still arriving).
-		// Do not count this as the week's test restore, so the first backup is
-		// checked within recoveryCheckEmptyRetry instead of a week later.
+	if checked == 0 || unsaved > 0 {
+		// Nothing to check yet (a new datastore, or every backup still
+		// arriving), or a result could not be saved. Do not count this as the
+		// week's test restore: try again within recoveryCheckEmptyRetry.
+		// When results keep failing to save, back off: 15 minutes, then 30,
+		// 60 and so on up to a day, counted from the end of this run.
+		key := cleanupKey(store)
 		s.mu.Lock()
-		s.recoveryRetryAt[cleanupKey(store)] = started.Add(recoveryCheckEmptyRetry)
-		delete(s.recoveryLast, cleanupKey(store))
+		gap := recoveryCheckEmptyRetry
+		if unsaved > 0 {
+			s.recoveryUnsaved[key]++
+			for i := 1; i < s.recoveryUnsaved[key] && gap < 24*time.Hour; i++ {
+				gap *= 2
+			}
+			if gap > 24*time.Hour {
+				gap = 24 * time.Hour
+			}
+		}
+		s.recoveryRetryAt[key] = time.Now().Add(gap)
+		delete(s.recoveryLast, key)
 		s.mu.Unlock()
 	} else {
 		s.mu.Lock()
 		delete(s.recoveryRetryAt, cleanupKey(store))
+		delete(s.recoveryUnsaved, cleanupKey(store))
 		s.mu.Unlock()
 		if err := bkp.RecordRecoveryCheckRun(store.Path, time.Now()); err != nil {
 			log.Printf("[scheduler] %s: could not record last recovery check time: %v", store.Name, err)
@@ -313,11 +339,20 @@ func checkOneBackup(store ds.Config, tgt recoveryTarget, src *bkp.DryRunSource, 
 	rec.FilesChecked = res.FilesChecked
 	rec.FilesTotal = res.FilesTotal
 	rec.Sample = res.Sample
+	if n := diskImageCount(m); n > 0 {
+		// The file check does not rebuild disk images, so a backup that also
+		// holds one was only partly checked: count the images as not checked.
+		rec.FilesTotal += int64(n)
+		rec.Sample = true
+	}
 	rec.BytesChecked = res.BytesChecked
 	rec.DurationMS = maxInt64(0, res.Duration.Milliseconds())
 	rec.FailedCount = int64(len(res.Failed))
 	rec.LeftOffCount = int64(len(res.MetaProblems))
 	rec.Summary = res.Summary()
+	if n := diskImageCount(m); n > 0 {
+		rec.Summary += fmt.Sprintf("; %d disk image(s) not rebuilt (storage verify covers them)", n)
+	}
 	if len(res.Failed) > 0 {
 		paths := make([]string, 0, len(res.Failed))
 		for _, f := range res.Failed {
@@ -334,6 +369,17 @@ func checkOneBackup(store ds.Config, tgt recoveryTarget, src *bkp.DryRunSource, 
 		rec.Outcome = bkp.CheckOutcomeFailed
 	}
 	return rec, true
+}
+
+// diskImageCount is how many disk images (.fidx) the backup holds.
+func diskImageCount(m *chunkfmt.Manifest) int {
+	n := 0
+	for _, mf := range m.Files {
+		if strings.HasSuffix(strings.ToLower(mf.Filename), ".fidx") {
+			n++
+		}
+	}
+	return n
 }
 
 func isDiskImageOnlyManifest(m *chunkfmt.Manifest) bool {
