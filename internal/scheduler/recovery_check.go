@@ -168,14 +168,14 @@ func (s *Scheduler) runRecoveryCheck(store ds.Config) {
 		if rec.Outcome == bkp.CheckOutcomeFailed || rec.Outcome == bkp.CheckOutcomeLeftOff {
 			// A backup that cleanup removed while it was being checked is gone,
 			// not damaged: no failure, no alert.
-			if _, err := os.Stat(filepath.Join(tgt.snapDir, "index.json")); errors.Is(err, fs.ErrNotExist) {
+			if _, err := os.Stat(tgt.snapDir); errors.Is(err, fs.ErrNotExist) {
 				log.Printf("[scheduler] %s: %s/%s/%s was removed during its test restore; not counted",
 					store.Name, tgt.backupType, tgt.backupID, tgt.backupTime)
 				continue
 			}
 		}
 		if err := bkp.RecordCheck(store.Path, rec); err != nil {
-			if errors.Is(err, bkp.ErrBackupNotFound) {
+			if _, serr := os.Stat(tgt.snapDir); errors.Is(err, bkp.ErrBackupNotFound) && errors.Is(serr, fs.ErrNotExist) {
 				// Removed by cleanup while it was being checked: gone, not damaged.
 				log.Printf("[scheduler] %s: %s/%s/%s was removed during its test restore; not counted",
 					store.Name, tgt.backupType, tgt.backupID, tgt.backupTime)
@@ -313,11 +313,20 @@ func checkOneBackup(store ds.Config, tgt recoveryTarget, src *bkp.DryRunSource, 
 	rec.FilesChecked = res.FilesChecked
 	rec.FilesTotal = res.FilesTotal
 	rec.Sample = res.Sample
+	if n := diskImageCount(m); n > 0 {
+		// The file check does not rebuild disk images, so a backup that also
+		// holds one was only partly checked: count the images as not checked.
+		rec.FilesTotal += int64(n)
+		rec.Sample = true
+	}
 	rec.BytesChecked = res.BytesChecked
 	rec.DurationMS = maxInt64(0, res.Duration.Milliseconds())
 	rec.FailedCount = int64(len(res.Failed))
 	rec.LeftOffCount = int64(len(res.MetaProblems))
 	rec.Summary = res.Summary()
+	if n := diskImageCount(m); n > 0 {
+		rec.Summary += fmt.Sprintf("; %d disk image(s) not rebuilt (storage verify covers them)", n)
+	}
 	if len(res.Failed) > 0 {
 		paths := make([]string, 0, len(res.Failed))
 		for _, f := range res.Failed {
@@ -334,6 +343,17 @@ func checkOneBackup(store ds.Config, tgt recoveryTarget, src *bkp.DryRunSource, 
 		rec.Outcome = bkp.CheckOutcomeFailed
 	}
 	return rec, true
+}
+
+// diskImageCount is how many disk images (.fidx) the backup holds.
+func diskImageCount(m *chunkfmt.Manifest) int {
+	n := 0
+	for _, mf := range m.Files {
+		if strings.HasSuffix(strings.ToLower(mf.Filename), ".fidx") {
+			n++
+		}
+	}
+	return n
 }
 
 func isDiskImageOnlyManifest(m *chunkfmt.Manifest) bool {

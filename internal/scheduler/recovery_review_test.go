@@ -1,12 +1,15 @@
 package scheduler
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 // From the release review: a backup removed by cleanup while it was being
@@ -96,5 +99,72 @@ func TestRecoveryCheckUnsavedResultIsRetriedSoon(t *testing.T) {
 	s.runRecoveryCheck(store)
 	if !s.recoveryCheckDueFor(store, now.Add(recoveryCheckEmptyRetry+time.Minute)) {
 		t.Fatal("a check that could not be saved counted as the week's test restore")
+	}
+}
+
+// From CodeRabbit's release review: a backup holding both files and a disk
+// image is not a full pass when only the files were rebuilt; the disk image is
+// counted as not checked, so the result is a sample.
+func TestRecoveryCheckMixedBackupWithDiskImageIsASample(t *testing.T) {
+	s, store, _ := newJobFixture(t, t.Name())
+	snapDir, _ := addSignedBackup(t, store.Path, "vmhost", "2026-05-02T10:00:00Z", map[string][]byte{"docs/a.txt": []byte("hello")})
+	raw, err := os.ReadFile(filepath.Join(snapDir, "index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := chunkfmt.ParseManifest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := []byte("not a real fixed index")
+	if err := os.WriteFile(filepath.Join(snapDir, "disk.img.fidx"), img, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	isum := sha256.Sum256(img)
+	m.Files = append(m.Files, chunkfmt.ManifestFile{Filename: "disk.img.fidx", Size: int64(len(img)), CSum: hex.EncodeToString(isum[:])})
+	mk, err := chunkfmt.LoadMasterKey(store.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := chunkfmt.SignManifestStruct(m, mk.HMACKey()); err != nil {
+		t.Fatal(err)
+	}
+	if err := chunkfmt.WriteManifest(snapDir, m); err != nil {
+		t.Fatal(err)
+	}
+
+	s.runRecoveryCheck(store)
+
+	checks, err := bkp.ListChecks(store.Path, "host", "vmhost")
+	if err != nil || len(checks) != 1 {
+		t.Fatalf("ListChecks: %d %v", len(checks), err)
+	}
+	if c := checks[0]; c.Outcome == bkp.CheckOutcomeAllCameBack && (!c.Sample || c.FilesChecked >= c.FilesTotal) {
+		t.Fatalf("a backup with an unchecked disk image was recorded as a full pass: %+v", c)
+	}
+}
+
+// From CodeRabbit's release review: a kept backup that loses only its
+// index.json during a failed check is damage, not removal, and alerts.
+func TestRecoveryCheckLostManifestIsNotTreatedAsRemoved(t *testing.T) {
+	s, store, alerts := newJobFixture(t, t.Name())
+	snapDir, digests := addSignedBackup(t, store.Path, "web01", "2026-05-03T12:00:00Z", map[string][]byte{
+		"data/a.txt": []byte("contents a"),
+	})
+	for _, dig := range digests {
+		if err := os.Remove(filepath.Join(store.Path, ".chunks", dig[:4], dig)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := afterRecoveryTargetChecked
+	t.Cleanup(func() { afterRecoveryTargetChecked = saved })
+	afterRecoveryTargetChecked = func(dir string) {
+		if dir == snapDir {
+			_ = os.Remove(filepath.Join(snapDir, "index.json"))
+		}
+	}
+	s.runRecoveryCheck(store)
+	if got := alerts(); len(got) != 1 {
+		t.Fatalf("a backup that lost its index.json raised %d alert(s), want 1", len(got))
 	}
 }
