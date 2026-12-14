@@ -488,10 +488,25 @@ func evaluateMachineState(
 		return
 	}
 
+	if unprovenAgentPass(decisiveRecovery) {
+		row.Green = false
+		row.State = MachineStateUnchecked
+		row.Reason = fmt.Sprintf("%s: the last test restore ran without the recovery key; run ebs-agent check with -keyfile", id)
+		return
+	}
+
 	// Both conditions are met: green.
 	row.Green = true
 	row.SampleChecked = decisiveRecovery.Sample
 	row.State = MachineStateReady
+}
+
+// unprovenAgentPass reports an agent's passing recovery check made with no key.
+// Without a key the agent could not check the backup's signed record, so a
+// changed record could have passed. It counts for how recent the last check
+// is, but never makes a machine ready. A failure counts whatever key was used.
+func unprovenAgentPass(rec *CheckRecord) bool {
+	return rec.Reporter != "server" && rec.KeyUsed == "" && rec.Outcome == CheckOutcomeAllCameBack
 }
 
 func buildReadinessAnswer(machines []MachineReadiness) (ReadinessAnswer, string, int) {

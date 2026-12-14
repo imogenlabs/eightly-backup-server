@@ -136,8 +136,9 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName
 		return
 	}
 
-	// An agent may report only for its own machine.
-	if agents.SanitizeAgentName(backupID) != agentName {
+	// An agent may report only for its own machine, which it backs up as a
+	// host backup.
+	if backupType != "host" || agents.SanitizeAgentName(backupID) != agentName {
 		auth.LogSecurityEvent(r, "checks.report_refused", uid, "agent "+agentName+" attempted to report for backup "+backupID)
 		writeErr(w, http.StatusForbidden, "agent may only report checks for its own machine")
 		return
