@@ -2,6 +2,7 @@
 //
 //	ebs-agent backup  -server HOST -token TOK -datastore DS [-id NAME] [PATH...]
 //	ebs-agent restore -server HOST -token TOK -datastore DS [-id NAME] -dest DIR [-ts TIMESTAMP]
+//	ebs-agent check   -server HOST -token TOK -datastore DS [-id NAME] [-time TIMESTAMP] [-scratch DIR] [-keep]
 package main
 
 import (
@@ -36,7 +37,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "ebs-agent %s\n", buildVersion)
 		return 0
 	}
-	if mode != "enroll" && mode != "backup" && mode != "restore" {
+	if mode != "enroll" && mode != "backup" && mode != "restore" && mode != "check" {
 		usage(stderr)
 		return 2
 	}
@@ -51,8 +52,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	id := fs.String("id", "", "backup id / group name (default: hostname); give each separate backup job its own id, since a restore brings back the newest run of an id")
 	dest := fs.String("dest", "", "restore destination directory")
 	ts := fs.String("ts", "", "snapshot timestamp to restore (default: latest)")
-	pre := fs.String("pre", "", "comma-separated pre-backup hook commands")
-	post := fs.String("post", "", "comma-separated post-backup hook commands")
+	checkTime := fs.String("time", "", "check: snapshot timestamp to check (default: latest)")
+	scratch := fs.String("scratch", "", "check: folder to restore into temporarily (default: system temp directory)")
+	keep := fs.Bool("keep", false, "check: keep the scratch folder after the check finishes")
+	var pre, post *string
+	if mode != "check" {
+		pre = fs.String("pre", "", "comma-separated pre-backup hook commands")
+		post = fs.String("post", "", "comma-separated post-backup hook commands")
+	}
 	out := fs.String("out", "", "file to write the issued API token to (enroll mode)")
 	keyfile := fs.String("keyfile", "", "the datastore's recovery key file, or its raw key file (restore: verifies the manifest signature)")
 	snapshot := fs.Bool("snapshot", false, "take a point-in-time snapshot (VSS on Windows)")
@@ -86,7 +93,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if mode != "enroll" && *datastore == "" {
-		fmt.Fprintln(stderr, "error: -datastore is required for backup and restore")
+		fmt.Fprintln(stderr, "error: -datastore is required for backup, restore and check")
 		return 2
 	}
 	if mode == "enroll" && (*token == "" || *out == "") {
@@ -94,10 +101,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	var preHooks, postHooks []string
+	if pre != nil {
+		preHooks = splitHooks(*pre)
+	}
+	if post != nil {
+		postHooks = splitHooks(*post)
+	}
 	cfg := agent.Config{
 		Host: *server, Port: *port, Token: *token, Fingerprint: *fingerprint, AllowPrivate: true,
 		Datastore: *datastore, BackupID: *id, Volumes: volumes, Snapshot: *snapshot,
-		PreHooks: splitHooks(*pre), PostHooks: splitHooks(*post),
+		PreHooks: preHooks, PostHooks: postHooks,
 		Overwrite: *overwrite, IgnoreACLs: *ignoreACLs, IgnoreXattrs: *ignoreXattrs,
 		IgnoreOwnership: *ignoreOwnership, IgnorePermissions: *ignorePermissions,
 	}
@@ -154,6 +168,31 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, line)
 			return report(res, nil, code)
 		}
+		fmt.Fprintln(stdout, line)
+		return code
+	case "check":
+		if len(fs.Args()) > 0 {
+			fmt.Fprintln(stderr, "error: check takes no positional arguments")
+			return 2
+		}
+		if *keyfile != "" {
+			key, err := readKeyFile(*keyfile)
+			if err != nil {
+				fmt.Fprintf(stderr, "read keyfile: %v\n", err)
+				return exitFailed
+			}
+			cfg.MasterKey = key
+		}
+		res, err := agent.Check(cfg, agent.CheckOptions{
+			BackupTime: *checkTime,
+			Scratch:    *scratch,
+			Keep:       *keep,
+		}, logln)
+		if err != nil {
+			fmt.Fprintf(stderr, "check failed: %v\n", err)
+			return exitFailed
+		}
+		code, line := checkOutcome(res)
 		fmt.Fprintln(stdout, line)
 		return code
 	case "enroll":
@@ -258,6 +297,7 @@ func usage(w io.Writer) {
   ebs-agent enroll  -server HOST -port 8007 [-fingerprint SHA256] -token TOKEN -out /etc/ebs-agent.token
   ebs-agent backup  -server HOST -port 8007 -token TOKEN -datastore main /etc /home --volume myapp_db
   ebs-agent restore -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt -dest /restore
+  ebs-agent check   -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt [-time TIMESTAMP] [-scratch DIR] [-keep]
   ebs-agent version
 
 The default port is 443. Use -port 8007 when connecting directly to a backup server.

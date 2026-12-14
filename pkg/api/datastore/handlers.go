@@ -337,6 +337,8 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request, name str
 			Removable *bool   `json:"removable"`
 			// CleanupSchedule is how often the built-in cleanup runs (EBS-189).
 			CleanupSchedule *string `json:"cleanup_schedule"`
+			// RecoveryCheck is how often the built-in recovery check runs (EBS-240).
+			RecoveryCheck *string `json:"recovery_check"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
@@ -347,12 +349,17 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request, name str
 				*req.CleanupSchedule, strings.Join(ds.Schedules, ", ")))
 			return
 		}
+		if req.RecoveryCheck != nil && !ds.ValidRecoveryCheck(*req.RecoveryCheck) {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid recovery check schedule %q: must be %s or one of %s",
+				*req.RecoveryCheck, ds.RecoveryCheckOff, strings.Join(ds.Schedules, ", ")))
+			return
+		}
 		// Any option can change what the next cleanup would do (a disk now
 		// removable, a different cadence), so the datastore counts as changed.
 		bkp.MarkChanged(c.Path)
 		// One call, one save: chaining two updates could commit the comment and
 		// then fail on removable, leaving the datastore half-updated.
-		updated, err := h.mgr.UpdateOptions(name, req.Comment, req.Removable, req.CleanupSchedule)
+		updated, err := h.mgr.UpdateOptions(name, req.Comment, req.Removable, req.CleanupSchedule, req.RecoveryCheck)
 		if err != nil {
 			apierr.WriteError(w, r, http.StatusBadRequest, "could not update datastore options", err)
 			return
@@ -373,6 +380,7 @@ func optionsResponse(c ds.Config) map[string]interface{} {
 		"created_at":       c.CreatedAt,
 		"removable":        c.Removable,
 		"cleanup_schedule": c.EffectiveCleanupSchedule(),
+		"recovery_check":   c.EffectiveRecoveryCheck(),
 		"last_seen":        c.LastSeen,
 		"mounted":          ds.IsMountpoint(c.Path),
 	}

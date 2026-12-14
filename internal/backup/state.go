@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -61,6 +62,12 @@ type State struct {
 	// recovery key matches this datastore's key without sending the key to the
 	// server (EBS-240).
 	RecoveryKeyConfirmedAt *time.Time `json:"recovery_key_confirmed_at,omitempty"`
+	// LastRecoveryCheck is when the built-in recovery check pass last finished.
+	LastRecoveryCheck *time.Time `json:"last_recovery_check,omitempty"`
+	// RecoveryAlerts remembers which backup+outcome alerts have already been
+	// sent (keyed "type/id/time|outcome") so a repeat check or server restart
+	// never alerts twice for the same backup and outcome (EBS-240).
+	RecoveryAlerts map[string]bool `json:"recovery_alerts,omitempty"`
 }
 
 // LoadState reads the state; a datastore that has never been cleaned returns an
@@ -106,6 +113,46 @@ func RecordRecoveryKeyConfirmed(datastorePath string, at time.Time) error {
 	utc := at.UTC()
 	return updateState(datastorePath, func(st *State) {
 		st.RecoveryKeyConfirmedAt = &utc
+	})
+}
+
+// RecordRecoveryCheckRun persists when the built-in recovery check pass last
+// finished, without calling MarkChanged so idle cleanup skips stay intact.
+func RecordRecoveryCheckRun(datastorePath string, at time.Time) error {
+	t := at.UTC()
+	return updateState(datastorePath, func(st *State) {
+		st.LastRecoveryCheck = &t
+	})
+}
+
+// RecoveryAlertSent reports whether an alert for backup+outcome was already
+// persisted in the datastore's state file.
+func RecoveryAlertSent(datastorePath, alertKey string) bool {
+	st, err := LoadState(datastorePath)
+	if err != nil || st == nil {
+		return false
+	}
+	return st.RecoveryAlerts[alertKey]
+}
+
+// RecordRecoveryAlert marks backup+outcome as alerted in the datastore's state
+// file and drops entries for backups that no longer exist on disk.
+func RecordRecoveryAlert(datastorePath, alertKey string) error {
+	return updateState(datastorePath, func(st *State) {
+		if st.RecoveryAlerts == nil {
+			st.RecoveryAlerts = map[string]bool{}
+		}
+		for k := range st.RecoveryAlerts {
+			snap, _, ok := strings.Cut(k, "|")
+			if !ok || !validRecordKey(snap) {
+				delete(st.RecoveryAlerts, k)
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(datastorePath, filepath.FromSlash(snap))); errors.Is(err, os.ErrNotExist) {
+				delete(st.RecoveryAlerts, k)
+			}
+		}
+		st.RecoveryAlerts[alertKey] = true
 	})
 }
 
