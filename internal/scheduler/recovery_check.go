@@ -26,6 +26,9 @@ const (
 	recoveryCheckSampleFiles     = 200      // files checked when sampling
 	recoveryCheckAlertMaxPaths   = 10       // max failed paths included in an alert
 	pathFormatSealed             = 3        // sealed backup (server cannot open)
+	// After a run that found nothing to check, try again after this gap rather
+	// than a full schedule interval, and rather than on every one-minute tick.
+	recoveryCheckEmptyRetry = 15 * time.Minute
 )
 
 // maybeRecoveryCheck launches the built-in recovery check for store when its
@@ -84,8 +87,18 @@ func (s *Scheduler) recoveryCheckDueFor(store ds.Config, now time.Time) bool {
 		s.mu.Unlock()
 	}
 	s.mu.Lock()
+	retryAt, waiting := s.recoveryRetryAt[key]
 	last, seen := s.recoveryLast[key]
 	s.mu.Unlock()
+	if waiting {
+		if now.Before(retryAt) {
+			return false
+		}
+		s.mu.Lock()
+		delete(s.recoveryRetryAt, key)
+		s.mu.Unlock()
+		return true
+	}
 	if !seen {
 		last = lastBuiltinRecoveryCheck(store.Path)
 		s.mu.Lock()
@@ -164,8 +177,21 @@ func (s *Scheduler) runRecoveryCheck(store ds.Config) {
 		}
 	}
 
-	if err := bkp.RecordRecoveryCheckRun(store.Path, time.Now()); err != nil {
-		log.Printf("[scheduler] %s: could not record last recovery check time: %v", store.Name, err)
+	if checked == 0 {
+		// Nothing to check yet (a new datastore, or every backup still arriving).
+		// Do not count this as the week's test restore, so the first backup is
+		// checked within recoveryCheckEmptyRetry instead of a week later.
+		s.mu.Lock()
+		s.recoveryRetryAt[cleanupKey(store)] = started.Add(recoveryCheckEmptyRetry)
+		delete(s.recoveryLast, cleanupKey(store))
+		s.mu.Unlock()
+	} else {
+		s.mu.Lock()
+		delete(s.recoveryRetryAt, cleanupKey(store))
+		s.mu.Unlock()
+		if err := bkp.RecordRecoveryCheckRun(store.Path, time.Now()); err != nil {
+			log.Printf("[scheduler] %s: could not record last recovery check time: %v", store.Name, err)
+		}
 	}
 	tasks.Default.Finish(t, nil, time.Now())
 	tasks.Default.Progress(t, total, total, fmt.Sprintf("%d checked, %d failed, %d could not check", checked, failed, couldNot), time.Now())

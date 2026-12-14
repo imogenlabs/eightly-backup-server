@@ -56,6 +56,7 @@ type Scheduler struct {
 	// Built-in recovery check tracking, mirroring cleanupLast / cleanupAway /
 	// cleanupDisk so an idle datastore is never opened when nothing is due.
 	recoveryLast    map[string]*time.Time
+	recoveryRetryAt map[string]time.Time // after a run that found nothing to check
 	recoveryAway    map[string]bool
 	recoveryDisk    map[string]os.FileInfo
 	recoveryAlerted map[string]bool
@@ -81,6 +82,7 @@ func New(dsMgr *ds.Manager, cfgMgr *cfg.Manager, active bkp.ActiveSessions) *Sch
 		cleanupAway:     map[string]bool{},
 		cleanupDisk:     map[string]os.FileInfo{},
 		recoveryLast:    map[string]*time.Time{},
+		recoveryRetryAt: map[string]time.Time{},
 		recoveryAway:    map[string]bool{},
 		recoveryDisk:    map[string]os.FileInfo{},
 		recoveryAlerted: map[string]bool{},
