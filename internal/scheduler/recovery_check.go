@@ -51,6 +51,9 @@ func (s *Scheduler) RunRecoveryCheckNow(store ds.Config) bool {
 // recordCheck saves one result; a test swaps it to make a save fail.
 var recordCheck = bkp.RecordCheck
 
+// dryRunRestore runs one dry-run recovery check; a test wraps it to inspect options.
+var dryRunRestore = agent.DryRunRestore
+
 // afterRecoveryTargetChecked lets a test act between checking a backup and
 // recording the result, the moment a cleanup could remove that backup.
 var afterRecoveryTargetChecked func(snapDir string)
@@ -314,7 +317,7 @@ func checkOneBackup(store ds.Config, tgt recoveryTarget, src *bkp.DryRunSource, 
 	}
 
 	start := time.Now()
-	res, err := agent.DryRunRestore(src, agent.DryRunOptions{
+	res, err := dryRunRestore(src, agent.DryRunOptions{
 		Datastore:       store.Name,
 		BackupType:      tgt.backupType,
 		BackupID:        tgt.backupID,
@@ -322,6 +325,7 @@ func checkOneBackup(store ds.Config, tgt recoveryTarget, src *bkp.DryRunSource, 
 		MasterKey:       masterKey,
 		SampleOverBytes: recoveryCheckSampleOverBytes,
 		SampleFiles:     recoveryCheckSampleFiles,
+		SampleSeed:      uint64(start.UnixNano()),
 		ReadBytesPerSec: recoveryCheckReadBytesPerSec,
 	})
 	if _, serr := os.Stat(tgt.snapDir); errors.Is(serr, fs.ErrNotExist) {

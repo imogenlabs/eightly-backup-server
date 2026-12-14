@@ -30,6 +30,7 @@ type DryRunOptions struct {
 	MasterKey       []byte
 	SampleOverBytes int64
 	SampleFiles     int
+	SampleSeed      uint64
 	ReadBytesPerSec int64
 }
 
@@ -167,7 +168,7 @@ func DryRunRestore(src RestoreSource, opts DryRunOptions) (*DryRunResult, error)
 		}
 		if realTotalSize > opts.SampleOverBytes && len(valid) > opts.SampleFiles {
 			result.Sample = true
-			toCheck = selectSampleFiles(valid, opts.SampleFiles)
+			toCheck = selectSampleFilesFrom(valid, opts.SampleFiles, opts.SampleSeed)
 		} else {
 			toCheck = valid
 		}
@@ -268,9 +269,19 @@ func addDryRunSize(a, b int64) int64 {
 // selectSampleFiles deterministically chooses k distinct files spread evenly
 // across files (already sorted by path), always including the largest file.
 func selectSampleFiles(files []indexedFile, k int) []indexedFile {
+	return selectSampleFilesFrom(files, k, 0)
+}
+
+// selectSampleFilesFrom chooses k distinct files spread evenly across files
+// (already sorted by path), always including the largest file, with positions
+// shifted by an offset derived from seed. Seed 0 produces the unshifted grid.
+func selectSampleFilesFrom(files []indexedFile, k int, seed uint64) []indexedFile {
 	n := len(files)
 	if k >= n {
 		return files
+	}
+	if k <= 0 {
+		return nil
 	}
 	largest := 0
 	for i := 1; i < n; i++ {
@@ -282,14 +293,22 @@ func selectSampleFiles(files []indexedFile, k int) []indexedFile {
 		return []indexedFile{files[largest]}
 	}
 
+	shift := 0
+	if seed != 0 {
+		shift = 1 + int(mixSampleSeed(seed)%uint64(n-1))
+	}
+
 	chosen := make([]int, k)
 	hasLargest := false
 	for i := 0; i < k; i++ {
-		pos := (i * (n - 1)) / (k - 1)
+		pos := (int((int64(i)*int64(n-1))/int64(k-1)) + shift) % n
 		chosen[i] = pos
 		if pos == largest {
 			hasLargest = true
 		}
+	}
+	if shift != 0 {
+		sort.Ints(chosen)
 	}
 	if !hasLargest {
 		bestSlot := 0
@@ -309,6 +328,15 @@ func selectSampleFiles(files []indexedFile, k int) []indexedFile {
 		out[i] = files[idx]
 	}
 	return out
+}
+
+// mixSampleSeed avalanches a 64-bit seed (SplitMix64 finalizer) so sequential
+// or coarse-grained timestamp seeds spread evenly across any file count.
+func mixSampleSeed(z uint64) uint64 {
+	z += 0x9e3779b97f4a7c15
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
 }
 
 func absInt(v int) int {
