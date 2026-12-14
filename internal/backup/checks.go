@@ -224,7 +224,14 @@ func RecordCheck(storeRoot string, rec CheckRecord) error {
 
 	m, err := chunkfmt.ParseManifest(manifestData)
 	if err != nil {
-		return fmt.Errorf("%w: backup manifest cannot be parsed", ErrInvalidCheck)
+		// The server's own failure of a backup whose manifest is damaged is
+		// kept, without paths, so the history shows it. Nothing else is.
+		if rec.Reporter == "server" && rec.Outcome == CheckOutcomeFailed {
+			rec.FailedPaths = nil
+			m = &chunkfmt.Manifest{}
+		} else {
+			return fmt.Errorf("%w: backup manifest cannot be parsed", ErrInvalidCheck)
+		}
 	}
 	if m.PathFormat == pathFormatSealed && len(rec.FailedPaths) > 0 {
 		return fmt.Errorf("%w: failed_paths not allowed on sealed backups", ErrInvalidCheck)

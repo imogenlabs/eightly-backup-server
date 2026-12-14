@@ -218,16 +218,21 @@ func scanGroupSnapshots(groupPath string) ([]readinessSnapshot, error) {
 			}
 			return nil, err
 		}
+		// A published backup whose manifest is damaged is still a backup: it
+		// stays in the list, so it needs its own passing check like any other.
+		pathFormat := 0
 		m, err := chunkfmt.ParseManifest(data)
 		if err != nil {
-			continue
+			m = nil
+		} else {
+			pathFormat = m.PathFormat
 		}
 		snapTime := parseSnapshotTime(e.Name(), m, manifestPath)
 		snaps = append(snaps, readinessSnapshot{
 			backupTime: e.Name(),
 			at:         snapTime,
 			dir:        snapDir,
-			pathFormat: m.PathFormat,
+			pathFormat: pathFormat,
 		})
 	}
 	// Newest first.

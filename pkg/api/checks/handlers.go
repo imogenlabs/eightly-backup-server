@@ -121,6 +121,12 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName
 		return
 	}
 	agentName := agentNameFromToken(tokenName)
+	if agentName == "server" {
+		// "server" marks the server's own checks; an agent may not take it.
+		auth.LogSecurityEvent(r, "checks.report_refused", uid, "agent token "+tokenName+" uses the reserved name server")
+		writeErr(w, http.StatusForbidden, "an agent named server may not report checks; enroll it under another name")
+		return
+	}
 
 	// Rate limit: at most 30 reports per agent token per hour.
 	if retry, ok := h.limiter.allow(tokenName); !ok {
