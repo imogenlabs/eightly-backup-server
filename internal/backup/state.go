@@ -57,6 +57,10 @@ type State struct {
 	// GCPaused is set while cleanup refuses to delete because backups have
 	// gone that the server did not remove (EBS-220).
 	GCPaused *GCPause `json:"gc_paused,omitempty"`
+	// RecoveryKeyConfirmedAt is when the owner last confirmed their saved
+	// recovery key matches this datastore's key without sending the key to the
+	// server (EBS-240).
+	RecoveryKeyConfirmedAt *time.Time `json:"recovery_key_confirmed_at,omitempty"`
 }
 
 // LoadState reads the state; a datastore that has never been cleaned returns an
@@ -92,6 +96,16 @@ func recordGC(datastorePath string, res *GCResult, at time.Time) error {
 		st.LastGCTime = &at
 		st.LastGC = res
 		st.GCPaused = nil
+	})
+}
+
+// RecordRecoveryKeyConfirmed stores when the owner last proved possession of
+// this datastore's recovery key. Like check bookkeeping, it does not bump the
+// datastore change counter.
+func RecordRecoveryKeyConfirmed(datastorePath string, at time.Time) error {
+	utc := at.UTC()
+	return updateState(datastorePath, func(st *State) {
+		st.RecoveryKeyConfirmedAt = &utc
 	})
 }
 

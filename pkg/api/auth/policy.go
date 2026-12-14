@@ -74,6 +74,7 @@ func buildPolicy() []rule {
 		{Method: "", Prefix: "/api/backup", Level: accessUser},
 		{Method: http.MethodGet, Prefix: "/api/checks/", Level: accessUser},
 		{Method: http.MethodPost, Prefix: "/api/checks/", Level: accessUser},
+		{Method: http.MethodGet, Prefix: "/api/readiness/", Level: accessUser},
 
 		// Datastores: list/read for any user (filtered to owned), but create,
 		// delete and all maintenance operations are admin-only.
