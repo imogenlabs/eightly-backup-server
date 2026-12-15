@@ -248,3 +248,95 @@ func TestSealedPieceStream_EmitPieceCapReturnsUsageError(t *testing.T) {
 		t.Fatalf("second emitPiece err = %q, want size-refusal wording with split-by-id advice", err.Error())
 	}
 }
+
+func TestBackupSealed_StreamedVolumeHardLink(t *testing.T) {
+	const password = "volume-hardlink-password-1"
+	cfgFile, pwFile, rkFile := setupSealForTest(t, password)
+	srv, cfg := newFakeSealedServer(t)
+	cfg.SealConfigFile = cfgFile
+	cfg.SealPasswordFile = pwFile
+
+	body := []byte("shared hard-linked volume payload")
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	if err := tw.WriteHeader(&tar.Header{Name: "./", Typeflag: tar.TypeDir, Mode: 0o755}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: "./orig.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: "./alias.txt", Typeflag: tar.TypeLink, Linkname: "./orig.txt", Mode: 0o644}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	savedCollect := collectVolumeFn
+	savedStream := streamVolumeWithLinkReaderFn
+	t.Cleanup(func() {
+		collectVolumeFn = savedCollect
+		streamVolumeWithLinkReaderFn = savedStream
+	})
+	collectVolumeFn = func(name string, rec *metaRecorder) ([]fileEntry, int, error) {
+		return nil, 0, errVolumeNotReadable
+	}
+
+	var openLinkTargets []string
+	streamVolumeWithLinkReaderFn = func(name string, rec *metaRecorder, each func(rel string, r io.Reader, linkTo string, openLink func(string) (io.ReadCloser, error)) error) (int, int, error) {
+		openLink := func(target string) (io.ReadCloser, error) {
+			openLinkTargets = append(openLinkTargets, target)
+			if target != "volume/"+name+"/orig.txt" {
+				return nil, fmt.Errorf("unexpected openLink target %q", target)
+			}
+			return io.NopCloser(bytes.NewReader(body)), nil
+		}
+		return eachTarFile(bytes.NewReader(tarBuf.Bytes()), "volume/"+name+"/", rec, func(rel string, r io.Reader, linkTo string) error {
+			return each(rel, r, linkTo, openLink)
+		})
+	}
+
+	cfg.Volumes = []string{"hlvol"}
+	res, err := Backup(cfg, nil)
+	if err != nil {
+		t.Fatalf("Backup streamed volume with hard link: %v", err)
+	}
+	if res.Files != 2 || res.BytesRead != int64(len(body)*2) {
+		t.Fatalf("unexpected backup result: %+v", res)
+	}
+	if len(openLinkTargets) != 1 || openLinkTargets[0] != "volume/hlvol/orig.txt" {
+		t.Fatalf("openLinkTargets = %v, want [volume/hlvol/orig.txt]", openLinkTargets)
+	}
+
+	sess := srv.lastSession()
+	if sess == nil || !sess.Finished {
+		t.Fatalf("session not finished: %+v", sess)
+	}
+	rkRaw, _ := os.ReadFile(rkFile)
+	rk, err := chunkfmt.ParseSealRecoveryKey(string(rkRaw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainArchive, err := chunkfmt.OpenArchive(rk, sess.Files[chunkfmt.SealHeaderFile], func(i int) ([]byte, error) {
+		return sess.Files[chunkfmt.SealArchivePartName(i)], nil
+	})
+	if err != nil {
+		t.Fatalf("OpenArchive: %v", err)
+	}
+	arch, meta, err := decodeSealedArchive(plainArchive, sess.BackupType, sess.BackupID, sess.BackupTime)
+	if err != nil {
+		t.Fatalf("decodeSealedArchive: %v", err)
+	}
+	if len(arch.Files) != 2 {
+		t.Fatalf("archive files = %+v, want 2", arch.Files)
+	}
+	if arch.Files[0].SHA256 != arch.Files[1].SHA256 {
+		t.Fatalf("hard-linked file hashes differ: %+v", arch.Files)
+	}
+	if aliasMeta, ok := meta["volume/hlvol/alias.txt"]; !ok || aliasMeta.Hard != "volume/hlvol/orig.txt" {
+		t.Fatalf("alias metadata = %+v (ok=%v), want Hard=volume/hlvol/orig.txt", aliasMeta, ok)
+	}
+}

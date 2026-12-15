@@ -580,12 +580,16 @@ func TestBackupSealed_DeduplicatesAcrossRunsAndWithinRun(t *testing.T) {
 	if err := os.MkdirAll(src, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Make ~1.5 MiB of deterministic content so multiple pieces are produced.
+	// Write both deterministic varied content (for cross-run dedup) and a 6 MiB
+	// repeated-byte file (> 2 * maxSize so it produces identical interior pieces for within-run dedup).
 	data := make([]byte, 1500*1024)
 	for i := range data {
 		data[i] = byte((i*31 + i/257) & 0xff)
 	}
 	if err := os.WriteFile(filepath.Join(src, "blob1.bin"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "repeated.bin"), bytes.Repeat([]byte{0x42}, 6<<20), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(src, "small.txt"), []byte("trailing bytes"), 0o644); err != nil {
@@ -600,12 +604,18 @@ func TestBackupSealed_DeduplicatesAcrossRunsAndWithinRun(t *testing.T) {
 	if res1.ChunksTotal == 0 || res1.ChunksPushed == 0 {
 		t.Fatalf("first backup expected pushed chunks: %+v", res1)
 	}
+	if res1.ChunksPushed >= res1.ChunksTotal {
+		t.Fatalf("expected within-run dedup (ChunksPushed=%d < ChunksTotal=%d)", res1.ChunksPushed, res1.ChunksTotal)
+	}
 
 	// Verify seal\pieces.didx is sorted by piece ID and has no duplicates.
 	sess1 := srv.lastSession()
 	didxEntries, err := chunkfmt.ParseDynamicIndex(sess1.Files[chunkfmt.SealIndexFile])
 	if err != nil {
 		t.Fatalf("ParseDynamicIndex: %v", err)
+	}
+	if len(didxEntries) >= res1.ChunksTotal {
+		t.Fatalf("expected didx unique pieces (%d) < total pieces (%d) from within-run dedup", len(didxEntries), res1.ChunksTotal)
 	}
 	ids := make([]string, len(didxEntries))
 	for i, e := range didxEntries {
@@ -681,8 +691,10 @@ func TestBackupSealed_MultiBatchAndWithinRunDedup(t *testing.T) {
 	if err := os.MkdirAll(src, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Create 10 MiB of incompressible pseudo-random bytes (> 8 MiB uploadBatchBytes)
-	// plus a repeated 3 MiB block so within-run deduplication is exercised too.
+	// Create > 8 MiB of distinct incompressible pseudo-random bytes (3 MiB + 6 MiB = 9 MiB
+	// distinct, crossing uploadBatchBytes to force a mid-stream flush plus a final partial
+	// batch) plus a 2 MiB constant-byte file that yields repeated identical pieces within
+	// the same run.
 	blockA := make([]byte, 3<<20)
 	state := uint64(0x9e3779b97f4a7c15)
 	for i := range blockA {
@@ -691,21 +703,22 @@ func TestBackupSealed_MultiBatchAndWithinRunDedup(t *testing.T) {
 		state ^= state << 17
 		blockA[i] = byte(state)
 	}
-	blockB := make([]byte, 4<<20)
+	blockB := make([]byte, 6<<20)
 	for i := range blockB {
 		state ^= state << 13
 		state ^= state >> 7
 		state ^= state << 17
 		blockB[i] = byte(state)
 	}
-	// File 1: blockA (3 MiB), File 2: blockB (4 MiB), File 3: blockA again (3 MiB).
+	blockRepeat := bytes.Repeat([]byte{0x42}, 6<<20)
+	// File 1: blockA (3 MiB), File 2: blockB (6 MiB), File 3: blockRepeat (6 MiB).
 	if err := os.WriteFile(filepath.Join(src, "01-a.bin"), blockA, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(src, "02-b.bin"), blockB, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(src, "03-a-again.bin"), blockA, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(src, "03-repeat.bin"), blockRepeat, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -714,9 +727,15 @@ func TestBackupSealed_MultiBatchAndWithinRunDedup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("multi-batch sealed Backup: %v", err)
 	}
-	wantBytes := int64(len(blockA)*2 + len(blockB))
+	wantBytes := int64(len(blockA) + len(blockB) + len(blockRepeat))
 	if res.BytesRead != wantBytes || res.Files != 3 {
 		t.Fatalf("result = %+v, want 3 files / %d bytes", res, wantBytes)
+	}
+	if res.ChunksPushed >= res.ChunksTotal {
+		t.Fatalf("expected within-run dedup (ChunksPushed=%d < ChunksTotal=%d)", res.ChunksPushed, res.ChunksTotal)
+	}
+	if checkCalls := countCheckChunksReqs(srv); checkCalls < 2 {
+		t.Fatalf("expected at least 2 check-chunks batches (mid-stream flush + final flush), got %d", checkCalls)
 	}
 
 	sess := srv.lastSession()
@@ -765,6 +784,9 @@ func TestBackupSealed_MultiBatchAndWithinRunDedup(t *testing.T) {
 	if len(didxEntries) != len(chunks) {
 		t.Fatalf("didx count = %d, want %d unique pieces", len(didxEntries), len(chunks))
 	}
+	if len(didxEntries) >= len(arch.Pieces) {
+		t.Fatalf("expected didx unique pieces (%d) < archive pieces (%d) from within-run dedup", len(didxEntries), len(arch.Pieces))
+	}
 	var prevID string
 	var prevEnd uint64
 	for _, e := range didxEntries {
@@ -794,9 +816,9 @@ func TestBackupSealed_MultiBatchAndWithinRunDedup(t *testing.T) {
 		opened[i] = b
 	}
 	wantByPath := map[string][]byte{
-		"big/01-a.bin":       blockA,
-		"big/02-b.bin":       blockB,
-		"big/03-a-again.bin": blockA,
+		"big/01-a.bin":      blockA,
+		"big/02-b.bin":      blockB,
+		"big/03-repeat.bin": blockRepeat,
 	}
 	for i, f := range arch.Files {
 		var buf bytes.Buffer

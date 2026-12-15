@@ -167,14 +167,6 @@ func TestDecodeSealedArchiveRefusals(t *testing.T) {
 			{Path: "b", Size: 10, SHA256: sha256Hex("b")},
 		}
 	})
-	runBad("piece sum overflows int64", func(a *sealedArchive) {
-		// Use valid cap? No, even if we can't reach MaxInt64 with 4MiB pieces in memory,
-		// test overflow check directly with raw check or helper, and test file sum overflow above.
-		a.Pieces = []sealedPiece{
-			{ID: strings.Repeat("a", 64), Size: math.MaxInt64 - 1},
-			{ID: strings.Repeat("b", 64), Size: 5},
-		}
-	})
 	runBad("bad file sha256", func(a *sealedArchive) { a.Files[1].SHA256 = "not-a-hash" })
 	runBad("bad metadata entry path", func(a *sealedArchive) { a.Meta.Entries[0].Path = "../escape" })
 	runBad("bad metadata version", func(a *sealedArchive) { a.Meta.Header.V = 99 })
@@ -245,5 +237,26 @@ func TestDecodeSealedArchiveRefusals(t *testing.T) {
 				t.Errorf("error %q must not say wrong password", msg)
 			}
 		})
+	}
+}
+
+func TestAddInt64Checked(t *testing.T) {
+	if got, ok := addInt64Checked(10, 20); !ok || got != 30 {
+		t.Fatalf("addInt64Checked(10, 20) = (%d, %v), want (30, true)", got, ok)
+	}
+	if got, ok := addInt64Checked(math.MaxInt64-5, 5); !ok || got != math.MaxInt64 {
+		t.Fatalf("addInt64Checked(MaxInt64-5, 5) = (%d, %v), want (MaxInt64, true)", got, ok)
+	}
+	if _, ok := addInt64Checked(math.MaxInt64-5, 6); ok {
+		t.Fatal("addInt64Checked(MaxInt64-5, 6) should overflow")
+	}
+	if _, ok := addInt64Checked(math.MaxInt64, 1); ok {
+		t.Fatal("addInt64Checked(MaxInt64, 1) should overflow")
+	}
+	if got, ok := addInt64Checked(1, -1); !ok || got != 0 {
+		t.Fatalf("addInt64Checked(1, -1) = (%d, %v), want (0, true)", got, ok)
+	}
+	if _, ok := addInt64Checked(math.MinInt64, -1); ok {
+		t.Fatal("addInt64Checked(MinInt64, -1) should underflow")
 	}
 }

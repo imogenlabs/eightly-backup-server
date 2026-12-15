@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,8 +112,9 @@ func TestSession_FinishSealed_ValidatesRequiredFilesAndSequence(t *testing.T) {
 	})
 
 	cases := []struct {
-		name  string
-		files map[string][]byte
+		name    string
+		files   map[string][]byte
+		wantErr string
 	}{
 		{
 			name: "missing seal.blob",
@@ -120,46 +122,52 @@ func TestSession_FinishSealed_ValidatesRequiredFilesAndSequence(t *testing.T) {
 				"seal-archive-0001.blob": []byte("p1"),
 				SealedIndexFile:          []byte("didx"),
 			},
+			wantErr: "missing " + SealedHeaderFile,
 		},
 		{
 			name: "missing seal-archive-0001.blob",
 			files: map[string][]byte{
-				SealedHeaderFile: []byte("hdr"),
+				SealedHeaderFile: makeValidSealHeaderJSON(t, 1),
 				SealedIndexFile:  []byte("didx"),
 			},
+			wantErr: "missing seal-archive-0001.blob",
 		},
 		{
 			name: "missing piece list",
 			files: map[string][]byte{
-				SealedHeaderFile:         []byte("hdr"),
+				SealedHeaderFile:         makeValidSealHeaderJSON(t, 1),
 				"seal-archive-0001.blob": []byte("p1"),
 			},
+			wantErr: "missing " + SealedIndexFile,
 		},
 		{
 			name: "archive part gap 0001 and 0003",
 			files: map[string][]byte{
-				SealedHeaderFile:         []byte("hdr"),
+				SealedHeaderFile:         makeValidSealHeaderJSON(t, 3),
 				"seal-archive-0001.blob": []byte("p1"),
 				"seal-archive-0003.blob": []byte("p3"),
 				SealedIndexFile:          []byte("didx"),
 			},
+			wantErr: "missing seal-archive-0002.blob",
 		},
 		{
 			name: "archive parts start at 0002",
 			files: map[string][]byte{
-				SealedHeaderFile:         []byte("hdr"),
+				SealedHeaderFile:         makeValidSealHeaderJSON(t, 2),
 				"seal-archive-0002.blob": []byte("p2"),
 				SealedIndexFile:          []byte("didx"),
 			},
+			wantErr: "missing seal-archive-0001.blob",
 		},
 		{
 			name: "unexpected extra file",
 			files: map[string][]byte{
-				SealedHeaderFile:         []byte("hdr"),
+				SealedHeaderFile:         makeValidSealHeaderJSON(t, 1),
 				"seal-archive-0001.blob": []byte("p1"),
 				SealedIndexFile:          []byte("didx"),
 				"leaked-secret.didx":     []byte("nope"),
 			},
+			wantErr: "unexpected file in sealed backup",
 		},
 		{
 			name: "oversize seal.blob",
@@ -168,6 +176,7 @@ func TestSession_FinishSealed_ValidatesRequiredFilesAndSequence(t *testing.T) {
 				"seal-archive-0001.blob": []byte("p1"),
 				SealedIndexFile:          []byte("didx"),
 			},
+			wantErr: "exceeds",
 		},
 	}
 
@@ -186,6 +195,9 @@ func TestSession_FinishSealed_ValidatesRequiredFilesAndSequence(t *testing.T) {
 			_, err = sm.Finish(s.ID)
 			if !errors.Is(err, ErrIncompleteSealed) {
 				t.Fatalf("Finish err = %v, want ErrIncompleteSealed", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Finish err = %q, want substring %q", err.Error(), tc.wantErr)
 			}
 			if _, statErr := os.Stat(filepath.Join(s.SnapDir, "index.json")); statErr == nil {
 				t.Fatal("index.json was written for an incomplete sealed session")
