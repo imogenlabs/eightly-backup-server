@@ -21,7 +21,9 @@ func loadSealPassword(cfg Config) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("read sealing password file: %w", err)
 		}
-		line, _, _ := strings.Cut(string(data), "\n")
+		// Windows Notepad may save the file with a UTF-8 byte order mark;
+		// nobody types it, so it is not part of the password.
+		line, _, _ := strings.Cut(strings.TrimPrefix(string(data), "\xef\xbb\xbf"), "\n")
 		line = strings.TrimSuffix(line, "\r")
 		if line == "" {
 			return "", errors.New("sealing password file is empty")
