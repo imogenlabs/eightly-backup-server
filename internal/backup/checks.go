@@ -462,10 +462,16 @@ func trimBackupChecks(list []CheckRecord) []CheckRecord {
 	out := append([]CheckRecord(nil), list[:maxChecksPerBackup]...)
 	// Records past the cap that readiness still needs, kept in list order
 	// (newest first): a standing recovery failure, a standing storage failure,
-	// and the newest decisive recovery check, which a run of server
-	// could_not_check records on a sealed backup would otherwise push out.
+	// the newest decisive recovery check, and the newest passing storage check
+	// when no newer decisive recovery check supersedes it (so a run of server
+	// could_not_check records on a sealed backup cannot evict it).
 	extra := map[int]bool{}
-	for _, i := range []int{standingDroppedRecoveryIndex(list), standingDroppedStorageIndex(list), droppedDecisiveRecoveryIndex(list)} {
+	for _, i := range []int{
+		standingDroppedRecoveryIndex(list),
+		standingDroppedStorageIndex(list),
+		droppedDecisiveRecoveryIndex(list),
+		droppedPassingStorageIndex(list),
+	} {
 		if i >= maxChecksPerBackup {
 			extra[i] = true
 		}
@@ -486,6 +492,32 @@ func droppedDecisiveRecoveryIndex(list []CheckRecord) int {
 		rec := &list[i]
 		if rec.Kind == CheckKindRecovery && rec.Outcome != CheckOutcomeCouldNotCheck && !unprovenAgentPass(rec) {
 			return i
+		}
+	}
+	return -1
+}
+
+// droppedPassingStorageIndex returns the index of the newest decisive storage
+// check when it passed (all_came_back), sits past maxChecksPerBackup, and is
+// not superseded by a newer decisive recovery check on the same backup. This
+// prevents repeated server could_not_check records on a sealed backup from
+// evicting its passing storage check.
+func droppedPassingStorageIndex(list []CheckRecord) int {
+	for i := range list {
+		rec := &list[i]
+		switch rec.Kind {
+		case CheckKindRecovery:
+			if rec.Outcome != CheckOutcomeCouldNotCheck && !unprovenAgentPass(rec) {
+				return -1
+			}
+		case CheckKindStorage:
+			if rec.Outcome == CheckOutcomeCouldNotCheck {
+				continue
+			}
+			if rec.Outcome == CheckOutcomeAllCameBack && i >= maxChecksPerBackup {
+				return i
+			}
+			return -1
 		}
 	}
 	return -1

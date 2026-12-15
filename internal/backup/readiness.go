@@ -295,8 +295,10 @@ func evaluateMachineReadiness(
 	realSize := SnapshotDataSize(newest.dir)
 
 	snapTimeByName := make(map[string]time.Time, len(g.snapshots))
+	snapFormatByName := make(map[string]int, len(g.snapshots))
 	for _, s := range g.snapshots {
 		snapTimeByName[s.backupTime] = s.at
+		snapFormatByName[s.backupTime] = s.pathFormat
 	}
 
 	var newestStorage *CheckRecord
@@ -324,6 +326,13 @@ func evaluateMachineReadiness(
 				decisiveStorage = rec
 			}
 		case CheckKindRecovery:
+			// Once a machine is sealed, a passing recovery check on an older
+			// unsealed snapshot or from the server cannot verify the sealing
+			// key. Failures still count so they continue blocking readiness.
+			if sealed && rec.Outcome == CheckOutcomeAllCameBack &&
+				(snapFormatByName[rec.BackupTime] != chunkfmt.PathFormatSealed || rec.Reporter == "server") {
+				continue
+			}
 			if newestRecovery == nil {
 				newestRecovery = rec
 			}
@@ -559,7 +568,8 @@ func evaluateMachineState(
 	//    (never claimed_at).
 	if now.Sub(decisiveRecovery.ReceivedAt) > window {
 		row.Green = false
-		if decisiveStorage != nil && decisiveStorage.Outcome != CheckOutcomeAllCameBack {
+		if decisiveStorage != nil && decisiveStorage.Outcome != CheckOutcomeAllCameBack &&
+			!storageFailureClearedByRecovery(decisiveStorage, snapDecisiveRecovery[decisiveStorage.BackupTime]) {
 			row.State = MachineStateFailed
 			row.Reason = fmt.Sprintf("%s: the last storage check failed", id)
 			return
@@ -573,20 +583,24 @@ func evaluateMachineState(
 	//    have a decisive passing storage check.
 
 	// A failed storage check of the recovery-checked backup itself means that
-	// backup is damaged.
-	for _, sr := range snapStorage[gKey+"/"+decisiveRecovery.BackupTime] {
-		// A full recovery check read every file, so only a storage check made
-		// after it counts. A sample skipped files, so any storage check counts.
-		if sr.Outcome == CheckOutcomeCouldNotCheck || (!decisiveRecovery.Sample && !sr.ReceivedAt.After(decisiveRecovery.ReceivedAt)) {
+	// backup is damaged, unless cleared by a newer decisive full recovery pass
+	// on that same backup (matching standingDroppedStorageIndex).
+	recSnapRecs := snapDecisiveRecovery[decisiveRecovery.BackupTime]
+	for i := range snapStorage[gKey+"/"+decisiveRecovery.BackupTime] {
+		sr := &snapStorage[gKey+"/"+decisiveRecovery.BackupTime][i]
+		if sr.Outcome == CheckOutcomeCouldNotCheck {
 			continue
 		}
-		if sr.Outcome != CheckOutcomeAllCameBack {
-			row.Green = false
-			row.State = MachineStateFailed
-			row.Reason = fmt.Sprintf("%s: the tested backup has since failed its storage check", id)
-			return
+		if sr.Outcome == CheckOutcomeAllCameBack {
+			break // the newest decisive storage check passed
 		}
-		break // the newest decisive storage check after the recovery check passed
+		if storageFailureClearedByRecovery(sr, recSnapRecs) {
+			continue
+		}
+		row.Green = false
+		row.State = MachineStateFailed
+		row.Reason = fmt.Sprintf("%s: the tested backup has since failed its storage check", id)
+		return
 	}
 
 	missingStorage := false
@@ -642,6 +656,18 @@ func standingRecoveryFailure(recs []*CheckRecord) *CheckRecord {
 		return rec
 	}
 	return nil
+}
+
+// storageFailureClearedByRecovery reports whether a storage failure sr on a
+// backup has been cleared by a decisive full recovery pass on that same backup
+// that is at least as new as sr, matching standingDroppedStorageIndex.
+func storageFailureClearedByRecovery(sr *CheckRecord, recs []*CheckRecord) bool {
+	for _, r := range recs {
+		if isDecisiveFullRecoveryPass(r) && !sr.ReceivedAt.After(r.ReceivedAt) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasDecisiveRecoveryPass reports whether a backup's decisive recovery records
