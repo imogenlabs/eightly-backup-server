@@ -123,11 +123,30 @@ jobs:
 
           Output: a single Markdown review and nothing else. For each finding: severity (Critical / Major / Minor / Nit), file and line as plain repository-relative paths (no links), what is wrong, a concrete scenario that triggers it, and the fix. End with a short list of what you checked and found correct. Do not pad; do not invent findings.
           EOF
-          "$AGY" --model "$AGY_MODEL" --mode plan --sandbox --dangerously-skip-permissions \
-            --add-dir "$OUT" \
-            -p "Read $OUT/brief.md and do exactly what it says. Print the full review as your final answer." \
-            > "$OUT/review.md" 2> "$OUT/agy.err" || { echo "Antigravity stopped with an error ($(wc -l < "$OUT/agy.err") lines of error output, not printed here)"; exit 1; }
-          [ "$(wc -c < "$OUT/review.md")" -ge 400 ] || { echo "The review came back empty"; exit 1; }
+          # Antigravity can refuse a run for a moment (the plan is busy, the service hiccups).
+          # Try up to four times, waiting longer each time, and say why each try stopped.
+          # The reason is printed with every value of the sign-in taken out of it first.
+          say_why() {
+            values > "$PRIV/values.now"
+            { cat "$PRIV/values.before" "$PRIV/values.now"; } | sort -u > "$PRIV/values.scrub"
+            if [ -s "$PRIV/values.scrub" ]; then
+              tail -c 2000 "$OUT/agy.err" | grep -vFf "$PRIV/values.scrub" | cut -c1-300 || true
+            fi
+            : > "$PRIV/values.now"; : > "$PRIV/values.scrub"
+          }
+          DONE=0
+          for TRY in 1 2 3 4; do
+            RC=0
+            "$AGY" --model "$AGY_MODEL" --mode plan --sandbox --dangerously-skip-permissions \
+              --add-dir "$OUT" \
+              -p "Read $OUT/brief.md and do exactly what it says. Print the full review as your final answer." \
+              > "$OUT/review.md" 2> "$OUT/agy.err" || RC=$?
+            if [ "$RC" = 0 ] && [ "$(wc -c < "$OUT/review.md")" -ge 400 ]; then DONE=1; break; fi
+            echo "Try $TRY did not produce a review (exit $RC, $(wc -c < "$OUT/review.md") bytes of review). Antigravity said:"
+            say_why
+            [ "$TRY" = 4 ] || { echo "Waiting $((TRY * 120)) seconds before trying again"; sleep $((TRY * 120)); }
+          done
+          [ "$DONE" = 1 ] || { echo "Antigravity gave no review after four tries"; exit 1; }
           {
             echo "## Antigravity review of \`${GITHUB_SHA_SHORT:-$(git rev-parse --short=9 HEAD)}\`"
             echo
