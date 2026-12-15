@@ -213,8 +213,15 @@ func TestSealedCheck_TransientHTTP503NeverPostsFailed_AndLeftOffCleanupSuppress(
 }
 
 // Finding #20: client.getJSON must cap oversized JSON responses rather than
-// reading unbounded memory from a hostile server.
+// reading unbounded memory from a hostile server. The cap is 1 GiB so a large
+// normal backup's file list still reads; the test lowers it to stay small.
 func TestClientGetJSON_CapsOversizedResponse(t *testing.T) {
+	if maxJSONResponseBytes != 1<<30 {
+		t.Fatalf("maxJSONResponseBytes = %d, want 1 GiB", maxJSONResponseBytes)
+	}
+	saved := jsonResponseCap
+	jsonResponseCap = 16 << 20
+	defer func() { jsonResponseCap = saved }()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"success":true,"data":{"backup_id":"`)
