@@ -72,9 +72,13 @@ func SealArchivePartIndex(name string) (int, bool) {
 }
 
 // IsSealedLayoutName reports whether name belongs to the sealed snapshot layout
-// (seal.blob, any seal-archive-* file, or seal\pieces.didx).
+// (seal.blob, seal\pieces.didx, or a valid seal-archive-0001.blob..1000.blob part).
 func IsSealedLayoutName(name string) bool {
-	return name == SealHeaderFile || name == SealIndexFile || strings.HasPrefix(name, sealArchivePartPrefix)
+	if name == SealHeaderFile || name == SealIndexFile {
+		return true
+	}
+	_, ok := SealArchivePartIndex(name)
+	return ok
 }
 
 // SealKey is the 32-byte sealing root key derived from the owner's password
