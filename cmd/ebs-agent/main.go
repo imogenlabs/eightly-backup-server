@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/agent"
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
@@ -114,6 +115,10 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	}
 	if mode == "enroll" && (*token == "" || *out == "") {
 		fmt.Fprintln(stderr, "error: enroll needs -token and -out")
+		return 2
+	}
+	if len(restorePaths) > 0 && mode != "restore" {
+		fmt.Fprintln(stderr, "error: -path is only valid for restore")
 		return 2
 	}
 
@@ -367,7 +372,7 @@ func usage(w io.Writer) {
   ebs-agent enroll     -server HOST -port 8007 [-fingerprint SHA256] -token TOKEN -out /etc/ebs-agent.token
   ebs-agent seal-setup -recovery-key-out recovery-key.txt [-replace]
   ebs-agent backup     -server HOST -port 8007 -token TOKEN -datastore main [-seal] /etc /home --volume myapp_db
-  ebs-agent restore    -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt -dest /restore
+  ebs-agent restore    -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt -dest /restore [-path PATH]
   ebs-agent list       -server HOST -port 8007 -token TOKEN -datastore main -seal-password-file pw.txt [-ts TIMESTAMP] [-json]
   ebs-agent check      -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt [-time TIMESTAMP] [-scratch DIR] [-keep]
   ebs-agent version
@@ -400,15 +405,36 @@ func readKeyFile(path string) ([]byte, error) {
 	return mk[:], nil
 }
 
-var listPathReplacer = strings.NewReplacer(
-	`\`, `\\`,
-	"\n", `\n`,
-	"\r", `\r`,
-	"\t", `\t`,
-)
-
-// escapeListPath reversibly escapes control separators and backslashes in a
-// plain `ebs-agent list` path so each file stays on one tab-delimited line.
+// escapeListPath reversibly escapes control characters, ANSI/C1/bidi sequences,
+// invalid UTF-8 bytes, and backslashes in a plain `ebs-agent list` path so
+// untrusted names cannot inject terminal escape sequences or break line framing.
 func escapeListPath(p string) string {
-	return listPathReplacer.Replace(p)
+	var b strings.Builder
+	b.Grow(len(p))
+	for i := 0; i < len(p); {
+		r, size := utf8.DecodeRuneInString(p[i:])
+		if r == utf8.RuneError && size == 1 {
+			fmt.Fprintf(&b, `\x%02x`, p[i])
+			i++
+			continue
+		}
+		switch {
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		case (r >= 0x80 && r <= 0x9f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069):
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteString(p[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
 }

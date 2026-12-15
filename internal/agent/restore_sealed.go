@@ -386,6 +386,9 @@ func filterSealedRestore(allFiles []restoreFile, allMeta map[string]metaEntry, a
 
 	meta := make(map[string]metaEntry)
 	for p, e := range allMeta {
+		if e.Kind == kindFile && !keptFiles[p] {
+			continue
+		}
 		if matchesAny(p) {
 			meta[p] = e
 		}

@@ -208,7 +208,11 @@ func decodeSealedArchive(data []byte, backupType, backupID, backupTime string) (
 		e = e.fromWire()
 		e.filterWinFields()
 		if err := checkMetaEntry(e); err != nil {
-			if e.Kind == kindLink && runtime.GOOS == "windows" {
+			// On Windows, Unix symlinks whose paths contain ':' or '\' are
+			// skipped rather than failing the restore, but genuinely malformed
+			// link entries (bad path, missing/NUL target, bad attributes) must
+			// still be refused.
+			if e.Kind == kindLink && runtime.GOOS == "windows" && checkMetaEntryForOS(e, "linux") == nil {
 				a.Meta.Header.SkippedLinks++
 				a.Meta.Header.SkippedLinkPaths = append(a.Meta.Header.SkippedLinkPaths, e.Path)
 				continue

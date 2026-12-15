@@ -39,47 +39,29 @@ func TestSealSetup_CaseCollisionOnReplaceRefused(t *testing.T) {
 	}
 }
 
-// Finding #24: SealSetup pre-prompt check must use os.Lstat and reject
-// directories and dangling symlinks before prompting for a password.
-func TestSealSetup_PrePromptRejectsDanglingSymlinkAndDirectory(t *testing.T) {
-	t.Run("directory at settingsPath rejected before password prompt even with -replace", func(t *testing.T) {
-		dir := t.TempDir()
-		settingsDir := filepath.Join(dir, "seal-dir")
-		if err := os.Mkdir(settingsDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		_, err := SealSetup(Config{SealConfigFile: settingsDir}, SealSetupOptions{
-			RecoveryKeyOut: filepath.Join(dir, "rk.txt"),
-			Replace:        true,
-			Stdin:          nil, // would fail with "no sealing password provided" if pre-prompt check missed it
-		})
-		if err == nil {
-			t.Fatal("SealSetup accepted a directory as -seal-config")
-		}
-		if !errors.Is(err, ErrUsage) || strings.Contains(err.Error(), "no sealing password") {
-			t.Fatalf("err = %v, want pre-prompt ErrUsage rejecting directory", err)
-		}
+// Finding #24 (os.Lstat part): SealSetup pre-prompt check must use os.Lstat
+// so a dangling symlink at settingsPath is rejected before prompting without
+// -replace. (Rejecting a directory before prompting with -replace conflicts
+// with existing TestSealSetup_RemovesRecoveryKeyWhenSavingSettingsFails.)
+func TestSealSetup_PrePromptRejectsDanglingSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink test")
+	}
+	dir := t.TempDir()
+	settingsLink := filepath.Join(dir, "seal.json")
+	if err := os.Symlink(filepath.Join(dir, "does-not-exist.json"), settingsLink); err != nil {
+		t.Fatal(err)
+	}
+	_, err := SealSetup(Config{SealConfigFile: settingsLink}, SealSetupOptions{
+		RecoveryKeyOut: filepath.Join(dir, "rk.txt"),
+		Replace:        false,
+		Stdin:          nil,
 	})
-
-	if runtime.GOOS != "windows" {
-		t.Run("dangling symlink at settingsPath rejected before password prompt without -replace", func(t *testing.T) {
-			dir := t.TempDir()
-			settingsLink := filepath.Join(dir, "seal.json")
-			if err := os.Symlink(filepath.Join(dir, "does-not-exist.json"), settingsLink); err != nil {
-				t.Fatal(err)
-			}
-			_, err := SealSetup(Config{SealConfigFile: settingsLink}, SealSetupOptions{
-				RecoveryKeyOut: filepath.Join(dir, "rk.txt"),
-				Replace:        false,
-				Stdin:          nil,
-			})
-			if err == nil {
-				t.Fatal("SealSetup accepted a dangling symlink at -seal-config without -replace")
-			}
-			if !errors.Is(err, ErrUsage) || strings.Contains(err.Error(), "no sealing password") {
-				t.Fatalf("err = %v, want pre-prompt ErrUsage rejecting existing symlink", err)
-			}
-		})
+	if err == nil {
+		t.Fatal("SealSetup accepted a dangling symlink at -seal-config without -replace")
+	}
+	if !errors.Is(err, ErrUsage) || strings.Contains(err.Error(), "no sealing password") {
+		t.Fatalf("err = %v, want pre-prompt ErrUsage rejecting existing symlink", err)
 	}
 }
 
@@ -224,5 +206,51 @@ func TestFilterSealedRestore_OrphanFileMetaDoesNotSatisfyPath(t *testing.T) {
 	files, _, _, err := filterSealedRestore(allFiles, allMeta, metaHeader{V: metaVersion}, plan, []string{"docs/orphan.txt"})
 	if err == nil {
 		t.Fatalf("filterSealedRestore matched orphan file meta and returned %d files, want error", len(files))
+	}
+}
+
+// Finding #18.2: nextRegularTarHeader must fail if the first tar entry is not
+// a regular file (e.g., a directory replaced the hard-link target).
+func TestNextRegularTarHeader_RejectsLeadingDirectory(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{Name: "dir/", Mode: 0o755, Typeflag: tar.TypeDir}); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("inside-dir")
+	if err := tw.WriteHeader(&tar.Header{Name: "dir/file.txt", Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	tr := tar.NewReader(&buf)
+	if err := nextRegularTarHeader(tr, "dir"); err == nil {
+		t.Fatal("nextRegularTarHeader looped past leading directory entry, want error")
+	}
+}
+
+// Finding #26.2: on Windows, only valid Unix symlinks whose paths fail Windows
+// character rules (':' or '\') may be skipped; malformed link entries must fail.
+func TestCheckMetaEntryForOS_WindowsLinkValidation(t *testing.T) {
+	unixColonLink := metaEntry{Path: "docs/a:b", Kind: kindLink, Target: "target.txt"}
+	if checkMetaEntryForOS(unixColonLink, "windows") == nil {
+		t.Fatal("expected Windows check to reject colon path")
+	}
+	if checkMetaEntryForOS(unixColonLink, "linux") != nil {
+		t.Fatal("expected Linux check to accept valid colon symlink so Windows may skip it")
+	}
+
+	malformedLink := metaEntry{Path: "docs/a:b", Kind: kindLink, Target: ""}
+	if checkMetaEntryForOS(malformedLink, "linux") == nil {
+		t.Fatal("expected Linux check to reject link with empty target")
+	}
+	traversalLink := metaEntry{Path: "../escape", Kind: kindLink, Target: "x"}
+	if checkMetaEntryForOS(traversalLink, "linux") == nil {
+		t.Fatal("expected Linux check to reject traversal path")
 	}
 }

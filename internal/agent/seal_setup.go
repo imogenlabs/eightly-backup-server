@@ -96,7 +96,7 @@ func SealSetup(cfg Config, opts SealSetupOptions) (*SealSetupResult, error) {
 	}
 
 	existed := false
-	if _, err := os.Stat(settingsPath); err == nil {
+	if _, err := os.Lstat(settingsPath); err == nil {
 		existed = true
 		if !opts.Replace {
 			return nil, usageErr("sealing is already set up at %s; pass -replace to replace it (older sealed backups will still need the old password or recovery key)", settingsPath)
@@ -148,6 +148,15 @@ func SealSetup(cfg Config, opts SealSetupOptions) (*SealSetupResult, error) {
 	}
 	if err := proveRecoveryKeyFile(opts.RecoveryKeyOut, k); err != nil {
 		return nil, removeCreatedRecoveryKey(fmt.Errorf("verify recovery key at %s: %w", opts.RecoveryKeyOut, err))
+	}
+
+	// Guard against case-insensitive filesystems (APFS, NTFS, or case-insensitive
+	// Linux mounts) or hard/symlink aliases where saving settings would overwrite
+	// the newly written recovery key.
+	if rkInfo, err := os.Lstat(opts.RecoveryKeyOut); err == nil {
+		if setInfo, err := os.Lstat(settingsPath); err == nil && os.SameFile(rkInfo, setInfo) {
+			return nil, removeCreatedRecoveryKey(usageErr("-seal-config and -recovery-key-out refer to the same file (%s)", opts.RecoveryKeyOut))
+		}
 	}
 
 	settings := sealSettings{
@@ -395,7 +404,7 @@ func sameFilePath(a, b string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		return strings.EqualFold(absA, absB), nil
 	}
 	return absA == absB, nil

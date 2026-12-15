@@ -149,17 +149,23 @@ func openHelperTarFile(helper, relPath string) (io.ReadCloser, error) {
 		return nil, err
 	}
 	tr := tar.NewReader(stdout)
-	for {
-		h, err := tr.Next()
-		if err != nil {
-			cp.Process.Kill()
-			cp.Wait()
-			return nil, fmt.Errorf("read hard-linked volume file %s: %w %s", relPath, err, strings.TrimSpace(stderr.String()))
-		}
-		if h.Typeflag == tar.TypeReg {
-			return &helperFileReader{tr: tr, stdout: stdout, cp: cp, stderr: &stderr}, nil
-		}
+	if err := nextRegularTarHeader(tr, relPath); err != nil {
+		cp.Process.Kill()
+		cp.Wait()
+		return nil, fmt.Errorf("%w %s", err, strings.TrimSpace(stderr.String()))
 	}
+	return &helperFileReader{tr: tr, stdout: stdout, cp: cp, stderr: &stderr}, nil
+}
+
+func nextRegularTarHeader(tr *tar.Reader, relPath string) error {
+	h, err := tr.Next()
+	if err != nil {
+		return fmt.Errorf("read hard-linked volume file %s: %w", relPath, err)
+	}
+	if h.Typeflag != tar.TypeReg {
+		return fmt.Errorf("read hard-linked volume file %s: expected regular file, got tar type %q", relPath, h.Typeflag)
+	}
+	return nil
 }
 
 type helperFileReader struct {
@@ -212,8 +218,13 @@ func eachTarFile(r io.Reader, prefix string, rec *metaRecorder, each func(rel st
 	tr := tar.NewReader(r)
 	addMeta := func(e metaEntry) error {
 		rec.add(e)
-		if rec != nil && rec.limitErr != nil {
-			return rec.limitErr
+		if rec != nil {
+			if rec.conflict != nil {
+				return rec.conflict
+			}
+			if rec.limitErr != nil {
+				return rec.limitErr
+			}
 		}
 		return nil
 	}

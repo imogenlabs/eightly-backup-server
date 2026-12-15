@@ -410,6 +410,9 @@ func walkTree(root, prefix string, rec *metaRecorder) ([]fileEntry, int, error) 
 		if werr != nil {
 			return werr
 		}
+		if rec != nil && rec.limitErr != nil {
+			return rec.limitErr
+		}
 		rel, rerr := filepath.Rel(root, path)
 		if rerr != nil {
 			return rerr
@@ -447,6 +450,15 @@ func walkTree(root, prefix string, rec *metaRecorder) ([]fileEntry, int, error) 
 			}
 		default:
 			skipped++
+		}
+		if rec != nil {
+			if rec.limitErr != nil {
+				return rec.limitErr
+			}
+			if rec.maxEntries > 0 && len(out)+len(rec.entries) > rec.maxEntries {
+				rec.limitErr = usageErr("source has more than %d entries; split this into several backups with their own -id", rec.maxEntries)
+				return rec.limitErr
+			}
 		}
 		return nil
 	})
