@@ -3,11 +3,15 @@ name: Antigravity review
 # A second written review on every pull request, beside CodeRabbit. The Antigravity CLI
 # reads the whole checkout, read-only, on our own review runner and posts one comment.
 #
-# Safety: this runs from the base branch's copy of this file (pull_request_target), so a
-# pull request cannot change it, and it only runs for branches inside this repository.
-# A pull request from a fork is skipped. Nothing from the pull request is ever executed.
+# Safety: it only runs for branches inside this repository; a pull request from a fork
+# is skipped, and this repository already holds every outside contributor's workflow
+# run until one of us approves it. Nothing from the pull request is executed: the
+# reviewer reads files and runs git in a sandbox.
+#
+# The trigger is pull_request, not pull_request_target: GitHub only runs
+# pull_request_target from the default branch, so on dev it never started.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
