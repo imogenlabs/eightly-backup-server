@@ -495,21 +495,25 @@ func (s *sealedPieceStream) emitPiece(plain []byte) error {
 			return s.flush()
 		}
 	}
-	if sealedKeepaliveInterval > 0 && time.Since(s.lastContact) >= sealedKeepaliveInterval {
-		if len(s.batchIDs) > 0 {
-			return s.flush()
-		}
-		missing, err := s.client.CheckChunks(s.sessionID, []string{id})
-		if err != nil {
-			return err
-		}
-		if len(missing) > 0 {
-			if err := s.client.UploadChunkPlain(s.sessionID, id, sealed); err != nil {
+	if s.client != nil && sealedKeepaliveInterval > 0 {
+		if s.lastContact.IsZero() {
+			s.lastContact = time.Now()
+		} else if time.Since(s.lastContact) >= sealedKeepaliveInterval {
+			if len(s.batchIDs) > 0 {
+				return s.flush()
+			}
+			missing, err := s.client.CheckChunks(s.sessionID, []string{id})
+			if err != nil {
 				return err
 			}
-			s.chunksPushed++
+			if len(missing) > 0 {
+				if err := s.client.UploadChunkPlain(s.sessionID, id, sealed); err != nil {
+					return err
+				}
+				s.chunksPushed++
+			}
+			s.lastContact = time.Now()
 		}
-		s.lastContact = time.Now()
 	}
 	return nil
 }
