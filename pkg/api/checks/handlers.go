@@ -115,7 +115,7 @@ type reportRequest struct {
 	// report whose proof checks out is recorded as made with the key.
 	KeyProof string `json:"key_proof,omitempty"`
 	// SealProof is base64(chunkfmt.SignSealedCheckReport) for a sealed backup
-	// (path_format 3), verified against check_public_key in seal.blob.
+	// (path_format 3 or 4), verified against check_public_key in seal.blob.
 	SealProof string `json:"seal_proof,omitempty"`
 }
 

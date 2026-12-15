@@ -53,7 +53,7 @@ func (l *resettableLimitReader) Read(p []byte) (int, error) {
 			}
 			return 0, err
 		}
-		return 0, io.EOF
+		return 0, nil
 	}
 	if int64(len(p)) > l.left {
 		p = p[:l.left]
@@ -107,8 +107,12 @@ func decodeManifestEnvelopeStream(r io.Reader, path string, onFile func(chunkfmt
 		manifest   chunkfmt.Manifest
 	)
 
-	for dec.More() {
+	seenKeys := map[string]struct{}{}
+	for {
 		lr.Reset()
+		if !dec.More() {
+			break
+		}
 		ktok, err := dec.Token()
 		if err != nil {
 			return nil, err
@@ -117,6 +121,13 @@ func decodeManifestEnvelopeStream(r io.Reader, path string, onFile func(chunkfmt
 		if !ok {
 			return nil, fmt.Errorf("parse %s: expected object key", path)
 		}
+		if _, dup := seenKeys[key]; dup {
+			return nil, fmt.Errorf("parse %s: duplicate JSON key %q", path, key)
+		}
+		if len(seenKeys) >= 64 {
+			return nil, fmt.Errorf("parse %s: too many envelope JSON keys", path)
+		}
+		seenKeys[key] = struct{}{}
 		lr.Reset()
 		switch key {
 		case "success":
@@ -202,8 +213,12 @@ func decodeManifestObjectStream(dec *json.Decoder, lr *resettableLimitReader, wh
 		return false, fmt.Errorf("parse %s: expected manifest object", what)
 	}
 
-	for dec.More() {
+	seenKeys := map[string]struct{}{}
+	for {
 		lr.Reset()
+		if !dec.More() {
+			break
+		}
 		ktok, err := dec.Token()
 		if err != nil {
 			return false, err
@@ -212,6 +227,13 @@ func decodeManifestObjectStream(dec *json.Decoder, lr *resettableLimitReader, wh
 		if !ok {
 			return false, fmt.Errorf("parse %s: expected manifest key", what)
 		}
+		if _, dup := seenKeys[key]; dup {
+			return false, fmt.Errorf("parse %s: duplicate JSON key %q", what, key)
+		}
+		if len(seenKeys) >= 64 {
+			return false, fmt.Errorf("parse %s: too many manifest JSON keys", what)
+		}
+		seenKeys[key] = struct{}{}
 		lr.Reset()
 		switch key {
 		case "backup_type":
@@ -229,8 +251,12 @@ func decodeManifestObjectStream(dec *json.Decoder, lr *resettableLimitReader, wh
 			}
 			m.BackupTime = bt
 		case "files":
-			if err := decodeManifestFilesStream(dec, lr, what, onFile); err != nil {
+			nonNullArray, err := decodeManifestFilesStream(dec, lr, what, onFile)
+			if err != nil {
 				return false, err
+			}
+			if nonNullArray {
+				m.Files = []chunkfmt.ManifestFile{}
 			}
 		case "chunk_count":
 			if err := dec.Decode(&m.ChunkCount); err != nil {
@@ -274,31 +300,34 @@ func decodeManifestObjectStream(dec *json.Decoder, lr *resettableLimitReader, wh
 	return false, err
 }
 
-func decodeManifestFilesStream(dec *json.Decoder, lr *resettableLimitReader, what string, onFile func(chunkfmt.ManifestFile) error) error {
+func decodeManifestFilesStream(dec *json.Decoder, lr *resettableLimitReader, what string, onFile func(chunkfmt.ManifestFile) error) (bool, error) {
 	lr.Reset()
 	tok, err := dec.Token()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if tok == nil {
-		return nil // "files": null
+		return false, nil // "files": null
 	}
 	if d, ok := tok.(json.Delim); !ok || d != '[' {
-		return fmt.Errorf("parse %s: expected files array", what)
+		return false, fmt.Errorf("parse %s: expected files array", what)
 	}
-	for dec.More() {
+	for {
 		lr.Reset()
+		if !dec.More() {
+			break
+		}
 		var mf chunkfmt.ManifestFile
 		if err := dec.Decode(&mf); err != nil {
-			return err
+			return false, err
 		}
 		if onFile != nil {
 			if err := onFile(mf); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
 	lr.Reset()
 	_, err = dec.Token() // closing ']'
-	return err
+	return err == nil, err
 }

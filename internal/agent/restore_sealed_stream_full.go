@@ -10,12 +10,11 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
-
-	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 func restoreSealedStreamFull(c *client, cfg Config, typ, id, ts string, layout *sealedStreamLayout, dest string, log func(string)) (*RestoreResult, error) {
@@ -44,7 +43,7 @@ func executeSpilledFormat4Restore(c *client, cfg Config, id, ts string, spilled 
 		Verified:    true,
 		BackupID:    id,
 		BackupTime:  ts,
-		streamMode:  true,
+		stream:      &restoreStreamState{},
 	}
 	if spilled.leaderSet != nil {
 		leadersMap, lerr := newDiskStatMap(spilled.dir)
@@ -52,8 +51,8 @@ func executeSpilledFormat4Restore(c *client, cfg Config, id, ts string, spilled 
 			return nil, false, lerr
 		}
 		defer leadersMap.Close()
-		result.streamLeaders = leadersMap
-		result.streamIsLeader = func(rel string) bool {
+		result.stream.leaders = leadersMap
+		result.stream.isLeader = func(rel string) bool {
 			ok, gerr := spilled.leaderSet.Contains(rel)
 			return gerr == nil && ok
 		}
@@ -238,8 +237,12 @@ func executeSpilledFormat4Restore(c *client, cfg Config, id, ts string, spilled 
 			return fmt.Errorf("%s changed while the restore ran", d)
 		}
 		if beforeMap != nil {
-			if rec, _, ok, gerr := beforeMap.Get(d); gerr == nil && ok && rec.modeType.IsDir() {
-				if err := existingDesc.AddVal(d, 0, uint64(rec.mtimeNano)); err != nil {
+			rec, _, ok, gerr := beforeMap.Get(d)
+			if gerr != nil {
+				return gerr
+			}
+			if ok && rec.modeType.IsDir() {
+				if err := existingDesc.AddVal(d, 0, 0); err != nil {
 					return err
 				}
 			}
@@ -331,8 +334,13 @@ func executeSpilledFormat4Restore(c *client, cfg Config, id, ts string, spilled 
 		return result, false, err
 	}
 
-	// Step 2b: Restore hard-link followers via linkToLeader / writeRestoredFileFrom.
+	// Step 2b: Restore hard-link followers via linkToLeader / writeRestoredFileStream.
 	if spilled.deferredCount > 0 {
+		if result.stream.leaders != nil {
+			if ferr := result.stream.leaders.Freeze(); ferr != nil {
+				return result, false, ferr
+			}
+		}
 		defF, err := os.Open(spilled.deferredPath)
 		if err != nil {
 			return result, false, err
@@ -381,9 +389,9 @@ func executeSpilledFormat4Restore(c *client, cfg Config, id, ts string, spilled 
 							leadMe = &e
 						}
 					}
-					result.streamIsFollow = true
+					result.stream.isFollow = true
 					n, werr := writeStreamFileViaRestore(root, df.rel, before, df.size, df.startOff, df.wantSum, spilled.pieceDisk, cache, leadMe, pol, cfg.Overwrite, result)
-					result.streamIsFollow = false
+					result.stream.isFollow = false
 					if werr != nil {
 						return result, isSealedDataErr(werr), fmt.Errorf("%s: %w", df.rel, werr)
 					}
@@ -406,9 +414,9 @@ func executeSpilledFormat4Restore(c *client, cfg Config, id, ts string, spilled 
 					ownMe = &e
 				}
 			}
-			result.streamIsFollow = true
+			result.stream.isFollow = true
 			n, werr := writeStreamFileViaRestore(root, df.rel, before, df.size, df.startOff, df.wantSum, spilled.pieceDisk, cache, ownMe, pol, cfg.Overwrite, result)
-			result.streamIsFollow = false
+			result.stream.isFollow = false
 			if werr != nil {
 				return result, isSealedDataErr(werr), fmt.Errorf("%s: %w", df.rel, werr)
 			}
@@ -457,11 +465,18 @@ func executeSpilledFormat4Restore(c *client, cfg Config, id, ts string, spilled 
 			return result, false, err
 		}
 	}
-	var timeless []string
-	if err := existingDesc.Merge(func(d string, _ byte, mtimeU uint64) error {
+	var (
+		timeless      []string
+		timelessCount int
+	)
+	if err := existingDesc.Merge(func(d string, _ byte, _ uint64) error {
+		if beforeMap == nil {
+			return nil
+		}
 		name := filepath.FromSlash(d)
 		now, lerr := root.Lstat(name)
 		if lerr != nil {
+			timelessCount++
 			if len(timeless) < MaxLeftOffPaths {
 				timeless = append(timeless, d)
 			}
@@ -470,21 +485,31 @@ func executeSpilledFormat4Restore(c *client, cfg Config, id, ts string, spilled 
 		if !now.IsDir() {
 			return nil
 		}
-		if beforeMap != nil {
-			if rec, fi, ok, gerr := beforeMap.Get(d); gerr == nil && ok {
-				if fi != nil {
-					if !os.SameFile(fi, now) {
-						return nil
-					}
-				} else if rec.hasID {
-					curID, okID := statFileID(root, name, now)
-					if !okID || curID != rec.id {
-						return nil
-					}
-				}
-			}
+		rec, fi, ok, gerr := beforeMap.Get(d)
+		if gerr != nil {
+			return gerr
 		}
-		if cerr := root.Chtimes(name, time.Time{}, time.Unix(0, int64(mtimeU))); cerr != nil {
+		if !ok {
+			return nil
+		}
+		var origMTime time.Time
+		if fi != nil {
+			if !os.SameFile(fi, now) {
+				return nil
+			}
+			origMTime = fi.ModTime()
+		} else {
+			if !rec.hasID {
+				return nil
+			}
+			curID, okID := statFileID(root, name, now)
+			if !okID || curID != rec.id {
+				return nil
+			}
+			origMTime = rec.modTime()
+		}
+		if cerr := root.Chtimes(name, time.Time{}, origMTime); cerr != nil {
+			timelessCount++
 			if len(timeless) < MaxLeftOffPaths {
 				timeless = append(timeless, d)
 			}
@@ -493,8 +518,8 @@ func executeSpilledFormat4Restore(c *client, cfg Config, id, ts string, spilled 
 	}); err != nil {
 		return result, false, err
 	}
-	if len(timeless) > 0 {
-		logf("could not put back the modification time of %d folder(s) that were already there (they belong to another user, or could not be read): %s", len(timeless), strings.Join(timeless, ", "))
+	if timelessCount > 0 {
+		logf("could not put back the modification time of %d folder(s) that were already there (they belong to another user, or could not be read): %s", timelessCount, strings.Join(timeless, ", "))
 	}
 
 	result.Folders = createdCount
@@ -595,6 +620,12 @@ func precheckStream(root *os.Root, spilled *spilledFormat4Archive, metaF *os.Fil
 		return nil, false, fmt.Errorf("refusing to restore: %d item(s) already exist in %s (%s); restore into an empty folder, or pass -overwrite to replace them",
 			existingCount, dest, strings.Join(firstExisting, ", "))
 	}
+	if beforeMap != nil {
+		if ferr := beforeMap.Freeze(); ferr != nil {
+			_ = beforeMap.Close()
+			return nil, false, ferr
+		}
+	}
 	return beforeMap, anyWinReplaces, nil
 }
 
@@ -615,6 +646,9 @@ func checkCollisionsStream(root *os.Root, spilled *spilledFormat4Archive) error 
 				}
 				folds = folderFoldsCase(root, dir)
 				probed[dir] = folds
+			}
+			if !folds && (!isASCII(prevFull) || !isASCII(full)) {
+				folds = folderFoldsPair(root, dir, path.Base(prevFull), path.Base(full))
 			}
 			if folds {
 				return fmt.Errorf("refusing to restore: %q and %q are the same name in that folder on this file system; restore onto one that tells them apart", prevFull, full)
@@ -667,10 +701,11 @@ func readCreatedDirRecAt(f *os.File, off uint64, scratch *[]byte) (string, uint6
 	if _, err := f.ReadAt(hdr[:], int64(off)); err != nil {
 		return "", noMetaOffset, fileID{}, err
 	}
-	n := int(binary.LittleEndian.Uint32(hdr[0:4]))
-	if n > maxSealedPathBytes {
-		return "", noMetaOffset, fileID{}, fmt.Errorf("created dir path length %d exceeds limit", n)
+	nU := binary.LittleEndian.Uint32(hdr[0:4])
+	if nU > uint32(maxSealedPathBytes) {
+		return "", noMetaOffset, fileID{}, fmt.Errorf("created dir path length %d exceeds limit", nU)
 	}
+	n := int(nU)
 	if cap(*scratch) < n {
 		*scratch = make([]byte, n)
 	}
@@ -748,52 +783,44 @@ func finishStreamFolders(root *os.Root, createdF *os.File, createdDesc *pathKind
 	return firstErr
 }
 
+// streamSealedFileBody streams [startOff, startOff+size) from pieceDisk and
+// cache into w in O(1) RAM while verifying exact byte count and SHA-256.
+func streamSealedFileBody(w io.Writer, startOff, size int64, wantSum string, pieceDisk *sealedPieceIndexDisk, cache *sealedPieceCache) (int64, error) {
+	if size == 0 {
+		if wantSum != emptyFileSHA256 {
+			return 0, sealedDataError{errors.New("empty file SHA-256 mismatch")}
+		}
+		return 0, nil
+	}
+	h := sha256.New()
+	var written int64
+	if err := pieceDisk.ForEachInRange(startOff, size, func(sl streamPieceSlice) error {
+		plain, gerr := cache.get(sl.PieceID, sl.PieceSize)
+		if gerr != nil {
+			return gerr
+		}
+		if sl.From < 0 || sl.To < sl.From || sl.To > int64(len(plain)) {
+			return sealedDataError{fmt.Errorf("sealed piece range [%d:%d] out of bounds for length %d", sl.From, sl.To, len(plain))}
+		}
+		chunk := plain[sl.From:sl.To]
+		h.Write(chunk)
+		n, werr := w.Write(chunk)
+		written += int64(n)
+		return werr
+	}); err != nil {
+		return written, err
+	}
+	if written != size || hex.EncodeToString(h.Sum(nil)) != wantSum {
+		return written, sealedDataError{errors.New("restored file contents do not match archive SHA-256")}
+	}
+	return written, nil
+}
+
 func writeStreamFileViaRestore(root *os.Root, rel string, before os.FileInfo, size, startOff int64, wantSum string, pieceDisk *sealedPieceIndexDisk, cache *sealedPieceCache, me *metaEntry, pol metaPolicy, overwrite bool, res *RestoreResult) (int64, error) {
 	if size == 0 && wantSum != emptyFileSHA256 {
 		return 0, sealedDataError{errors.New("empty file SHA-256 mismatch")}
 	}
-	slices, err := pieceDisk.LookupRange(startOff, size)
-	if err != nil {
-		return 0, sealedDataError{err}
-	}
-	entries := make([]chunkfmt.DynamicEntry, len(slices))
-	var off uint64
-	for rIdx, sl := range slices {
-		var dig [32]byte
-		binary.BigEndian.PutUint64(dig[0:8], uint64(rIdx))
-		off += uint64(sl.To - sl.From)
-		entries[rIdx] = chunkfmt.DynamicEntry{EndOffset: off, Digest: dig}
-	}
-	h := sha256.New()
-	nextIdx := 0
-	var totalBytes int64
-	fetch := func(digHex string) ([]byte, error) {
-		raw, derr := hex.DecodeString(digHex)
-		if derr != nil || len(raw) != 32 {
-			return nil, sealedDataError{fmt.Errorf("unknown sealed piece slice %s", digHex)}
-		}
-		rIdx := int(binary.BigEndian.Uint64(raw[0:8]))
-		if rIdx != nextIdx || rIdx < 0 || rIdx >= len(slices) {
-			return nil, sealedDataError{errors.New("out-of-order sealed piece range read")}
-		}
-		sl := slices[rIdx]
-		plain, gerr := cache.get(sl.PieceID, sl.PieceSize)
-		if gerr != nil {
-			return nil, gerr
-		}
-		if sl.From < 0 || sl.To < sl.From || sl.To > int64(len(plain)) {
-			return nil, sealedDataError{fmt.Errorf("sealed piece range [%d:%d] out of bounds for length %d", sl.From, sl.To, len(plain))}
-		}
-		chunk := plain[sl.From:sl.To]
-		h.Write(chunk)
-		totalBytes += int64(len(chunk))
-		nextIdx++
-		if rIdx == len(slices)-1 {
-			if totalBytes != size || hex.EncodeToString(h.Sum(nil)) != wantSum {
-				return nil, sealedDataError{errors.New("restored file contents do not match archive SHA-256")}
-			}
-		}
-		return chunk, nil
-	}
-	return writeRestoredFileFrom(root, rel, before, entries, fetch, me, pol, overwrite, res)
+	return writeRestoredFileStream(root, rel, before, nil, func(w io.Writer) (int64, error) {
+		return streamSealedFileBody(w, startOff, size, wantSum, pieceDisk, cache)
+	}, me, pol, overwrite, res)
 }

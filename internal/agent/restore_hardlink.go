@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -159,10 +160,10 @@ func (r *RestoreResult) othersAreFollowers(root *os.Root, name string, fi os.Fil
 // restored from their own indexes.
 func (r *RestoreResult) inPlaceUnsafe(root *os.Root, rel, name string, entries []chunkfmt.DynamicEntry) (bool, error) {
 	_, follower := r.followerOf[rel]
-	if r.streamIsFollow {
+	if r.stream != nil && r.stream.isFollow {
 		follower = true
 	}
-	isLeader := len(r.groups[rel]) > 0 || (r.streamIsLeader != nil && r.streamIsLeader(rel))
+	isLeader := len(r.groups[rel]) > 0 || (r.stream != nil && r.stream.isLeader != nil && r.stream.isLeader(rel))
 	if !isLeader && !follower {
 		return false, nil
 	}
@@ -218,24 +219,8 @@ func (r *RestoreResult) publishedFile(root *os.Root, name string) (os.FileInfo, 
 	if err != nil || !cur.Mode().IsRegular() {
 		return nil, false
 	}
-	if r.streamMode {
-		if r.streamLeaders == nil {
-			return nil, false
-		}
-		rec, fi, ok, gerr := r.streamLeaders.Get(filepath.ToSlash(name))
-		if gerr != nil || !ok {
-			return nil, false
-		}
-		if fi != nil {
-			if sameItem(fi, cur) {
-				return fi, true
-			}
-			return nil, false
-		}
-		if rec.matches(root, name, cur) {
-			return cur, true
-		}
-		return nil, false
+	if r.stream != nil {
+		return r.publishedStreamFile(root, name, cur)
 	}
 	base := filepath.Base(name)
 	for _, p := range r.published[filepath.Dir(name)][foldName(base)] {
@@ -289,6 +274,30 @@ func restoreFollower(root *os.Root, rel, lead string, before os.FileInfo, own, l
 			me = &c
 		}
 		n, werr := writeRestoredFileFrom(root, rel, before, own, fetch, me, pol, overwrite, res)
+		return n, false, werr
+	}
+	return 0, false, err
+}
+
+func restoreFollowerStream(root *os.Root, rel, lead string, before os.FileInfo, sameContent bool, writeBody func(io.Writer) (int64, error), ownMe, leadMe *metaEntry, pol metaPolicy, overwrite bool, res *RestoreResult) (int64, bool, error) {
+	if !sameContent {
+		n, err := writeRestoredFileStream(root, rel, before, nil, writeBody, ownMe, pol, overwrite, res)
+		return n, false, err
+	}
+	err := linkToLeader(root, rel, lead, before, overwrite, res)
+	switch {
+	case err == nil:
+		return 0, true, nil
+	case errors.Is(err, errNoHardLink):
+		res.Unlinked++
+		res.leftOff(LeftHardLinks, rel)
+		me := leadMe
+		if leadMe != nil {
+			c := *leadMe
+			c.Path = rel
+			me = &c
+		}
+		n, werr := writeRestoredFileStream(root, rel, before, nil, writeBody, me, pol, overwrite, res)
 		return n, false, werr
 	}
 	return 0, false, err

@@ -24,7 +24,7 @@ type BackupGroup struct {
 	// the stale-backup alert's threshold, so the page and the alert agree.
 	Overdue bool `json:"overdue"`
 	// Sealed is true when the newest finished backup in this group uses sealed
-	// path_format 3: the server cannot list or open its files.
+	// path formats 3 or 4: the server cannot list or open its files.
 	Sealed bool `json:"sealed,omitempty"`
 }
 

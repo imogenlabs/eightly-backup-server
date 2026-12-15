@@ -271,7 +271,7 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 	}
 	for _, e := range rec.entries {
 		if err := mw.WriteEntry(e); err != nil {
-			_ = mw.Close()
+			mw.Abort()
 			return nil, err
 		}
 	}

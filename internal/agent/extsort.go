@@ -270,6 +270,7 @@ const (
 	pathKindMetaFile     byte = 4 // file metadata entry (allowed alongside pathKindFile)
 	pathKindHardFollower byte = 5 // auxiliary marker: path is a hard-link follower (e.Hard != "")
 	pathKindHardTarget   byte = 6 // auxiliary marker: path is referenced as e.Hard target
+	pathKindSkippedLink  byte = 7 // symlink skipped on Windows: still enforces path uniqueness/non-collision
 )
 
 type pathRec struct {
@@ -368,10 +369,11 @@ func readPathRec(br *bufio.Reader, scratch *[]byte) (pathRec, bool, error) {
 	if err != nil {
 		return pathRec{}, false, err
 	}
-	n := int(binary.LittleEndian.Uint32(hdr[0:4]))
-	if n > maxSealedPathBytes {
-		return pathRec{}, false, fmt.Errorf("external sort path length %d exceeds limit", n)
+	nU := binary.LittleEndian.Uint32(hdr[0:4])
+	if nU > uint32(maxSealedPathBytes) {
+		return pathRec{}, false, fmt.Errorf("external sort path length %d exceeds limit", nU)
 	}
+	n := int(nU)
 	if cap(*scratch) < n {
 		*scratch = make([]byte, n)
 	}
@@ -414,6 +416,7 @@ func (s *pathKindSorter) flushRun() error {
 		return err
 	}
 	s.runs = append(s.runs, name)
+	clear(s.buf)
 	s.buf = s.buf[:0]
 	s.bufBytes = 0
 	return nil
@@ -555,7 +558,7 @@ func pathKindLabel(k byte) string {
 	switch k {
 	case pathKindDir:
 		return "folder"
-	case pathKindLink:
+	case pathKindLink, pathKindSkippedLink:
 		return "symbolic link"
 	default:
 		return "file"
@@ -673,9 +676,9 @@ func validateSortedTreeDetailed(s *pathKindSorter, onFileMeta func(fileIdx, meta
 				prevHasMeta = true
 				prevMetaKind = kind
 				prevMetaOff = val
-			case pathKindDir, pathKindLink:
+			case pathKindDir, pathKindLink, pathKindSkippedLink:
 				if prevHasMeta {
-					if prevMetaKind == kind {
+					if prevMetaKind == kind || (prevMetaKind == pathKindLink && kind == pathKindSkippedLink) || (prevMetaKind == pathKindSkippedLink && kind == pathKindLink) {
 						return fmt.Errorf("metadata: %q is listed twice", p)
 					}
 					return fmt.Errorf("%q is in the backup as both a %s and a %s", p, pathKindLabel(prevMetaKind), pathKindLabel(kind))
@@ -699,15 +702,6 @@ func validateSortedTreeDetailed(s *pathKindSorter, onFileMeta func(fileIdx, meta
 
 		if err := flushGroup(); err != nil {
 			return err
-		}
-
-		if !isAux {
-			// New path: also double-check stack against exact ancestors if any remained.
-			for _, anc := range nonDirs {
-				if strings.HasPrefix(p, anc.path+"/") {
-					return fmt.Errorf("%q is a %s in the backup but holds %q", anc.path, pathKindLabel(anc.kind), p)
-				}
-			}
 		}
 
 		prevPath = p
@@ -743,7 +737,7 @@ func validateSortedTreeDetailed(s *pathKindSorter, onFileMeta func(fileIdx, meta
 // collectParentDirs adds every ancestor folder of p to sorter (used when
 // building the folder creation list for streaming restore).
 func addParentDirs(p string, emit func(dir string) error) error {
-	for dir := path.Dir(p); dir != "."; dir = path.Dir(dir) {
+	for dir := path.Dir(p); dir != "." && dir != "/"; dir = path.Dir(dir) {
 		if err := emit(dir); err != nil {
 			return err
 		}

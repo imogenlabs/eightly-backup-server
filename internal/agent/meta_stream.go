@@ -26,6 +26,10 @@ var maxMetaPartDownload int64 = 128 << 20
 // fixed-size parts (metaPartSize) and emits each finished part via emitPart.
 // Peak memory stays bounded to one part buffer plus the zstd encoder regardless
 // of how many entries or parts are written.
+// errMetaAborted is the sticky error installed by Abort so flushing the zstd
+// encoder releases resources without invoking emit.
+var errMetaAborted = errors.New("metadata stream writer aborted")
+
 type metaStreamWriter struct {
 	emit    func(partIdx int, partData []byte) error
 	partIdx int
@@ -33,6 +37,7 @@ type metaStreamWriter struct {
 	zw      *zstd.Encoder
 	lineBuf bytes.Buffer
 	enc     *json.Encoder
+	err     error
 	closed  bool
 }
 
@@ -42,6 +47,9 @@ type partSink struct {
 
 func (s partSink) Write(p []byte) (int, error) {
 	w := s.w
+	if w.err != nil {
+		return 0, w.err
+	}
 	total := 0
 	for len(p) > 0 {
 		space := metaPartSize - len(w.partBuf)
@@ -68,13 +76,19 @@ func (s partSink) Write(p []byte) (int, error) {
 }
 
 func (w *metaStreamWriter) flushPart() error {
+	if w.err != nil {
+		return w.err
+	}
 	if len(w.partBuf) == 0 {
 		return nil
 	}
-	err := w.emit(w.partIdx, w.partBuf)
+	if err := w.emit(w.partIdx, w.partBuf); err != nil {
+		w.err = err
+		return err
+	}
 	w.partIdx++
 	w.partBuf = w.partBuf[:0]
-	return err
+	return nil
 }
 
 func newMetaStreamWriter(h metaHeader, emit func(partIdx int, partData []byte) error) (*metaStreamWriter, error) {
@@ -97,15 +111,16 @@ func newMetaStreamWriter(h metaHeader, emit func(partIdx int, partData []byte) e
 
 	w.lineBuf.Reset()
 	if err := w.enc.Encode(h); err != nil {
-		_ = zw.Close()
+		w.Abort()
 		return nil, err
 	}
 	if w.lineBuf.Len() > maxMetaLine {
-		_ = zw.Close()
+		w.Abort()
 		return nil, errMetaTooLarge
 	}
 	if _, err := w.zw.Write(w.lineBuf.Bytes()); err != nil {
-		_ = zw.Close()
+		w.err = err
+		w.Abort()
 		return nil, err
 	}
 	return w, nil
@@ -115,25 +130,58 @@ func (w *metaStreamWriter) WriteEntry(e metaEntry) error {
 	if w.closed {
 		return errors.New("metadata stream writer is closed")
 	}
+	if w.err != nil {
+		return w.err
+	}
 	w.lineBuf.Reset()
 	if err := w.enc.Encode(e.toWire()); err != nil {
+		w.err = err
 		return err
 	}
 	if w.lineBuf.Len() > maxMetaLine {
+		w.err = errMetaTooLarge
 		return errMetaTooLarge
 	}
-	_, err := w.zw.Write(w.lineBuf.Bytes())
-	return err
+	if _, err := w.zw.Write(w.lineBuf.Bytes()); err != nil {
+		w.err = err
+		return err
+	}
+	return nil
+}
+
+// Abort releases the zstd encoder without emitting any buffered or trailing
+// part bytes. Safe to call after a WriteEntry failure or multiple times.
+func (w *metaStreamWriter) Abort() {
+	if w == nil || w.closed {
+		return
+	}
+	w.closed = true
+	if w.err == nil {
+		w.err = errMetaAborted
+	}
+	w.partBuf = nil
+	if w.zw != nil {
+		_ = w.zw.Close()
+		w.zw = nil
+	}
 }
 
 func (w *metaStreamWriter) Close() error {
 	if w.closed {
-		return nil
+		return w.err
+	}
+	if w.err != nil {
+		err := w.err
+		w.Abort()
+		return err
 	}
 	w.closed = true
 	if err := w.zw.Close(); err != nil {
+		w.err = err
+		w.zw = nil
 		return err
 	}
+	w.zw = nil
 	return w.flushPart()
 }
 
@@ -146,6 +194,10 @@ func decodeMetaStream(r io.Reader, onEntry func(metaEntry) error) (metaHeader, e
 }
 
 func decodeMetaStreamForOS(r io.Reader, goos string, onEntry func(metaEntry) error) (metaHeader, error) {
+	return decodeMetaStreamWithLimit(r, goos, 0, onEntry)
+}
+
+func decodeMetaStreamWithLimit(r io.Reader, goos string, maxDecompressedBytes int64, onEntry func(metaEntry) error) (metaHeader, error) {
 	var h metaHeader
 	zr, err := zstd.NewReader(r,
 		zstd.WithDecoderMaxMemory(64<<20),
@@ -156,9 +208,19 @@ func decodeMetaStreamForOS(r io.Reader, goos string, onEntry func(metaEntry) err
 	}
 	defer zr.Close()
 
-	sc := bufio.NewScanner(zr)
+	var decReader io.Reader = zr
+	var cr *capReader
+	if maxDecompressedBytes > 0 {
+		cr = &capReader{r: zr, left: maxDecompressedBytes}
+		decReader = cr
+	}
+
+	sc := bufio.NewScanner(decReader)
 	sc.Buffer(make([]byte, 64<<10), maxMetaLine)
 	if !sc.Scan() {
+		if cr != nil && cr.hitLimit {
+			return h, errMetaTooLarge
+		}
 		if err := sc.Err(); err != nil {
 			if errors.Is(err, bufio.ErrTooLong) {
 				return h, errMetaTooLarge
@@ -168,6 +230,9 @@ func decodeMetaStreamForOS(r io.Reader, goos string, onEntry func(metaEntry) err
 		return h, errors.New("empty")
 	}
 	if err := json.Unmarshal(sc.Bytes(), &h); err != nil {
+		if cr != nil && cr.hitLimit {
+			return h, errMetaTooLarge
+		}
 		return h, fmt.Errorf("header: %w", err)
 	}
 	if h.V != metaVersion {
@@ -177,14 +242,19 @@ func decodeMetaStreamForOS(r io.Reader, goos string, onEntry func(metaEntry) err
 	for sc.Scan() {
 		var e metaEntry
 		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
+			if cr != nil && cr.hitLimit {
+				return h, errMetaTooLarge
+			}
 			return h, err
 		}
 		e = e.fromWire()
-		e.filterWinFields()
+		e.filterWinFieldsForOS(goos)
 		if err := checkMetaEntryForOS(e, goos); err != nil {
-			if e.Kind == kindLink && goos == "windows" {
+			if goos == "windows" && canSkipWindowsLink(e) {
 				h.SkippedLinks++
-				h.SkippedLinkPaths = append(h.SkippedLinkPaths, e.Path)
+				if len(h.SkippedLinkPaths) < MaxLeftOffPaths {
+					h.SkippedLinkPaths = append(h.SkippedLinkPaths, e.Path)
+				}
 				continue
 			}
 			return h, err
@@ -234,10 +304,15 @@ func newMetaPartStreamReader(parts map[int]chunkfmt.ManifestFile, fetch func(fil
 
 func (r *metaPartStreamReader) Read(p []byte) (int, error) {
 	for len(r.buf) == 0 {
+		// Release the previous part's backing array before fetching the next one.
+		r.buf = nil
 		if r.next >= len(r.parts) {
 			return 0, io.EOF
 		}
 		mf := r.parts[r.next]
+		if mf.Size < 0 {
+			return 0, fmt.Errorf("%s declares negative size %d", mf.Filename, mf.Size)
+		}
 		if mf.Size > maxMetaPartDownload {
 			return 0, fmt.Errorf("%w: %s declares %d bytes, limit is %d", errResponseTooLarge, mf.Filename, mf.Size, maxMetaPartDownload)
 		}

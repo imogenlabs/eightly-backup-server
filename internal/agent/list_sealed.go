@@ -58,7 +58,7 @@ func ListStream(cfg Config, timestamp string, emit func(SealedFileEntry) error) 
 		id = hostname()
 	}
 	c := newRestoreClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
-	manifest, ts, err := resolveSnapshotManifest(c, cfg.Datastore, "host", id, timestamp)
+	manifest, ts, err := resolveSnapshotManifestForSealed(c, cfg.Datastore, "host", id, timestamp, true)
 	if err != nil {
 		return err
 	}

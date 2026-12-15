@@ -306,11 +306,12 @@ func readStrPairRec(br *bufio.Reader, scratch *[]byte) (strPairRec, bool, error)
 	if err != nil {
 		return strPairRec{}, false, err
 	}
-	n1 := int(binary.LittleEndian.Uint32(hdr[0:4]))
-	n2 := int(binary.LittleEndian.Uint32(hdr[4:8]))
-	if n1 > maxSealedPathBytes*2 || n2 > maxSealedPathBytes*2 {
-		return strPairRec{}, false, fmt.Errorf("external sort string pair length (%d,%d) exceeds limit", n1, n2)
+	n1U := binary.LittleEndian.Uint32(hdr[0:4])
+	n2U := binary.LittleEndian.Uint32(hdr[4:8])
+	if n1U > uint32(maxSealedPathBytes*2) || n2U > uint32(maxSealedPathBytes*2) {
+		return strPairRec{}, false, fmt.Errorf("external sort string pair length (%d,%d) exceeds limit", n1U, n2U)
 	}
+	n1, n2 := int(n1U), int(n2U)
 	tot := n1 + n2
 	if cap(*scratch) < tot {
 		*scratch = make([]byte, tot)
@@ -354,6 +355,7 @@ func (s *strPairSorter) flushRun() error {
 		return err
 	}
 	s.runs = append(s.runs, name)
+	clear(s.buf)
 	s.buf = s.buf[:0]
 	s.bufBytes = 0
 	return nil

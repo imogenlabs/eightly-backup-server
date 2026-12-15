@@ -40,6 +40,14 @@ const (
 // lower it to exercise multi-part streaming.
 var metaPartSize = 64 << 20
 
+// Limits on the buffering decodeMeta wrapper used by unsealed restores (which
+// materialize entries into a map). Streaming decodeMetaStream imposes only
+// per-record bounds. Package vars so tests can lower them without huge inputs.
+var (
+	maxBufferedMetaBytes   int64 = 2 << 30
+	maxBufferedMetaEntries       = 20_000_000
+)
+
 // metaHeader is the first line of the metadata. OS is where the backup was
 // made: extended attribute names only mean something on the same system.
 type metaHeader struct {
@@ -194,7 +202,45 @@ type metaRecorder struct {
 	onEntry func(metaEntry) error
 }
 
-// add records an entry once: two sources with the same folder name share it.
+// sanitizeMeta drops invalid or oversized Windows fields, macOS ACLs, and
+// extended attributes from e, incrementing rec.droppedAttrs for each dropped
+// attribute when rec is non-nil.
+func sanitizeMeta(e metaEntry, rec *metaRecorder) metaEntry {
+	e.filterWinFields()
+	if e.ACL != nil && (len(*e.ACL) > maxMacACL || strings.ContainsRune(*e.ACL, 0) || !utf8.ValidString(*e.ACL)) {
+		e.ACL = nil
+		if rec != nil {
+			rec.droppedAttrs++
+		}
+	}
+	for k := range e.Xattrs {
+		if !utf8.ValidString(k) {
+			delete(e.Xattrs, k)
+			if rec != nil {
+				rec.droppedAttrs++
+			}
+		}
+	}
+	if len(e.Xattrs) > 0 {
+		names := make([]string, 0, len(e.Xattrs))
+		for k := range e.Xattrs {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		size := 0
+		for _, k := range names {
+			size += len(k) + len(e.Xattrs[k])
+			if size > maxXattrsPerItem {
+				delete(e.Xattrs, k)
+				if rec != nil {
+					rec.droppedAttrs++
+				}
+			}
+		}
+	}
+	return e
+}
+
 // Two sources that put anything else at one path (a folder and a file, two
 // links) are a conflict. Attributes over the per-item limit a restore accepts
 // are left out and counted, so a backup never holds something no restore
@@ -221,32 +267,7 @@ func (r *metaRecorder) add(e metaEntry) {
 		}
 		r.seen[e.Path] = e.Kind
 	}
-	e.filterWinFields()
-	if e.ACL != nil && (len(*e.ACL) > maxMacACL || strings.ContainsRune(*e.ACL, 0) || !utf8.ValidString(*e.ACL)) {
-		e.ACL = nil
-		r.droppedAttrs++
-	}
-	for k := range e.Xattrs {
-		if !utf8.ValidString(k) {
-			delete(e.Xattrs, k)
-			r.droppedAttrs++
-		}
-	}
-	if len(e.Xattrs) > 0 {
-		names := make([]string, 0, len(e.Xattrs))
-		for k := range e.Xattrs {
-			names = append(names, k)
-		}
-		sort.Strings(names)
-		size := 0
-		for _, k := range names {
-			size += len(k) + len(e.Xattrs[k])
-			if size > maxXattrsPerItem {
-				delete(e.Xattrs, k)
-				r.droppedAttrs++
-			}
-		}
-	}
+	e = sanitizeMeta(e, r)
 	switch e.Kind {
 	case kindLink:
 		r.links++
@@ -308,18 +329,6 @@ func metaPartIndex(name string) (int, bool) {
 // what a restore will read, so the backup stops rather than store it.
 var errMetaTooLarge = errors.New("the list of folders, links and permissions is too large to store; back up fewer items per run")
 
-// countingWriter counts what passes through it.
-type countingWriter struct {
-	w io.Writer
-	n int64
-}
-
-func (c *countingWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	c.n += int64(n)
-	return n, err
-}
-
 // encodeMeta writes the entries as compressed JSON lines, split into parts. It
 // enforces the limits decodeMeta applies, so a backup never stores metadata a
 // restore would refuse.
@@ -338,7 +347,7 @@ func encodeMetaWith(h metaHeader, entries []metaEntry) ([][]byte, error) {
 	}
 	for _, e := range entries {
 		if err := w.WriteEntry(e); err != nil {
-			_ = w.Close()
+			w.Abort()
 			return nil, err
 		}
 	}
@@ -348,11 +357,14 @@ func encodeMetaWith(h metaHeader, entries []metaEntry) ([][]byte, error) {
 	return parts, nil
 }
 
-// decodeMeta reads compressed JSON lines, refusing any entry over per-record
-// limits or whose path or target is unsafe.
+// decodeMeta reads compressed JSON lines into a map, enforcing both per-record
+// bounds and total decompressed byte / entry limits against hostile streams.
 func decodeMeta(r io.Reader) (metaHeader, map[string]metaEntry, error) {
 	out := map[string]metaEntry{}
-	h, err := decodeMetaStream(r, func(e metaEntry) error {
+	h, err := decodeMetaStreamWithLimit(r, runtime.GOOS, maxBufferedMetaBytes, func(e metaEntry) error {
+		if len(out) >= maxBufferedMetaEntries {
+			return errors.New("too many entries")
+		}
 		if _, dup := out[e.Path]; dup {
 			return fmt.Errorf("%q is listed twice", e.Path)
 		}
@@ -368,8 +380,9 @@ func decodeMeta(r io.Reader) (metaHeader, map[string]metaEntry, error) {
 // capReader reads at most left bytes and then fails, so data over the limit is
 // an error rather than a stream that seems to end early.
 type capReader struct {
-	r    io.Reader
-	left int64
+	r        io.Reader
+	left     int64
+	hitLimit bool
 }
 
 func (c *capReader) Read(p []byte) (int, error) {
@@ -377,12 +390,13 @@ func (c *capReader) Read(p []byte) (int, error) {
 		var one [1]byte
 		n, err := c.r.Read(one[:])
 		if n > 0 {
+			c.hitLimit = true
 			return 0, errMetaTooLarge
 		}
-		if err != nil && err != io.EOF {
+		if err != nil {
 			return 0, err
 		}
-		return 0, io.EOF
+		return 0, nil
 	}
 	if int64(len(p)) > c.left {
 		p = p[:c.left]
@@ -390,6 +404,44 @@ func (c *capReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.left -= int64(n)
 	return n, err
+}
+
+// canSkipWindowsLink reports whether a symlink entry that failed Windows path
+// or link-target checks may be safely skipped on Windows rather than failing
+// the restore. It still refuses unsafe/traversal paths, NUL bytes, oversized
+// link targets, and malformed metadata fields.
+func canSkipWindowsLink(e metaEntry) bool {
+	if e.Kind != kindLink || !validRestorePathForOS(e.Path, "linux") {
+		return false
+	}
+	if e.Target != "" && (len(e.Target) > maxLinkTarget || strings.ContainsRune(e.Target, 0)) {
+		return false
+	}
+	if e.Hard != "" {
+		return false
+	}
+	if e.Mode != nil && *e.Mode&^0o7777 != 0 {
+		return false
+	}
+	if (e.UID != nil && *e.UID < 0) || (e.GID != nil && *e.GID < 0) {
+		return false
+	}
+	if len(e.SD) > 0 {
+		if err := checkSD(e.SD); err != nil {
+			return false
+		}
+	}
+	if e.ACL != nil && (len(*e.ACL) > maxMacACL || strings.ContainsRune(*e.ACL, 0)) {
+		return false
+	}
+	size := 0
+	for k, v := range e.Xattrs {
+		size += len(k) + len(v)
+		if k == "" || strings.ContainsRune(k, 0) {
+			return false
+		}
+	}
+	return size <= maxXattrsPerItem
 }
 
 func checkMetaEntry(e metaEntry) error {

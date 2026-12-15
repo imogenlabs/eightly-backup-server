@@ -106,10 +106,11 @@ func readSpilledFileRec(br *bufio.Reader, scratch *[]byte) (spilledFileRec, erro
 	if _, err := io.ReadFull(br, hdr[:]); err != nil {
 		return spilledFileRec{}, err
 	}
-	pLen := int(binary.LittleEndian.Uint32(hdr[:]))
-	if pLen > maxSealedPathBytes {
-		return spilledFileRec{}, fmt.Errorf("spilled file path length %d exceeds limit", pLen)
+	pLenU := binary.LittleEndian.Uint32(hdr[:])
+	if pLenU > uint32(maxSealedPathBytes) {
+		return spilledFileRec{}, fmt.Errorf("spilled file path length %d exceeds limit", pLenU)
 	}
+	pLen := int(pLenU)
 	if cap(*scratch) < pLen {
 		*scratch = make([]byte, pLen)
 	}
@@ -135,10 +136,11 @@ func readSpilledFileRecAt(f *os.File, off int64, scratch *[]byte) (spilledFileRe
 	if _, err := f.ReadAt(hdr[:], off); err != nil {
 		return spilledFileRec{}, err
 	}
-	pLen := int(binary.LittleEndian.Uint32(hdr[:]))
-	if pLen > maxSealedPathBytes {
-		return spilledFileRec{}, fmt.Errorf("spilled file path length %d exceeds limit", pLen)
+	pLenU := binary.LittleEndian.Uint32(hdr[:])
+	if pLenU > uint32(maxSealedPathBytes) {
+		return spilledFileRec{}, fmt.Errorf("spilled file path length %d exceeds limit", pLenU)
 	}
+	pLen := int(pLenU)
 	if cap(*scratch) < pLen {
 		*scratch = make([]byte, pLen)
 	}
@@ -164,10 +166,11 @@ func readSpilledMetaAt(f *os.File, off uint64, scratch *[]byte) (metaEntry, erro
 	if _, err := f.ReadAt(hdr[:], int64(off)); err != nil {
 		return metaEntry{}, err
 	}
-	mLen := int(binary.LittleEndian.Uint32(hdr[:]))
-	if mLen > maxMetaLine {
+	mLenU := binary.LittleEndian.Uint32(hdr[:])
+	if mLenU > uint32(maxMetaLine) {
 		return metaEntry{}, errMetaTooLarge
 	}
+	mLen := int(mLenU)
 	if cap(*scratch) < mLen {
 		*scratch = make([]byte, mLen)
 	}
@@ -187,10 +190,11 @@ func readSpilledMetaSeq(br *bufio.Reader, scratch *[]byte) (metaEntry, error) {
 	if _, err := io.ReadFull(br, hdr[:]); err != nil {
 		return metaEntry{}, err
 	}
-	mLen := int(binary.LittleEndian.Uint32(hdr[:]))
-	if mLen > maxMetaLine {
+	mLenU := binary.LittleEndian.Uint32(hdr[:])
+	if mLenU > uint32(maxMetaLine) {
 		return metaEntry{}, errMetaTooLarge
 	}
+	mLen := int(mLenU)
 	if cap(*scratch) < mLen {
 		*scratch = make([]byte, mLen)
 	}
@@ -267,11 +271,12 @@ func readDeferredHardLinkRec(br *bufio.Reader, scratch *[]byte) (deferredHardLin
 	if _, err := io.ReadFull(br, hdr[:]); err != nil {
 		return deferredHardLinkRec{}, err
 	}
-	n1 := int(binary.LittleEndian.Uint32(hdr[0:4]))
-	n2 := int(binary.LittleEndian.Uint32(hdr[4:8]))
-	if n1 > maxSealedPathBytes || n2 > maxSealedPathBytes {
-		return deferredHardLinkRec{}, fmt.Errorf("deferred hard link path lengths (%d,%d) exceed limit", n1, n2)
+	n1U := binary.LittleEndian.Uint32(hdr[0:4])
+	n2U := binary.LittleEndian.Uint32(hdr[4:8])
+	if n1U > uint32(maxSealedPathBytes) || n2U > uint32(maxSealedPathBytes) {
+		return deferredHardLinkRec{}, fmt.Errorf("deferred hard link path lengths (%d,%d) exceed limit", n1U, n2U)
 	}
+	n1, n2 := int(n1U), int(n2U)
 	tot := n1 + n2
 	if cap(*scratch) < tot {
 		*scratch = make([]byte, tot)
@@ -432,9 +437,12 @@ func spillAndValidateFormat4(c *client, cfg Config, typ, id, ts string, layout *
 			return err
 		},
 		OnMeta: func(e metaEntry) error {
-			raw, merr := json.Marshal(e.toWire())
+			raw, merr := marshalNoEscapeHTML(e.toWire())
 			if merr != nil {
 				return merr
+			}
+			if len(raw) > maxMetaLine {
+				return errMetaTooLarge
 			}
 			var mHdr [4]byte
 			binary.LittleEndian.PutUint32(mHdr[:], uint32(len(raw)))
@@ -466,7 +474,7 @@ func spillAndValidateFormat4(c *client, cfg Config, typ, id, ts string, layout *
 			case kindLink:
 				if !keepLinks {
 					recordSkippedLink(e.Path)
-					return nil
+					return treeSorter.Add(e.Path, pathKindSkippedLink)
 				}
 				if err := treeSorter.AddVal(e.Path, pathKindLink, recOff); err != nil {
 					return err
@@ -509,7 +517,7 @@ func spillAndValidateFormat4(c *client, cfg Config, typ, id, ts string, layout *
 		},
 		OnSkippedLink: func(p string) error {
 			recordSkippedLink(p)
-			return nil
+			return treeSorter.Add(p, pathKindSkippedLink)
 		},
 	})
 	closeErr := rc.Close()
@@ -894,6 +902,9 @@ func buildSpilledHardLinkPlan(out *spilledFormat4Archive, resolvedPath string) e
 	}
 	if rferr != nil {
 		return rferr
+	}
+	if err := out.leaderSet.Freeze(); err != nil {
+		return err
 	}
 	return rcerr
 }

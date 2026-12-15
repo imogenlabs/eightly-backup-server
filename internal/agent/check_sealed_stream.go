@@ -80,10 +80,11 @@ func readLinkedFollowerCheckRec(br *bufio.Reader, scratch *[]byte) (linkedFollow
 	if _, err := io.ReadFull(br, hdr[:]); err != nil {
 		return linkedFollowerCheckRec{}, err
 	}
-	n := int(binary.LittleEndian.Uint32(hdr[:]))
-	if n > maxSealedPathBytes {
-		return linkedFollowerCheckRec{}, fmt.Errorf("linked follower path length %d exceeds limit", n)
+	nU := binary.LittleEndian.Uint32(hdr[:])
+	if nU > uint32(maxSealedPathBytes) {
+		return linkedFollowerCheckRec{}, fmt.Errorf("linked follower path length %d exceeds limit", nU)
 	}
+	n := int(nU)
 	if cap(*scratch) < n {
 		*scratch = make([]byte, n)
 	}
@@ -110,13 +111,9 @@ func verifyStreamedFileRanges(pieceDisk *sealedPieceIndexDisk, cache *sealedPiec
 		}
 		return nil
 	}
-	slices, err := pieceDisk.LookupRange(startOff, size)
-	if err != nil {
-		return sealedDataError{err}
-	}
 	h := sha256.New()
 	var total int64
-	for _, sl := range slices {
+	if err := pieceDisk.ForEachInRange(startOff, size, func(sl streamPieceSlice) error {
 		plain, gerr := cache.get(sl.PieceID, sl.PieceSize)
 		if gerr != nil {
 			return gerr
@@ -127,6 +124,9 @@ func verifyStreamedFileRanges(pieceDisk *sealedPieceIndexDisk, cache *sealedPiec
 		chunk := plain[sl.From:sl.To]
 		h.Write(chunk)
 		total += int64(len(chunk))
+		return nil
+	}); err != nil {
+		return err
 	}
 	if total != size || hex.EncodeToString(h.Sum(nil)) != wantSum {
 		return sealedDataError{errors.New("sealed file contents do not match archive SHA-256")}
@@ -154,10 +154,23 @@ func checkSealedStream(c *client, restoreCfg, cfg Config, opts CheckOptions, id,
 	if err != nil {
 		return nil, fmt.Errorf("check scratch folder: %w", err)
 	}
-	createdScratchParent := false
+	var createdScratchDirs []string
 	if opts.Scratch != "" {
-		if _, serr := os.Stat(opts.Scratch); errors.Is(serr, fs.ErrNotExist) {
-			createdScratchParent = true
+		cur := filepath.Clean(opts.Scratch)
+		for {
+			_, serr := os.Stat(cur)
+			if serr == nil {
+				break
+			}
+			if !errors.Is(serr, fs.ErrNotExist) {
+				break
+			}
+			createdScratchDirs = append(createdScratchDirs, cur)
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
 		}
 		if err := os.MkdirAll(opts.Scratch, 0o700); err != nil {
 			return nil, fmt.Errorf("create scratch folder %s: %w", opts.Scratch, err)
@@ -165,8 +178,10 @@ func checkSealedStream(c *client, restoreCfg, cfg Config, opts CheckOptions, id,
 	}
 	keepScratchParent := false
 	defer func() {
-		if createdScratchParent && !keepScratchParent {
-			_ = os.Remove(opts.Scratch) // removes only if empty
+		if !keepScratchParent {
+			for _, d := range createdScratchDirs {
+				_ = os.Remove(d) // removes only if empty, deepest-first
+			}
 		}
 	}()
 
@@ -265,6 +280,9 @@ func checkSealedStream(c *client, restoreCfg, cfg Config, opts CheckOptions, id,
 		}
 		res.CleanupErr = cleanup()
 		res.ReportErr = reportSealedUnlessLeftBehind(c, cfg, id, ts, manifestSHA256, manifestHashErr, openedStub, res)
+		if res.ReportErr != nil {
+			logf("could not send check report to server: %v", res.ReportErr)
+		}
 		return res, nil
 	}
 	if lCloseErr != nil {
@@ -286,7 +304,15 @@ func checkSealedStream(c *client, restoreCfg, cfg Config, opts CheckOptions, id,
 	}
 	defer failedSorter.Close()
 
-	var bytesVerified int64
+	var (
+		bytesVerified int64
+		failedStep1   *diskPathSet
+	)
+	defer func() {
+		if failedStep1 != nil {
+			_ = failedStep1.Close()
+		}
+	}()
 
 	// 1. Verify every restored file on disk against archive size + SHA-256.
 	filesF, err := os.Open(spilled.filesPath)
@@ -312,6 +338,18 @@ func checkSealedStream(c *client, restoreCfg, cfg Config, opts CheckOptions, id,
 				_ = filesF.Close()
 				return nil, aerr
 			}
+			if failedStep1 == nil {
+				var serr error
+				failedStep1, serr = newDiskPathSet(spilled.dir)
+				if serr != nil {
+					_ = filesF.Close()
+					return nil, serr
+				}
+			}
+			if aerr := failedStep1.Add(sf.Path); aerr != nil {
+				_ = filesF.Close()
+				return nil, aerr
+			}
 			logf("check failed for %s: %v", sf.Path, verr)
 			continue
 		}
@@ -326,6 +364,11 @@ func checkSealedStream(c *client, restoreCfg, cfg Config, opts CheckOptions, id,
 	// 2. Verify every hard-link follower's OWN piece ranges on the server,
 	// because linking to the leader on disk never read the follower's pieces.
 	if linkedRec.count > 0 {
+		if failedStep1 != nil {
+			if ferr := failedStep1.Freeze(); ferr != nil {
+				return nil, ferr
+			}
+		}
 		cache := newSealedPieceCache(c, cfg.Datastore, spilled.layout.key, sealedPieceCacheCap)
 		lf, err := os.Open(linkedPath)
 		if err != nil {
@@ -347,7 +390,16 @@ func checkSealedStream(c *client, restoreCfg, cfg Config, opts CheckOptions, id,
 					_ = lf.Close()
 					return nil, aerr
 				}
-				if bytesVerified >= rec.size {
+				alreadyFailed := false
+				if failedStep1 != nil {
+					var cerr error
+					alreadyFailed, cerr = failedStep1.Contains(rec.rel)
+					if cerr != nil {
+						_ = lf.Close()
+						return nil, cerr
+					}
+				}
+				if !alreadyFailed && bytesVerified >= rec.size {
 					bytesVerified -= rec.size
 				}
 				logf("check failed for %s: %v", rec.rel, verr)

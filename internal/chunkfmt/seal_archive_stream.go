@@ -20,6 +20,8 @@ import (
 // sealArchivePartSize (64 MiB), creates seal.blob bound to that count, and
 // encrypts and emits each part in order via emitPart. Memory stays bounded to
 // one part and the zstd encoder working set regardless of total archive size.
+// The sealedPart slice passed to emitPart is reused across invocations; callers
+// that retain it after emitPart returns must copy it.
 func SealArchiveStream(k SealKey, salt []byte, iterations int, r io.Reader, tempDir string, emitPart func(partNum int, sealedPart []byte) error) ([]byte, error) {
 	if r == nil {
 		return nil, errors.New("archive plaintext reader is nil")

@@ -96,7 +96,7 @@ func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error
 
 	client := newRestoreClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
 
-	manifest, resolvedTS, err := resolveSnapshotManifest(client, cfg.Datastore, "host", id, opts.BackupTime)
+	manifest, resolvedTS, err := resolveSnapshotManifestForSealed(client, cfg.Datastore, "host", id, opts.BackupTime, hasSealKeySource(cfg))
 	if err != nil {
 		return nil, err
 	}

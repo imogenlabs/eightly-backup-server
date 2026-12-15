@@ -11,10 +11,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
@@ -112,32 +110,7 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 	// metadata, and hard-link records spill straight to disk in spill.
 	rec := &metaRecorder{}
 	spillMeta := func(e metaEntry) error {
-		e.filterWinFields()
-		if e.ACL != nil && (len(*e.ACL) > maxMacACL || strings.ContainsRune(*e.ACL, 0) || !utf8.ValidString(*e.ACL)) {
-			e.ACL = nil
-			rec.droppedAttrs++
-		}
-		for k := range e.Xattrs {
-			if !utf8.ValidString(k) {
-				delete(e.Xattrs, k)
-				rec.droppedAttrs++
-			}
-		}
-		if len(e.Xattrs) > 0 {
-			names := make([]string, 0, len(e.Xattrs))
-			for k := range e.Xattrs {
-				names = append(names, k)
-			}
-			sort.Strings(names)
-			size := 0
-			for _, k := range names {
-				size += len(k) + len(e.Xattrs[k])
-				if size > maxXattrsPerItem {
-					delete(e.Xattrs, k)
-					rec.droppedAttrs++
-				}
-			}
-		}
+		e = sanitizeMeta(e, rec)
 		switch e.Kind {
 		case kindLink:
 			rec.links++
@@ -166,6 +139,7 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 			return err
 		}
 		if isMultiLink {
+			entry = sanitizeMeta(entry, rec)
 			if err := spill.AddHardLinkMeta(entry, fid, sum); err != nil {
 				return err
 			}
@@ -262,6 +236,9 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 				result.Skipped += vskipped
 				rec.unreadAttrs += vrec.unreadAttrs
 				rec.droppedAttrs += vrec.droppedAttrs
+				rec.winFiles += vrec.winFiles
+				rec.winPerms += vrec.winPerms
+				rec.unreadWin += vrec.unreadWin
 				logf("docker volume %s: %d files", vol, nFiles)
 				continue
 			}
@@ -279,6 +256,9 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 			result.Skipped += vskipped
 			rec.unreadAttrs += vrec.unreadAttrs
 			rec.droppedAttrs += vrec.droppedAttrs
+			rec.winFiles += vrec.winFiles
+			rec.winPerms += vrec.winPerms
+			rec.unreadWin += vrec.unreadWin
 			for _, ve := range vrec.entries {
 				if err := spillMeta(ve); err != nil {
 					return err
@@ -345,17 +325,12 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 			if vrec.conflict != nil {
 				return vrec.conflict
 			}
-			if len(vrec.entries) > 0 {
-				vrec.settleHardLinks()
-				for _, ve := range vrec.entries {
-					if err := spillMeta(ve); err != nil {
-						return err
-					}
-				}
-			}
 			result.Skipped += vskipped
 			rec.unreadAttrs += vrec.unreadAttrs
 			rec.droppedAttrs += vrec.droppedAttrs
+			rec.winFiles += vrec.winFiles
+			rec.winPerms += vrec.winPerms
+			rec.unreadWin += vrec.unreadWin
 			rec.noAttrs = append(rec.noAttrs, "volume/"+vol)
 			logf("docker volume %s: %d files, read through Docker (Docker does not pass on extended attributes or access lists, so they are not kept for this volume; run the agent as root so it can read the volume directly)", vol, n)
 		}
@@ -671,7 +646,9 @@ func (s *sealedPieceStream) flush() error {
 		}
 		s.knownIDs[id] = true
 	}
+	clear(s.batchIDs)
 	s.batchIDs = s.batchIDs[:0]
+	clear(s.batchBlobs)
 	s.batchBlobs = s.batchBlobs[:0]
 	clear(s.batchQueued)
 	s.batchBytes = 0

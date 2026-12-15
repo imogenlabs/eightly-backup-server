@@ -229,14 +229,23 @@ func fetchSealedManifestSHA256(c *client, ds, typ, id, ts string, masterKey []by
 	h := sha256.New()
 	tr := io.TeeReader(rc, h)
 	var files []chunkfmt.ManifestFile
+	maxFiles := 0
+	if openedManifest != nil {
+		maxFiles = len(openedManifest.Files)
+	}
 	m, err := decodeManifestStream(tr, "index.json", func(mf chunkfmt.ManifestFile) error {
+		if len(files) >= maxFiles {
+			return fmt.Errorf("raw index.json has more files than manifest (%d)", maxFiles)
+		}
 		files = append(files, mf)
 		return nil
 	})
 	if err != nil {
 		return "", fmt.Errorf("parse raw index.json: %w", err)
 	}
-	m.Files = files
+	if len(files) > 0 {
+		m.Files = files
+	}
 	if !chunkfmt.IsSealedPathFormat(m.PathFormat) {
 		return "", fmt.Errorf("raw index.json has path format %d, expected sealed format", m.PathFormat)
 	}

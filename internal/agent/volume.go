@@ -72,23 +72,49 @@ func collectVolume(name string, rec *metaRecorder) ([]fileEntry, int, error) {
 	return files, skipped, nil
 }
 
+// Package seams so unit tests can exercise streamDirectVolume without Docker or root.
+var (
+	dockerVolumeMountpointFn = dockerVolumeMountpoint
+	directVolumeEuidFn       = os.Geteuid
+)
+
+type volumeCallbackError struct {
+	err error
+}
+
+func (e volumeCallbackError) Error() string { return e.err.Error() }
+func (e volumeCallbackError) Unwrap() error { return e.err }
+
 // streamDirectVolume walks a readable Docker volume mountpoint directly in
 // O(1) RAM, invoking onFile for each regular file and rec.add for each folder
 // or symbolic link. Returns errVolumeNotReadable when this user cannot read
-// the mountpoint directly.
+// the mountpoint directly (checked before emitting any file or metadata so a
+// fallback to Docker never duplicates stream or spill state).
 func streamDirectVolume(name string, rec *metaRecorder, onFile func(fileEntry) error) (int, int, error) {
-	mp, err := dockerVolumeMountpoint(name)
+	mp, err := dockerVolumeMountpointFn(name)
 	if err != nil {
 		return 0, 0, err
 	}
-	if os.Geteuid() != 0 {
+	if directVolumeEuidFn() != 0 {
 		return 0, 0, errVolumeNotReadable
 	}
 	if _, err := os.ReadDir(mp); errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
 		return 0, 0, errVolumeNotReadable
 	}
+	// Lightweight readability pre-walk: check directory traversal before
+	// writing a single byte to stream.pw or spill so mid-tree permission
+	// denials fall back cleanly to Docker without polluting state.
+	if perr := filepath.WalkDir(mp, func(_ string, _ fs.DirEntry, err error) error {
+		return err
+	}); errors.Is(perr, fs.ErrPermission) {
+		return 0, 0, errVolumeNotReadable
+	} else if perr != nil {
+		return 0, 0, perr
+	}
+
 	prefix := "volume/" + name + "/"
 	var files, skipped int
+	emitted := false
 	werr := filepath.Walk(mp, func(curPath string, fi os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -103,20 +129,24 @@ func streamDirectVolume(name string, rec *metaRecorder, onFile func(fileEntry) e
 		}
 		switch {
 		case fi.IsDir():
-			e := infoEntry(itemName, kindDir, fi)
-			captureWinFolder(curPath, fi, &e, rec)
-			var dropped int
-			e.Xattrs, dropped = readXattrsPath(curPath)
-			rec.unreadAttrs += dropped
-			e.ACL, dropped = readACLPath(curPath)
-			rec.unreadAttrs += dropped
-			rec.add(e)
-			if rec.conflict != nil {
-				return rec.conflict
+			if rec != nil {
+				e := infoEntry(itemName, kindDir, fi)
+				captureWinFolder(curPath, fi, &e, rec)
+				var dropped int
+				e.Xattrs, dropped = readXattrsPath(curPath)
+				rec.unreadAttrs += dropped
+				e.ACL, dropped = readACLPath(curPath)
+				rec.unreadAttrs += dropped
+				emitted = true
+				rec.add(e)
+				if rec.conflict != nil {
+					return volumeCallbackError{err: rec.conflict}
+				}
 			}
 		case fi.Mode().IsRegular():
+			emitted = true
 			if err := onFile(fileEntry{abs: curPath, rel: itemName, root: mp, inRoot: rel, size: fi.Size()}); err != nil {
-				return err
+				return volumeCallbackError{err: err}
 			}
 			files++
 		case fi.Mode()&os.ModeSymlink != 0 && runtime.GOOS != "windows":
@@ -124,18 +154,25 @@ func streamDirectVolume(name string, rec *metaRecorder, onFile func(fileEntry) e
 			if lerr != nil {
 				return lerr
 			}
-			e := infoEntry(itemName, kindLink, fi)
-			e.Target = target
-			rec.add(e)
-			if rec.conflict != nil {
-				return rec.conflict
+			if rec != nil {
+				e := infoEntry(itemName, kindLink, fi)
+				e.Target = target
+				emitted = true
+				rec.add(e)
+				if rec.conflict != nil {
+					return volumeCallbackError{err: rec.conflict}
+				}
 			}
 		default:
 			skipped++
 		}
 		return nil
 	})
-	if errors.Is(werr, fs.ErrPermission) {
+	var cbErr volumeCallbackError
+	if errors.As(werr, &cbErr) {
+		return files, skipped, cbErr.err
+	}
+	if !emitted && errors.Is(werr, fs.ErrPermission) {
 		return 0, 0, errVolumeNotReadable
 	}
 	if werr != nil {

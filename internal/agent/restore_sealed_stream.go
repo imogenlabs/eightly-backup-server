@@ -3,13 +3,10 @@ package agent
 import (
 	"bufio"
 	"bytes"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"os"
 	"path"
@@ -328,7 +325,7 @@ func listSealedStream(c *client, cfg Config, typ, id, ts string, manifest *chunk
 				return treeSorter.Add(e.Path, pathKindDir)
 			case kindLink:
 				if runtime.GOOS == "windows" {
-					return nil
+					return treeSorter.Add(e.Path, pathKindSkippedLink)
 				}
 				return treeSorter.Add(e.Path, pathKindLink)
 			default:
@@ -349,6 +346,9 @@ func listSealedStream(c *client, cfg Config, typ, id, ts string, manifest *chunk
 				}
 				return nil
 			}
+		},
+		OnSkippedLink: func(p string) error {
+			return treeSorter.Add(p, pathKindSkippedLink)
 		},
 	})
 	closeErr := rc.Close()
@@ -458,12 +458,26 @@ func restoreSealedStreamFiltered(c *client, cfg Config, typ, id, ts string, layo
 	var hardEdgeCount int64
 
 	var (
-		matchedFiles     []matchedStreamFile
-		keptFiles        = map[string]bool{}
-		meta             = map[string]metaEntry{}
-		keepLinks        = runtime.GOOS != "windows"
-		keptSkippedLinks []string
+		matchedFiles      []matchedStreamFile
+		keptFiles         = map[string]bool{}
+		meta              = map[string]metaEntry{}
+		keepLinks         = runtime.GOOS != "windows"
+		keptSkippedLinks  []string
+		skippedLinksCount int
 	)
+	recordSkippedLink := func(p string) {
+		skippedLinksCount++
+		if len(keptSkippedLinks) < MaxLeftOffPaths {
+			keptSkippedLinks = append(keptSkippedLinks, p)
+		}
+	}
+	putMeta := func(e metaEntry) error {
+		if _, dup := meta[e.Path]; dup {
+			return fmt.Errorf("metadata: %q is listed twice", e.Path)
+		}
+		meta[e.Path] = e
+		return nil
+	}
 
 	rc, err := layout.openStream(c, cfg.Datastore, typ, id, ts)
 	if err != nil {
@@ -488,7 +502,7 @@ func restoreSealedStreamFiltered(c *client, cfg Config, typ, id, ts string, layo
 					StartOff: startOff,
 				})
 				keptFiles[p] = true
-				for dir := path.Dir(p); dir != "."; dir = path.Dir(dir) {
+				for dir := path.Dir(p); dir != "." && dir != "/"; dir = path.Dir(dir) {
 					wantedAncestors[dir] = true
 				}
 			}
@@ -501,16 +515,27 @@ func restoreSealedStreamFiltered(c *client, cfg Config, typ, id, ts string, layo
 					return err
 				}
 				if matchesAny(e.Path) || wantedAncestors[e.Path] {
-					meta[e.Path] = e
-				}
-			case kindLink:
-				if keepLinks {
-					if err := treeSorter.Add(e.Path, pathKindLink); err != nil {
+					if err := putMeta(e); err != nil {
 						return err
 					}
 				}
+			case kindLink:
+				if !keepLinks {
+					if err := treeSorter.Add(e.Path, pathKindSkippedLink); err != nil {
+						return err
+					}
+					if matchesAny(e.Path) {
+						recordSkippedLink(e.Path)
+					}
+					return nil
+				}
+				if err := treeSorter.Add(e.Path, pathKindLink); err != nil {
+					return err
+				}
 				if matchesAny(e.Path) {
-					meta[e.Path] = e
+					if err := putMeta(e); err != nil {
+						return err
+					}
 				}
 			default:
 				if err := treeSorter.Add(e.Path, pathKindMetaFile); err != nil {
@@ -529,14 +554,19 @@ func restoreSealedStreamFiltered(c *client, cfg Config, typ, id, ts string, layo
 					hardEdgeCount++
 				}
 				if keptFiles[e.Path] {
-					meta[e.Path] = e
+					if err := putMeta(e); err != nil {
+						return err
+					}
 				}
 			}
 			return nil
 		},
 		OnSkippedLink: func(p string) error {
+			if err := treeSorter.Add(p, pathKindSkippedLink); err != nil {
+				return err
+			}
 			if matchesAny(p) {
-				keptSkippedLinks = append(keptSkippedLinks, p)
+				recordSkippedLink(p)
 			}
 			return nil
 		},
@@ -592,7 +622,7 @@ func restoreSealedStreamFiltered(c *client, cfg Config, typ, id, ts string, layo
 		hdr.OS = summary.Header.GOOS
 	}
 	hdr.SkippedLinkPaths = keptSkippedLinks
-	hdr.SkippedLinks = len(keptSkippedLinks)
+	hdr.SkippedLinks = skippedLinksCount
 	if len(hdr.NoAttrs) > 0 {
 		var keptNoAttrs []string
 		for _, na := range hdr.NoAttrs {
@@ -609,6 +639,36 @@ func restoreSealedStreamFiltered(c *client, cfg Config, typ, id, ts string, layo
 	for i, hit := range filterHit {
 		if !hit {
 			return nil, fmt.Errorf("no files or folders in this backup matched -path %q", opts.Paths[i])
+		}
+	}
+
+	// Prune ancestor directories that were only pre-populated from filter prefixes
+	// (e.g. when -path dir/bad:sym on Windows matched only a skipped symlink).
+	matchesAnyReadOnly := func(target string) bool {
+		for _, f := range filters {
+			if matchesFilter(target, f) {
+				return true
+			}
+		}
+		return false
+	}
+	realAncestors := map[string]bool{}
+	markAncestors := func(p string) {
+		for dir := path.Dir(p); dir != "." && dir != "/"; dir = path.Dir(dir) {
+			realAncestors[dir] = true
+		}
+	}
+	for _, f := range matchedFiles {
+		markAncestors(f.Path)
+	}
+	for p, e := range meta {
+		if e.Kind != kindDir || matchesAnyReadOnly(p) {
+			markAncestors(p)
+		}
+	}
+	for p, e := range meta {
+		if e.Kind == kindDir && !matchesAnyReadOnly(p) && !realAncestors[p] {
+			delete(meta, p)
 		}
 	}
 
@@ -649,44 +709,36 @@ func restoreSealedStreamFiltered(c *client, cfg Config, typ, id, ts string, layo
 		return nil, fmt.Errorf("refusing to restore: %w", err)
 	}
 
-	src := newStreamFilteredRestoreSource(c, cfg.Datastore, layout.key, pieceDisk, matchedFiles, plan)
+	src := newStreamFilteredRestoreSource(c, cfg.Datastore, layout.key, pieceDisk, matchedFiles)
 	prep := &preparedRestore{
-		timestamp:    ts,
-		backupType:   typ,
-		manifest:     layout.manifest,
-		verified:     true,
-		files:        files,
-		hdr:          hdr,
-		meta:         meta,
-		plan:         plan,
-		metaProblems: matchMetaAndFiles(files, meta),
-		fetch:        src.fetch,
-		getIndex:     src.getIndex,
+		timestamp:       ts,
+		backupType:      typ,
+		manifest:        layout.manifest,
+		verified:        true,
+		files:           files,
+		hdr:             hdr,
+		meta:            meta,
+		plan:            plan,
+		metaProblems:    matchMetaAndFiles(files, meta),
+		streamWriteFile: src.streamWriteFile,
+		sameFileContent: src.sameFileContent,
 	}
 	return restorePrepared(cfg, c, id, prep, opts.Dest, log)
 }
 
 type streamFilteredRestoreSource struct {
-	cache      *sealedPieceCache
-	pieceDisk  *sealedPieceIndexDisk
-	files      []matchedStreamFile
-	fileIndex  map[string]int
-	plan       *restorePlan
-	slices     map[int][]streamPieceSlice
-	activeHash map[int]hash.Hash
-	nextRange  map[int]int
+	cache     *sealedPieceCache
+	pieceDisk *sealedPieceIndexDisk
+	files     []matchedStreamFile
+	fileIndex map[string]int
 }
 
-func newStreamFilteredRestoreSource(c *client, datastore string, key chunkfmt.SealKey, pieceDisk *sealedPieceIndexDisk, files []matchedStreamFile, plan *restorePlan) *streamFilteredRestoreSource {
+func newStreamFilteredRestoreSource(c *client, datastore string, key chunkfmt.SealKey, pieceDisk *sealedPieceIndexDisk, files []matchedStreamFile) *streamFilteredRestoreSource {
 	s := &streamFilteredRestoreSource{
-		cache:      newSealedPieceCache(c, datastore, key, sealedPieceCacheCap),
-		pieceDisk:  pieceDisk,
-		files:      files,
-		fileIndex:  make(map[string]int, len(files)),
-		plan:       plan,
-		slices:     map[int][]streamPieceSlice{},
-		activeHash: map[int]hash.Hash{},
-		nextRange:  map[int]int{},
+		cache:     newSealedPieceCache(c, datastore, key, sealedPieceCacheCap),
+		pieceDisk: pieceDisk,
+		files:     files,
+		fileIndex: make(map[string]int, len(files)),
 	}
 	for i, f := range files {
 		s.fileIndex[f.Path] = i
@@ -694,83 +746,21 @@ func newStreamFilteredRestoreSource(c *client, datastore string, key chunkfmt.Se
 	return s
 }
 
-func (s *streamFilteredRestoreSource) entriesFor(idx int) ([]chunkfmt.DynamicEntry, error) {
-	f := s.files[idx]
-	sl, err := s.pieceDisk.LookupRange(f.StartOff, f.Size)
-	if err != nil {
-		return nil, err
+func (s *streamFilteredRestoreSource) sameFileContent(a, b string) bool {
+	ia, okA := s.fileIndex[a]
+	ib, okB := s.fileIndex[b]
+	if !okA || !okB {
+		return false
 	}
-	s.slices[idx] = sl
-	entries := make([]chunkfmt.DynamicEntry, len(sl))
-	var off uint64
-	for rIdx, r := range sl {
-		var dig [32]byte
-		binary.BigEndian.PutUint64(dig[0:8], uint64(idx))
-		binary.BigEndian.PutUint64(dig[8:16], uint64(rIdx))
-		off += uint64(r.To - r.From)
-		entries[rIdx] = chunkfmt.DynamicEntry{EndOffset: off, Digest: dig}
-	}
-	return entries, nil
+	fa, fb := s.files[ia], s.files[ib]
+	return fa.Size == fb.Size && fa.SHA256 == fb.SHA256
 }
 
-func (s *streamFilteredRestoreSource) getIndex(f restoreFile) ([]chunkfmt.DynamicEntry, error) {
-	idx, ok := s.fileIndex[f.rel]
+func (s *streamFilteredRestoreSource) streamWriteFile(rel string, w io.Writer) (int64, error) {
+	idx, ok := s.fileIndex[rel]
 	if !ok {
-		return nil, fmt.Errorf("file %q not found in sealed archive", f.rel)
+		return 0, fmt.Errorf("file %q not found in sealed archive", rel)
 	}
-	sf := s.files[idx]
-	if sf.Size == 0 && sf.SHA256 != emptyFileSHA256 {
-		return nil, fmt.Errorf("%s: empty file SHA-256 mismatch", f.rel)
-	}
-	if s.plan != nil {
-		if lead := s.plan.leaderOf[f.rel]; lead != "" {
-			if leadIdx, ok := s.fileIndex[lead]; ok {
-				lf := s.files[leadIdx]
-				if lf.Size == sf.Size && lf.SHA256 == sf.SHA256 {
-					return s.entriesFor(leadIdx)
-				}
-			}
-		}
-	}
-	return s.entriesFor(idx)
-}
-
-func (s *streamFilteredRestoreSource) fetch(dig string) ([]byte, error) {
-	raw, err := hex.DecodeString(dig)
-	if err != nil || len(raw) != 32 {
-		return nil, fmt.Errorf("unknown sealed piece slice %s", dig)
-	}
-	fi := int(binary.BigEndian.Uint64(raw[0:8]))
-	ri := int(binary.BigEndian.Uint64(raw[8:16]))
-	sl := s.slices[fi]
-	if fi < 0 || fi >= len(s.files) || ri < 0 || ri >= len(sl) {
-		return nil, fmt.Errorf("unknown sealed piece slice %s", dig)
-	}
-	r := sl[ri]
-	f := s.files[fi]
-	plain, err := s.cache.get(r.PieceID, r.PieceSize)
-	if err != nil {
-		return nil, err
-	}
-	chunk := plain[r.From:r.To]
-	if ri == 0 {
-		s.activeHash[fi] = sha256.New()
-		s.nextRange[fi] = 0
-	}
-	h := s.activeHash[fi]
-	if h == nil || s.nextRange[fi] != ri {
-		return nil, errors.New("out-of-order sealed piece range read")
-	}
-	h.Write(chunk)
-	s.nextRange[fi]++
-	if ri == len(sl)-1 {
-		got := hex.EncodeToString(h.Sum(nil))
-		delete(s.activeHash, fi)
-		delete(s.nextRange, fi)
-		delete(s.slices, fi)
-		if got != f.SHA256 {
-			return nil, sealedDataError{errors.New("restored file contents do not match archive SHA-256")}
-		}
-	}
-	return chunk, nil
+	f := s.files[idx]
+	return streamSealedFileBody(w, f.StartOff, f.Size, f.SHA256, s.pieceDisk, s.cache)
 }

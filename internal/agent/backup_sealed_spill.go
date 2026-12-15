@@ -3,30 +3,376 @@ package agent
 import (
 	"bufio"
 	"encoding/binary"
-	"encoding/json"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
+
+// sealedBackupSpill holds temporary spill files on disk during a format-4
+// sealed backup so pieces, files, metadata, and hard links settle in O(1) RAM.
+type sealedBackupSpill struct {
+	dir          string
+	piecesFile   *os.File
+	piecesBW     *bufio.Writer
+	filesFile    *os.File
+	filesBW      *bufio.Writer
+	metaFile     *os.File
+	metaBW       *bufio.Writer
+	hardMetaFile *os.File
+	hardMetaBW   *bufio.Writer
+	hardByInode  *strPairSorter
+	hardCount    int64
+	pieceSizes   *pieceDigestSorter
+	pathCheck    *pathKindSorter
+	pieceCount   int64
+	fileCount    int64
+	metaCount    int64
+	pieceSum     int64
+	fileSum      int64
+}
+
+func newSealedBackupSpill() (*sealedBackupSpill, error) {
+	dir, err := os.MkdirTemp("", "ebs-seal-backup-*")
+	if err != nil {
+		return nil, fmt.Errorf("create sealed backup temp dir: %w", err)
+	}
+	cleanup := func(s *sealedBackupSpill) {
+		_ = s.Close()
+	}
+	s := &sealedBackupSpill{dir: dir}
+	if s.piecesFile, err = os.Create(filepath.Join(dir, "pieces.tmp")); err != nil {
+		cleanup(s)
+		return nil, err
+	}
+	s.piecesBW = bufio.NewWriterSize(s.piecesFile, 64<<10)
+
+	if s.filesFile, err = os.Create(filepath.Join(dir, "files.tmp")); err != nil {
+		cleanup(s)
+		return nil, err
+	}
+	s.filesBW = bufio.NewWriterSize(s.filesFile, 64<<10)
+
+	if s.metaFile, err = os.Create(filepath.Join(dir, "meta.tmp")); err != nil {
+		cleanup(s)
+		return nil, err
+	}
+	s.metaBW = bufio.NewWriterSize(s.metaFile, 64<<10)
+
+	if s.pieceSizes, err = newPieceDigestSorter(dir); err != nil {
+		cleanup(s)
+		return nil, err
+	}
+	if s.pathCheck, err = newPathKindSorter(dir); err != nil {
+		cleanup(s)
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *sealedBackupSpill) AddPiece(idHex string, plainSize int64, sealedSize uint64) error {
+	if plainSize <= 0 || plainSize > chunkfmt.MaxSealedPiecePlaintext {
+		return fmt.Errorf("sealed piece plaintext size %d outside allowed range 1..%d", plainSize, chunkfmt.MaxSealedPiecePlaintext)
+	}
+	nextSum, ok := addInt64Checked(s.pieceSum, plainSize)
+	if !ok {
+		return errors.New("sealed archive piece sizes overflow int64")
+	}
+	raw, err := hex.DecodeString(idHex)
+	if err != nil || len(raw) != 32 {
+		return fmt.Errorf("invalid piece id %q", idHex)
+	}
+	var dig [32]byte
+	copy(dig[:], raw)
+	var rec [40]byte
+	copy(rec[0:32], dig[:])
+	binary.LittleEndian.PutUint64(rec[32:40], uint64(plainSize))
+	if _, err := s.piecesBW.Write(rec[:]); err != nil {
+		return err
+	}
+	if err := s.pieceSizes.Add(dig, sealedSize); err != nil {
+		return err
+	}
+	s.pieceCount++
+	s.pieceSum = nextSum
+	return nil
+}
+
+func (s *sealedBackupSpill) AddFile(p string, size int64, sum [32]byte) error {
+	if len(p) == 0 || len(p) > maxSealedPathBytes {
+		return fmt.Errorf("sealed file path length %d outside allowed range 1..%d", len(p), maxSealedPathBytes)
+	}
+	if size < 0 {
+		return fmt.Errorf("sealed file %q has negative size %d", p, size)
+	}
+	nextSum, ok := addInt64Checked(s.fileSum, size)
+	if !ok {
+		return errors.New("sealed archive file sizes overflow int64")
+	}
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], uint32(len(p)))
+	if _, err := s.filesBW.Write(hdr[:]); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(s.filesBW, p); err != nil {
+		return err
+	}
+	var tail [40]byte
+	binary.LittleEndian.PutUint64(tail[0:8], uint64(size))
+	copy(tail[8:40], sum[:])
+	if _, err := s.filesBW.Write(tail[:]); err != nil {
+		return err
+	}
+	if err := s.pathCheck.Add(p, pathKindFile); err != nil {
+		return err
+	}
+	s.fileCount++
+	s.fileSum = nextSum
+	return nil
+}
+
+func (s *sealedBackupSpill) AddMeta(e metaEntry) error {
+	raw, err := marshalNoEscapeHTML(e.toWire())
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxMetaLine {
+		return errMetaTooLarge
+	}
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], uint32(len(raw)))
+	if _, err := s.metaBW.Write(hdr[:]); err != nil {
+		return err
+	}
+	if _, err := s.metaBW.Write(raw); err != nil {
+		return err
+	}
+	var pk byte
+	switch e.Kind {
+	case kindDir:
+		pk = pathKindDir
+	case kindLink:
+		pk = pathKindLink
+	default:
+		pk = pathKindMetaFile
+	}
+	if err := s.pathCheck.AddVal(e.Path, pk, uint64(s.metaCount)); err != nil {
+		return err
+	}
+	s.metaCount++
+	return nil
+}
+
+func (s *sealedBackupSpill) Flush() error {
+	for _, bw := range []*bufio.Writer{s.piecesBW, s.filesBW, s.metaBW} {
+		if bw != nil {
+			if err := bw.Flush(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// WriteArchiveStream streams Header + spilled pieces + spilled files + spilled
+// meta + Trailer into dst in O(1) RAM.
+func (s *sealedBackupSpill) WriteArchiveStream(hdr sealedStreamHeader, dst io.Writer) error {
+	if err := s.Flush(); err != nil {
+		return err
+	}
+	w := newSealedStreamWriter(dst)
+	if err := w.WriteHeader(hdr); err != nil {
+		return err
+	}
+
+	// 1. Pieces
+	if _, err := s.piecesFile.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	pbr := bufio.NewReaderSize(s.piecesFile, 64<<10)
+	var pRec [40]byte
+	for i := int64(0); i < s.pieceCount; i++ {
+		if _, err := io.ReadFull(pbr, pRec[:]); err != nil {
+			return err
+		}
+		var dig [32]byte
+		copy(dig[:], pRec[0:32])
+		sz := int64(binary.LittleEndian.Uint64(pRec[32:40]))
+		if err := w.WritePiece(dig, sz); err != nil {
+			return err
+		}
+	}
+
+	// 2. Files
+	if _, err := s.filesFile.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	fbr := bufio.NewReaderSize(s.filesFile, 64<<10)
+	var lenBuf [4]byte
+	var fTail [40]byte
+	var scratch []byte
+	for i := int64(0); i < s.fileCount; i++ {
+		if _, err := io.ReadFull(fbr, lenBuf[:]); err != nil {
+			return err
+		}
+		pLenU := binary.LittleEndian.Uint32(lenBuf[:])
+		if pLenU == 0 || pLenU > uint32(maxSealedPathBytes) {
+			return fmt.Errorf("spilled file path length %d outside allowed range 1..%d", pLenU, maxSealedPathBytes)
+		}
+		pLen := int(pLenU)
+		if cap(scratch) < pLen {
+			scratch = make([]byte, pLen)
+		}
+		pBytes := scratch[:pLen]
+		if _, err := io.ReadFull(fbr, pBytes); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(fbr, fTail[:]); err != nil {
+			return err
+		}
+		sz := int64(binary.LittleEndian.Uint64(fTail[0:8]))
+		var sum [32]byte
+		copy(sum[:], fTail[8:40])
+		if err := w.WriteFile(string(pBytes), sz, sum); err != nil {
+			return err
+		}
+	}
+
+	// 3. Meta (already wire-encoded JSON)
+	if _, err := s.metaFile.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	mbr := bufio.NewReaderSize(s.metaFile, 64<<10)
+	var mHdr [5]byte
+	for i := int64(0); i < s.metaCount; i++ {
+		if _, err := io.ReadFull(mbr, lenBuf[:]); err != nil {
+			return err
+		}
+		mLenU := binary.LittleEndian.Uint32(lenBuf[:])
+		if mLenU == 0 || mLenU > uint32(maxMetaLine) {
+			return fmt.Errorf("spilled metadata length %d outside allowed range 1..%d", mLenU, maxMetaLine)
+		}
+		mLen := int(mLenU)
+		if cap(scratch) < mLen {
+			scratch = make([]byte, mLen)
+		}
+		mBytes := scratch[:mLen]
+		if _, err := io.ReadFull(mbr, mBytes); err != nil {
+			return err
+		}
+		w.stage = 4
+		mHdr[0] = sealedRecMeta
+		binary.LittleEndian.PutUint32(mHdr[1:5], mLenU)
+		if _, err := w.bw.Write(mHdr[:]); err != nil {
+			return err
+		}
+		if _, err := w.bw.Write(mBytes); err != nil {
+			return err
+		}
+		w.metaCount++
+	}
+
+	return w.Close()
+}
+
+// EmitDidxParts externally sorts and deduplicates every piece digest and emits
+// one or more sorted .didx parts (each bounded at maxEntries entries, <= 64 MiB).
+func (s *sealedBackupSpill) EmitDidxParts(maxEntries int, emit func(partNum int, didxBytes []byte) error) error {
+	if maxEntries < 1 {
+		maxEntries = maxSealedDidxEntriesPerPart
+	}
+	var (
+		entries []chunkfmt.DynamicEntry
+		endOff  uint64
+		partNum int
+	)
+	flushPart := func() error {
+		partNum++
+		raw, err := encodeDynamicIndex(entries)
+		if err != nil {
+			return err
+		}
+		entries = entries[:0]
+		endOff = 0
+		return emit(partNum, raw)
+	}
+	err := s.pieceSizes.MergeUnique(func(dig [32]byte, sealedSize uint64) error {
+		endOff += sealedSize
+		entries = append(entries, chunkfmt.DynamicEntry{EndOffset: endOff, Digest: dig})
+		if len(entries) >= maxEntries {
+			return flushPart()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(entries) > 0 || partNum == 0 {
+		if err := flushPart(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *sealedBackupSpill) Close() error {
+	if s == nil {
+		return nil
+	}
+	if s.piecesFile != nil {
+		_ = s.piecesFile.Close()
+	}
+	if s.filesFile != nil {
+		_ = s.filesFile.Close()
+	}
+	if s.metaFile != nil {
+		_ = s.metaFile.Close()
+	}
+	if s.hardMetaFile != nil {
+		_ = s.hardMetaFile.Close()
+	}
+	if s.hardByInode != nil {
+		_ = s.hardByInode.Close()
+	}
+	if s.pieceSizes != nil {
+		_ = s.pieceSizes.Close()
+	}
+	if s.pathCheck != nil {
+		_ = s.pathCheck.Close()
+	}
+	if s.dir != "" {
+		err := os.RemoveAll(s.dir)
+		s.dir = ""
+		return err
+	}
+	return nil
+}
 
 // AddHardLinkMeta spills a multi-link file's metadata entry and (dev, ino, seq, sum, path)
 // identity to disk so hard links across millions of files settle in O(1) RAM.
 func (s *sealedBackupSpill) AddHardLinkMeta(e metaEntry, fid fileID, sum [32]byte) error {
 	if s.hardMetaFile == nil {
-		f, err := os.Create(filepath.Join(s.dir, "hard_meta.tmp"))
+		hardPath := filepath.Join(s.dir, "hard_meta.tmp")
+		f, err := os.Create(hardPath)
 		if err != nil {
+			return err
+		}
+		sorter, err := newStrPairSorter(s.dir)
+		if err != nil {
+			_ = f.Close()
+			_ = os.Remove(hardPath)
 			return err
 		}
 		s.hardMetaFile = f
 		s.hardMetaBW = bufio.NewWriterSize(f, 64<<10)
-		s.hardByInode, err = newStrPairSorter(s.dir)
-		if err != nil {
-			return err
-		}
+		s.hardByInode = sorter
 	}
-	raw, err := json.Marshal(e.toWire())
+	raw, err := marshalNoEscapeHTML(e.toWire())
 	if err != nil {
 		return err
 	}
@@ -265,12 +611,6 @@ func (s *sealedBackupSpill) ValidateAndDedupeDirs(rec *metaRecorder) error {
 			return nil
 		}
 
-		for _, anc := range nonDirs {
-			if strings.HasPrefix(p, anc.path+"/") {
-				return fmt.Errorf("%q is a %s in the backup but holds %q", anc.path, pathKindLabel(anc.kind), p)
-			}
-		}
-
 		prevPath = p
 		havePrev = true
 		prevHasFile = kind == pathKindFile
@@ -354,8 +694,14 @@ func (s *sealedBackupSpill) ValidateAndDedupeDirs(rec *metaRecorder) error {
 			_ = df.Close()
 			return rerr
 		}
-		mLen := binary.LittleEndian.Uint32(lenBuf[:])
-		if cap(scratch) < int(mLen) {
+		mLenU := binary.LittleEndian.Uint32(lenBuf[:])
+		if mLenU > uint32(maxMetaLine) {
+			_ = sf.Close()
+			_ = df.Close()
+			return errMetaTooLarge
+		}
+		mLen := int(mLenU)
+		if cap(scratch) < mLen {
 			scratch = make([]byte, mLen)
 		}
 		mBytes := scratch[:mLen]

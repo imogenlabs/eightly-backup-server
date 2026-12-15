@@ -52,7 +52,7 @@ func RestoreWithOptions(cfg Config, opts RestoreOptions, log func(string)) (*Res
 		id = hostname()
 	}
 	c := newRestoreClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
-	manifest, ts, err := resolveSnapshotManifest(c, cfg.Datastore, "host", id, opts.Timestamp)
+	manifest, ts, err := resolveSnapshotManifestForSealed(c, cfg.Datastore, "host", id, opts.Timestamp, hasSealKeySource(cfg))
 	if err != nil {
 		return nil, err
 	}
@@ -85,6 +85,14 @@ type openedSealedBackup struct {
 // resolveSnapshotManifest resolves timestamp (default latest) and fetches the
 // snapshot's manifest.
 func resolveSnapshotManifest(c *client, datastore, typ, id, ts string) (*chunkfmt.Manifest, string, error) {
+	return resolveSnapshotManifestForSealed(c, datastore, typ, id, ts, false)
+}
+
+// resolveSnapshotManifestForSealed resolves timestamp (default latest) and
+// streams the snapshot's manifest. When sealedOnly is true (caller only accepts
+// sealed backups), non-sealed entries are filtered out on the fly instead of
+// being buffered in RAM.
+func resolveSnapshotManifestForSealed(c *client, datastore, typ, id, ts string, sealedOnly bool) (*chunkfmt.Manifest, string, error) {
 	if ts == "" {
 		snaps, err := c.ListSnapshots(datastore, typ, id)
 		if err != nil {
@@ -95,9 +103,58 @@ func resolveSnapshotManifest(c *client, datastore, typ, id, ts string) (*chunkfm
 		}
 		ts = snaps[len(snaps)-1]
 	}
-	manifest, err := c.GetManifest(datastore, typ, id, ts)
+	if !sealedOnly {
+		manifest, err := c.GetManifest(datastore, typ, id, ts)
+		if err != nil {
+			return nil, "", fmt.Errorf("get manifest: %w", err)
+		}
+		return manifest, ts, nil
+	}
+	var (
+		files          []chunkfmt.ManifestFile
+		buffered       int64
+		firstSealed    *chunkfmt.ManifestFile
+		firstNonSealed *chunkfmt.ManifestFile
+	)
+	manifest, err := c.StreamManifest(datastore, typ, id, ts, func(mf chunkfmt.ManifestFile) error {
+		if !chunkfmt.IsSealedLayoutName(mf.Filename) {
+			if firstNonSealed == nil {
+				cp := mf
+				firstNonSealed = &cp
+			}
+			return nil
+		}
+		if firstSealed == nil {
+			cp := mf
+			firstSealed = &cp
+		}
+		if firstNonSealed != nil {
+			return nil
+		}
+		buffered += manifestFileMemBytes(mf)
+		if buffered > maxBufferedManifestBytes {
+			return fmt.Errorf("%w: manifest file list exceeds maximum allowed size of %d bytes", errResponseTooLarge, maxBufferedManifestBytes)
+		}
+		files = append(files, mf)
+		return nil
+	})
 	if err != nil {
 		return nil, "", fmt.Errorf("get manifest: %w", err)
+	}
+	if !chunkfmt.IsSealedPathFormat(manifest.PathFormat) {
+		if firstSealed != nil {
+			manifest.Files = []chunkfmt.ManifestFile{*firstSealed}
+		} else {
+			manifest.Files = nil
+		}
+		return manifest, ts, nil
+	}
+	if firstNonSealed != nil {
+		manifest.Files = []chunkfmt.ManifestFile{*firstNonSealed}
+		return manifest, ts, nil
+	}
+	if len(files) > 0 {
+		manifest.Files = files
 	}
 	return manifest, ts, nil
 }
@@ -105,7 +162,7 @@ func resolveSnapshotManifest(c *client, datastore, typ, id, ts string) (*chunkfm
 // prepareAnyRestore applies the sealed/unsealed downgrade rules first, then
 // prepares either a sealed (format-3) or unsealed restore plan before dest is touched.
 func prepareAnyRestore(c *client, cfg Config, id, timestamp string, keepLinks bool, paths []string, action string) (*preparedRestore, error) {
-	manifest, ts, err := resolveSnapshotManifest(c, cfg.Datastore, "host", id, timestamp)
+	manifest, ts, err := resolveSnapshotManifestForSealed(c, cfg.Datastore, "host", id, timestamp, hasSealKeySource(cfg))
 	if err != nil {
 		return nil, err
 	}
