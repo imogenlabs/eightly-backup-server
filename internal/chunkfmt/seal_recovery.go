@@ -27,6 +27,8 @@ this key and your backups can read them.
 // or bare hex string is never accepted as a sealing key.
 func ParseSealRecoveryKey(text string) (SealKey, error) {
 	var k SealKey
+	// Windows Notepad may save the file with a UTF-8 byte order mark.
+	text = strings.TrimPrefix(text, "\xef\xbb\xbf")
 	firstLine, _, _ := strings.Cut(text, "\n")
 	if strings.TrimSuffix(firstLine, "\r") != sealRecoveryKeyHeader {
 		return k, errors.New("not a sealing recovery key file: missing expected first line")
