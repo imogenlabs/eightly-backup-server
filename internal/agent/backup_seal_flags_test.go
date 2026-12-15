@@ -26,21 +26,14 @@ func TestBackup_SealFlagValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// On Windows hooks run through cmd /C, whose argument quoting cannot carry a
-	// quoted path (a separate, older limit of hooks there), so the Windows
-	// marker lives in a folder without spaces.
-	hookDirName, markerName := "hook dir with spaces", "prehook ran"
-	if runtime.GOOS == "windows" {
-		hookDirName, markerName = "hookdir", "prehook-ran"
-	}
-	hookDir := filepath.Join(t.TempDir(), hookDirName)
+	hookDir := filepath.Join(t.TempDir(), "hook dir with spaces")
 	if err := os.MkdirAll(hookDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	hookMarker := filepath.Join(hookDir, markerName)
+	hookMarker := filepath.Join(hookDir, "prehook ran")
 	preHook := "touch '" + strings.ReplaceAll(hookMarker, "'", `'\''`) + "'"
 	if runtime.GOOS == "windows" {
-		preHook = `type nul > ` + hookMarker
+		preHook = `type nul > "` + hookMarker + `"`
 	}
 
 	// Positive control: prove the exact hook command creates hookMarker even
