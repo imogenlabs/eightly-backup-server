@@ -71,6 +71,9 @@ func TestSealedFormat4_EndToEndBackupListRestorePathCheck(t *testing.T) {
 		want["notes/alpha-link.txt"] = want["docs/alpha.txt"]
 	}
 	if runtime.GOOS != "windows" {
+		if err := os.WriteFile(filepath.Join(src, "docs", "caf\xe9.txt"), []byte("latin-1 cafe"), 0o640); err == nil {
+			want["docs/caf\xe9.txt"] = []byte("latin-1 cafe")
+		}
 		if err := os.Symlink("alpha.txt", filepath.Join(src, "docs", "sym-alpha")); err != nil {
 			t.Fatal(err)
 		}
@@ -189,6 +192,13 @@ func TestSealedFormat4_EndToEndBackupListRestorePathCheck(t *testing.T) {
 			}
 			if info, err := os.Stat(filepath.Join(dest, "VaultCanaryAlpha", "empty-dir")); err != nil || !info.IsDir() {
 				t.Fatalf("empty-dir not restored: %v", err)
+			}
+			if haveHardLink {
+				fiA, errA := os.Stat(filepath.Join(dest, "VaultCanaryAlpha", "docs", "alpha.txt"))
+				fiB, errB := os.Stat(filepath.Join(dest, "VaultCanaryAlpha", "notes", "alpha-link.txt"))
+				if errA != nil || errB != nil || !os.SameFile(fiA, fiB) {
+					t.Fatalf("full restore did not preserve hard link: errA=%v errB=%v same=%v", errA, errB, errA == nil && errB == nil && os.SameFile(fiA, fiB))
+				}
 			}
 			if runtime.GOOS != "windows" {
 				target, err := os.Readlink(filepath.Join(dest, "VaultCanaryAlpha", "docs", "sym-alpha"))

@@ -156,4 +156,28 @@ func TestSealedV060Agent_RefusesFormat4Backup(t *testing.T) {
 		t.Fatalf("v0.6.0 list output did not explain path format 4 refusal:\n%s", outList)
 	}
 	t.Logf("v0.6.0 list refused cleanly: %s", strings.TrimSpace(outList))
+
+	checkScratch := filepath.Join(t.TempDir(), "check-scratch-unused")
+	outCheck, err := runV060(
+		"check",
+		"-server", u.Hostname(),
+		"-port", u.Port(),
+		"-fingerprint", fp,
+		"-token", "test-tok",
+		"-datastore", bcfg.Datastore,
+		"-id", sess.BackupID,
+		"-time", sess.BackupTime,
+		"-seal-password-file", pwFile,
+		"-scratch", checkScratch,
+	)
+	if err == nil {
+		t.Fatalf("v0.6.0 check unexpectedly succeeded:\n%s", outCheck)
+	}
+	if !strings.Contains(outCheck, "path format 4") {
+		t.Fatalf("v0.6.0 check output did not explain path format 4 refusal:\n%s", outCheck)
+	}
+	if _, statErr := os.Stat(checkScratch); !os.IsNotExist(statErr) {
+		t.Fatalf("v0.6.0 check created or wrote to %s (stat err = %v)", checkScratch, statErr)
+	}
+	t.Logf("v0.6.0 check refused cleanly: %s", strings.TrimSpace(outCheck))
 }
