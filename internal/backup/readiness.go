@@ -683,8 +683,10 @@ func buildReadinessAnswer(machines []MachineReadiness, windowDays int) (Readines
 	if windowDays != 7 {
 		line = fmt.Sprintf("Yes: every machine's backups came back in a test in the last %d days", windowDays)
 	}
-	if sampleCount > 0 {
-		line = fmt.Sprintf("%s (%d checked by sample)", line, sampleCount)
+	if sampleCount == 1 {
+		line += ". 1 was checked by sample, not every file."
+	} else if sampleCount > 1 {
+		line = fmt.Sprintf("%s. %d were checked by sample, not every file.", line, sampleCount)
 	}
 	return ReadinessAnswerYes, line, sampleCount
 }
