@@ -124,7 +124,8 @@ jobs:
           Output: a single Markdown review and nothing else. For each finding: severity (Critical / Major / Minor / Nit), file and line as plain repository-relative paths (no links), what is wrong, a concrete scenario that triggers it, and the fix. End with a short list of what you checked and found correct. Do not pad; do not invent findings.
           EOF
           # Antigravity can refuse a run for a moment (the plan is busy, the service hiccups).
-          # Try up to four times, waiting longer each time, and say why each try stopped.
+          # Try up to four times, 15 minutes each at most, waiting longer each time, and say why
+          # each try stopped.
           # The reason is printed with every value of the sign-in taken out of it first.
           say_why() {
             # Keep every value the sign-in has held so far (it may have been renewed in this
@@ -140,7 +141,7 @@ jobs:
           DONE=0
           for TRY in 1 2 3 4; do
             RC=0
-            "$AGY" --model "$AGY_MODEL" --mode plan --sandbox --dangerously-skip-permissions \
+            timeout 900 "$AGY" --model "$AGY_MODEL" --mode plan --sandbox --dangerously-skip-permissions \
               --add-dir "$OUT" \
               -p "Read $OUT/brief.md and do exactly what it says. Print the full review as your final answer." \
               > "$OUT/review.md" 2> "$OUT/agy.err" || RC=$?
