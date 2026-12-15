@@ -4,8 +4,9 @@ name: Antigravity review
 # reads the whole checkout, read-only, and posts one comment.
 #
 # Who gets a review: only a pull request from a branch inside this repository, opened by
-# an owner, member or collaborator. Anyone else's pull request still gets the normal
-# checks and no review.
+# one of the accounts named in the job's "if" below. Anyone else's pull request still gets
+# the normal checks and no review. To let another account's pull requests be reviewed,
+# add its name to that list.
 #
 # Why that is safe on a public repository: it runs on GitHub's own runners, never on a
 # machine of ours, and the Antigravity sign-in is a repository secret. GitHub never gives
@@ -26,9 +27,10 @@ jobs:
   review:
     name: Antigravity review
     if: >-
+      github.repository == 'imogenlabs/eightly-backup-server' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft == false &&
-      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+      contains(fromJSON('["smashingtags"]'), github.event.pull_request.user.login)
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -39,17 +41,24 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Antigravity and sign in
+      - name: Install Antigravity
+        run: |
+          curl -fsSL https://antigravity.google/cli/install.sh | bash >/dev/null
+          "$HOME/.local/bin/agy" --version
+
+      # The sign-in reaches this step only, after the installer has finished.
+      - name: Sign in
         env:
           AGY_OAUTH_TOKEN_B64: ${{ secrets.AGY_OAUTH_TOKEN_B64 }}
         run: |
           set -u
           [ -n "$AGY_OAUTH_TOKEN_B64" ] || { echo "No Antigravity sign-in is available to this run"; exit 1; }
-          curl -fsSL https://antigravity.google/cli/install.sh | bash >/dev/null
-          mkdir -p "$HOME/.gemini/antigravity-cli"
-          ( umask 077; printf '%s' "$AGY_OAUTH_TOKEN_B64" | base64 -d > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" )
-          "$HOME/.local/bin/agy" --version
-          "$HOME/.local/bin/agy" login --status 2>/dev/null | sed -E 's/as .*@.*\(/(/' || { echo "Antigravity sign-in was refused"; exit 1; }
+          TOKEN="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+          mkdir -p "$(dirname "$TOKEN")"
+          ( umask 077; printf '%s' "$AGY_OAUTH_TOKEN_B64" | base64 -d > "$TOKEN" )
+          # Every long value in the sign-in file is hidden from this run's log.
+          grep -oE '[A-Za-z0-9_./+=-]{20,}' "$TOKEN" | sort -u | while read -r v; do echo "::add-mask::$v"; done
+          "$HOME/.local/bin/agy" login --status >/dev/null 2>&1 || { echo "Antigravity sign-in was refused"; exit 1; }
 
       - name: Review
         env:
@@ -91,8 +100,16 @@ jobs:
             echo
             echo "_Automated, read-only review by Antigravity ($AGY_MODEL). One review per push._"
             echo
-            sed -E "s#\(file://$PWD/([^)\#]*)(\#L[0-9-]+)?\)#(\1)#g; s#file://$PWD/##g; s#$PWD/##g" "$OUT/review.md" | head -c 60000
-          } > "$OUT/comment.md"
+            sed -E "s#\(file://$PWD/([^)\#]*)(\#L[0-9-]+)?\)#(\1)#g; s#file://$PWD/##g; s#$PWD/##g" "$OUT/review.md"
+          } > "$OUT/comment.full.md"
+          head -c 60000 "$OUT/comment.full.md" > "$OUT/comment.md"
+          # The review is posted in public. Refuse to post it if any part of the sign-in is
+          # in it, and take the sign-in off this machine before the post step runs.
+          TOKEN="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+          LEAK=0
+          if grep -oE '[A-Za-z0-9_./+=-]{20,}' "$TOKEN" | sort -u | grep -qFf - "$OUT/comment.md"; then LEAK=1; fi
+          : > "$TOKEN"
+          if [ "$LEAK" = 1 ]; then : > "$OUT/comment.md"; echo "The review text held part of the sign-in; not posting it"; exit 1; fi
 
       - name: Post the review
         env:
