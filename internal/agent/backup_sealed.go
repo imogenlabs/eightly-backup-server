@@ -98,7 +98,7 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 	}
 	defer snap.cleanup()
 
-	rec := &metaRecorder{}
+	rec := &metaRecorder{maxEntries: maxSealedEntries}
 	files, skipped, err := collectSources(sources, rec)
 	if err != nil {
 		return nil, err
@@ -123,6 +123,9 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 	}
 	if err := checkIndexNames(files); err != nil {
 		return nil, err
+	}
+	if rec.limitErr != nil {
+		return nil, rec.limitErr
 	}
 	if len(files)+len(rec.entries) > maxSealedEntries || len(files) > maxSealedArchiveFiles {
 		return nil, usageErr("source has more than %d entries; split this into several backups with their own -id", maxSealedEntries)
@@ -203,6 +206,9 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 						return fmt.Errorf("%s and %s would both be stored as %s; back them up in separate runs or with different -id", prev, rel, rel)
 					}
 					names[name] = rel
+					if rec.limitErr != nil {
+						return rec.limitErr
+					}
 					if len(rec.entries)+1 > maxSealedEntries || len(archiveFiles)+1 > maxSealedArchiveFiles {
 						return usageErr("source has more than %d entries; split this into several backups with their own -id", maxSealedEntries)
 					}
@@ -269,6 +275,9 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 	}
 	if rec.conflict != nil {
 		return nil, rec.conflict
+	}
+	if rec.limitErr != nil {
+		return nil, rec.limitErr
 	}
 	if len(rec.entries) > maxSealedEntries || len(archiveFiles) > maxSealedArchiveFiles {
 		return nil, usageErr("source has more than %d entries; split this into several backups with their own -id", maxSealedEntries)
@@ -457,7 +466,7 @@ func (s *sealedPieceStream) run() {
 
 func (s *sealedPieceStream) emitPiece(plain []byte) error {
 	if len(s.archivePieces) >= maxSealedArchivePieces {
-		return fmt.Errorf("sealed backup exceeded maximum of %d pieces", maxSealedArchivePieces)
+		return sealedTooLargeErr()
 	}
 	id, sealed, err := chunkfmt.SealPiece(s.key, plain)
 	if err != nil {
