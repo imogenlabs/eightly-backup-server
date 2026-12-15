@@ -1,0 +1,92 @@
+package agent
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
+)
+
+const sealPasswordEnv = "EBS_SEAL_PASSWORD"
+
+// loadSealPassword reads the sealing password from cfg.SealPasswordFile (first
+// line, trimming only a trailing CR/LF) or else from EBS_SEAL_PASSWORD (exact
+// bytes, no normalization). It refuses an empty password and never logs it.
+func loadSealPassword(cfg Config) (string, error) {
+	if cfg.SealPasswordFile != "" {
+		data, err := os.ReadFile(cfg.SealPasswordFile)
+		if err != nil {
+			return "", fmt.Errorf("read sealing password file: %w", err)
+		}
+		line, _, _ := strings.Cut(string(data), "\n")
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			return "", errors.New("sealing password file is empty")
+		}
+		return line, nil
+	}
+	if pw, ok := os.LookupEnv(sealPasswordEnv); ok {
+		if pw == "" {
+			return "", fmt.Errorf("%s is empty", sealPasswordEnv)
+		}
+		return pw, nil
+	}
+	return "", fmt.Errorf("no sealing password provided: pass -seal-password-file or set %s", sealPasswordEnv)
+}
+
+// hasSealKeySource reports whether any sealing key source was supplied
+// (-seal-password-file, -seal-recovery-key, or EBS_SEAL_PASSWORD).
+func hasSealKeySource(cfg Config) bool {
+	return cfg.SealPasswordFile != "" || cfg.SealRecoveryKeyFile != "" || os.Getenv(sealPasswordEnv) != ""
+}
+
+// sealKeyFor obtains the sealing key for a backup whose seal.blob parsed to hdr.
+// A recovery key file wins over password sources; otherwise the password is
+// derived with the header's salt and iterations.
+func sealKeyFor(cfg Config, hdr chunkfmt.SealHeader) (chunkfmt.SealKey, string, error) {
+	if cfg.SealRecoveryKeyFile != "" {
+		data, err := os.ReadFile(cfg.SealRecoveryKeyFile)
+		if err != nil {
+			return chunkfmt.SealKey{}, "", fmt.Errorf("read sealing recovery key: %w", err)
+		}
+		k, err := chunkfmt.ParseSealRecoveryKey(string(data))
+		if err != nil {
+			return chunkfmt.SealKey{}, "", err
+		}
+		return k, "recovery_key", nil
+	}
+	if cfg.SealPasswordFile == "" {
+		if _, ok := os.LookupEnv(sealPasswordEnv); !ok {
+			return chunkfmt.SealKey{}, "", fmt.Errorf("no sealing key provided: pass -seal-recovery-key, -seal-password-file, or set %s", sealPasswordEnv)
+		}
+	}
+	pw, err := loadSealPassword(cfg)
+	if err != nil {
+		return chunkfmt.SealKey{}, "", err
+	}
+	k, err := chunkfmt.DeriveSealKey(pw, hdr.Salt, hdr.Iterations)
+	if err != nil {
+		return chunkfmt.SealKey{}, "", err
+	}
+	return k, "password", nil
+}
+
+// sealSettingsPath returns the path to the machine's sealing settings file:
+// cfg.SealConfigFile when set, or seal.json inside the agent's config folder.
+func sealSettingsPath(cfg Config) (string, error) {
+	if cfg.SealConfigFile != "" {
+		return cfg.SealConfigFile, nil
+	}
+	dir := os.Getenv("EBS_AGENT_CONFIG_DIR")
+	if dir == "" {
+		base, err := os.UserConfigDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(base, "ebs-agent")
+	}
+	return filepath.Join(dir, "seal.json"), nil
+}
