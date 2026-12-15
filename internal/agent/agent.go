@@ -49,6 +49,13 @@ type Config struct {
 	// a restore refuses an unsigned or tampered manifest. Leave nil/empty to
 	// skip verification (legacy/unsigned datastores only).
 	MasterKey []byte
+
+	// Sealed backups (EBS-238): client-side sealing with an owner-held password
+	// or sealing recovery key.
+	Seal                bool
+	SealPasswordFile    string
+	SealRecoveryKeyFile string
+	SealConfigFile      string
 }
 
 type BackupResult struct {
