@@ -79,10 +79,10 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	ignoreOwnership := fs.Bool("ignore-ownership", false, "restore: do not restore owners")
 	ignorePermissions := fs.Bool("ignore-permissions", false, "restore: do not restore permissions")
 	strict := fs.Bool("strict", false, "restore: fail (exit 1) if anything was left off, after finishing the restore")
-	jsonOut := fs.Bool("json", false, "restore: print one JSON result on stdout (messages go to stderr)")
+	jsonOut := fs.Bool("json", false, "restore, list: print JSON on stdout (restore messages go to stderr)")
 	seal := fs.Bool("seal", false, "backup: seal files, names and metadata on this machine before sending them to the server")
 	sealPasswordFile := fs.String("seal-password-file", "", "file whose first line holds the sealing password (or set EBS_SEAL_PASSWORD)")
-	sealRecoveryKey := fs.String("seal-recovery-key", "", "sealing recovery key file (for restoring or checking a sealed backup without the password)")
+	sealRecoveryKey := fs.String("seal-recovery-key", "", "sealing recovery key file (for listing, restoring or checking a sealed backup without the password)")
 	sealConfig := fs.String("seal-config", "", "sealing settings file (default: seal.json in the agent config folder)")
 	var volumes stringList
 	fs.Var(&volumes, "volume", "docker volume to back up (repeatable)")
