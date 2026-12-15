@@ -38,7 +38,7 @@ jobs:
       contains(fromJSON(vars.AGY_REVIEW_AUTHORS || '[]'), github.event.pull_request.user.login) &&
       contains(fromJSON(vars.AGY_REVIEW_AUTHORS || '[]'), github.actor)
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 75
     steps:
       - name: Check out the pull request
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -133,7 +133,7 @@ jobs:
             cp "$PRIV/values.all" "$PRIV/values.before"
             while read -r v; do echo "::add-mask::$v"; done < "$PRIV/values.before"
             if [ -s "$PRIV/values.before" ]; then
-              { grep -vFf "$PRIV/values.before" "$OUT/agy.err" || true; } | tail -n 12 | cut -c1-300
+              { grep -vFf "$PRIV/values.before" "$OUT/agy.err" || true; } | tail -n 12 | cut -c1-300 | sed -e 's/::/: :/g' -e 's/^/    | /'
             fi
             : > "$PRIV/values.all"
           }
