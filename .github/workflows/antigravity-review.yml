@@ -47,13 +47,27 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # One set release of Google's Antigravity CLI, downloaded from Google's own storage and
+      # checked against the SHA-512 recorded here before it is unpacked or run. No install
+      # script is fetched or run. To move to a newer release, change the three values together
+      # (they come from the release manifest for linux_amd64).
       - name: Install Antigravity
+        env:
+          AGY_VERSION: 1.5.31
+          AGY_URL: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.31-6688508300099584/linux-x64/cli_linux_x64.tar.gz
+          AGY_SHA512: b9ac5518d117a83a2e785a9d8e82f923a3b90fc2babf412fce90d374d82627a1b40e3b54896420e70b2cb2ecbdd92ba83f14b1400ca543d377da1ade3437bb9b
         run: |
-          curl -fsSL https://antigravity.google/cli/install.sh | bash >/dev/null
-          "$HOME/.local/bin/agy" --version
+          set -euo pipefail
+          TMP="$RUNNER_TEMP/agy-download"
+          mkdir -p "$TMP" "$HOME/.local/bin"
+          curl -fsSL --retry 3 -o "$TMP/agy.tar.gz" "$AGY_URL"
+          echo "$AGY_SHA512  $TMP/agy.tar.gz" | sha512sum -c -
+          tar -xzf "$TMP/agy.tar.gz" -C "$TMP" antigravity
+          install -m 0755 "$TMP/antigravity" "$HOME/.local/bin/agy"
+          "$HOME/.local/bin/agy" --version | grep -F "$AGY_VERSION"
 
-      # The sign-in is not in the installer's environment. The installed program is trusted
-      # with it in the next steps: it is Google's own CLI, checked against its SHA-512 manifest.
+      # The sign-in is not in the install step's environment. The installed program is trusted
+      # with it in the next steps: it is Google's own CLI, checked against the SHA-512 above.
       - name: Sign in
         env:
           AGY_OAUTH_TOKEN_B64: ${{ secrets.AGY_OAUTH_TOKEN_B64 }}
