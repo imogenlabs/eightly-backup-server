@@ -298,7 +298,10 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 // rel its name in the backup. root and inRoot, when set, are the source folder
 // and the file's path inside it, so the file is opened through os.Root and a
 // link swapped in after the walk cannot send the read elsewhere.
-type fileEntry struct{ abs, rel, root, inRoot string }
+type fileEntry struct {
+	abs, rel, root, inRoot string
+	size                   int64
+}
 
 // newBackupClient is a seam so tests can point Backup at a plain-http server.
 var newBackupClient = newClient
@@ -375,7 +378,11 @@ func collectSources(srcs []source, rec *metaRecorder) ([]fileEntry, int, error) 
 		// up nothing. The files keep the name the user gave (EBS-214).
 		root := s.read
 		if !info.IsDir() {
-			out = append(out, fileEntry{abs: root, rel: filepath.Base(p), root: filepath.Dir(root), inRoot: filepath.Base(root)})
+			var sz int64
+			if info.Mode().IsRegular() && info.Size() > 0 {
+				sz = info.Size()
+			}
+			out = append(out, fileEntry{abs: root, rel: filepath.Base(p), root: filepath.Dir(root), inRoot: filepath.Base(root), size: sz})
 			continue
 		}
 		files, n, err := walkTree(root, sourceName(p), rec)
@@ -422,7 +429,7 @@ func walkTree(root, prefix string, rec *metaRecorder) ([]fileEntry, int, error) 
 				rec.add(e)
 			}
 		case fi.Mode().IsRegular():
-			out = append(out, fileEntry{abs: path, rel: name, root: root, inRoot: rel})
+			out = append(out, fileEntry{abs: path, rel: name, root: root, inRoot: rel, size: fi.Size()})
 		case fi.Mode()&os.ModeSymlink != 0 && runtime.GOOS != "windows":
 			target, err := os.Readlink(path)
 			if err != nil {
