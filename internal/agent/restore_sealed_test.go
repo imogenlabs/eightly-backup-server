@@ -844,3 +844,52 @@ func TestUnsealedRestore_SealArchivePrefixedFilenames(t *testing.T) {
 		t.Fatalf("List err = %v, want ordinary unsealed message pointing to dashboard's file list", err)
 	}
 }
+
+func TestSealedRestore_PathFilterHardLinkChain(t *testing.T) {
+	shared := []byte("chained hardlink content")
+	spec := fixtureTreeSpec{
+		dirs: map[string]uint32{"docs": 0o755},
+		files: []fixtureFileSpec{
+			{path: "docs/A", content: shared, mode: 0o644},
+			{path: "docs/B", content: shared, mode: 0o644, hardOf: "docs/A"},
+			{path: "docs/C", content: shared, mode: 0o644, hardOf: "docs/B"},
+		},
+	}
+	fix := buildSealedFixture(t, "vault", "2026-06-01T10:00:00Z", "chain-filter-password-123", spec, 32)
+	cfg, _ := fix.serve(t)
+	cfg.SealPasswordFile = writePasswordFile(t, fix.password)
+
+	dest := t.TempDir()
+	res, err := RestoreWithOptions(cfg, RestoreOptions{
+		Dest:  dest,
+		Paths: []string{"docs/A", "docs/C"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("RestoreWithOptions(A, C): %v", err)
+	}
+	if res.Files != 2 {
+		t.Fatalf("Files = %d, want 2", res.Files)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "docs", "B")); !os.IsNotExist(err) {
+		t.Fatalf("docs/B should not have been restored (stat err = %v)", err)
+	}
+	for _, name := range []string{"A", "C"} {
+		got, err := os.ReadFile(filepath.Join(dest, "docs", name))
+		if err != nil || !bytes.Equal(got, shared) {
+			t.Fatalf("docs/%s = %q, %v; want %q", name, got, err, shared)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		fiA, err := os.Lstat(filepath.Join(dest, "docs", "A"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fiC, err := os.Lstat(filepath.Join(dest, "docs", "C"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(fiA, fiC) || res.HardLinks != 1 {
+			t.Fatalf("expected docs/C to be hard-linked to docs/A (SameFile=%v, HardLinks=%d)", os.SameFile(fiA, fiC), res.HardLinks)
+		}
+	}
+}
