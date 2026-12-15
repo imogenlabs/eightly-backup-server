@@ -78,12 +78,27 @@ func TestSealLayoutNames(t *testing.T) {
 		}
 	}
 
-	for _, yes := range []string{"seal.blob", `seal\pieces.didx`, "seal-archive-0001.blob", "seal-archive-anything"} {
+	for _, yes := range []string{"seal.blob", `seal\pieces.didx`, "seal-archive-0001.blob", "seal-archive-1000.blob"} {
 		if !IsSealedLayoutName(yes) {
 			t.Errorf("IsSealedLayoutName(%q) = false, want true", yes)
 		}
 	}
-	for _, no := range []string{"index.json", "ebs-meta-0001.blob", "docs__a.txt.didx", "seal.didx"} {
+	for _, no := range []string{
+		"index.json",
+		"ebs-meta-0001.blob",
+		"docs__a.txt.didx",
+		"seal.didx",
+		"seal.blob.txt",
+		"seal.blob.txt.didx",
+		"seal-archive-anything",
+		"seal-archive-notes.txt.didx",
+		"seal-archive-0000.blob",
+		"seal-archive-1001.blob",
+		"seal-archive-0001.didx",
+		"seal-archive-0001.blob.didx",
+		"seal-archive-1.blob",
+		"seal-archive-abcd.blob",
+	} {
 		if IsSealedLayoutName(no) {
 			t.Errorf("IsSealedLayoutName(%q) = true, want false", no)
 		}

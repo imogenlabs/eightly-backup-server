@@ -802,3 +802,45 @@ func TestSealedRestore_PathFilter(t *testing.T) {
 		}
 	})
 }
+
+func TestUnsealedRestore_SealArchivePrefixedFilenames(t *testing.T) {
+	t.Setenv("EBS_SEAL_PASSWORD", "")
+	want := map[string]string{
+		"seal-archive-notes.txt": "ordinary notes file",
+		"seal.blob.txt":          "ordinary file named seal.blob.txt",
+		"seal-archive-0001.blob": "ordinary file named like an archive part",
+	}
+	b := metaBackup{
+		files: want,
+		meta: []metaEntry{
+			{Path: "seal-archive-notes.txt", Kind: kindFile, Mode: unixModeOnly(0o644)},
+			{Path: "seal.blob.txt", Kind: kindFile, Mode: unixModeOnly(0o644)},
+			{Path: "seal-archive-0001.blob", Kind: kindFile, Mode: unixModeOnly(0o644)},
+		},
+	}
+	cfg := newRestoreTest(t, b.server(t))
+	dest := t.TempDir()
+
+	res, err := Restore(cfg, "2026-01-01T00:00:00Z", dest, nil)
+	if err != nil {
+		t.Fatalf("Restore unsealed backup with seal-archive-* filename: %v", err)
+	}
+	if res.Files != len(want) {
+		t.Fatalf("res.Files = %d, want %d", res.Files, len(want))
+	}
+	for name, body := range want {
+		got, err := os.ReadFile(filepath.Join(dest, name))
+		if err != nil {
+			t.Fatalf("read restored %s: %v", name, err)
+		}
+		if string(got) != body {
+			t.Errorf("%s = %q, want %q", name, got, body)
+		}
+	}
+
+	// List must treat this as an ordinary unsealed backup, not a downgraded sealed one.
+	_, err = List(cfg, "2026-01-01T00:00:00Z")
+	if err == nil || !strings.Contains(err.Error(), "dashboard's file list") {
+		t.Fatalf("List err = %v, want ordinary unsealed message pointing to dashboard's file list", err)
+	}
+}
