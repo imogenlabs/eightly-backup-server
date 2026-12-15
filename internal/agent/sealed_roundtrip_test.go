@@ -59,15 +59,15 @@ func TestSealedBackupThenRestoreRoundTrip(t *testing.T) {
 		t.Fatalf("sealed backup: %v", err)
 	}
 	sess := srv.lastSession()
-	if sess == nil || !sess.Finished || sess.PathFormat != chunkfmt.PathFormatSealed {
-		t.Fatalf("sealed session not finished as format 3: %+v", sess)
+	if sess == nil || !sess.Finished || sess.PathFormat != chunkfmt.PathFormatSealedStream {
+		t.Fatalf("sealed session not finished as format 4: %+v", sess)
 	}
 
 	bt, err := time.Parse(time.RFC3339, sess.BackupTime)
 	if err != nil {
 		t.Fatalf("backup time %q: %v", sess.BackupTime, err)
 	}
-	manifest := &chunkfmt.Manifest{BackupType: "host", BackupID: sess.BackupID, BackupTime: bt, PathFormat: chunkfmt.PathFormatSealed}
+	manifest := &chunkfmt.Manifest{BackupType: "host", BackupID: sess.BackupID, BackupTime: bt, PathFormat: chunkfmt.PathFormatSealedStream}
 	for name, data := range sess.Files {
 		sum := sha256.Sum256(data)
 		manifest.Files = append(manifest.Files, chunkfmt.ManifestFile{

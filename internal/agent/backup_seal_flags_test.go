@@ -202,8 +202,8 @@ func TestBackup_SealFlagValidation(t *testing.T) {
 			t.Fatalf("Files = %d, want 1", res.Files)
 		}
 		sess := srv.lastSession()
-		if sess == nil || !sess.Finished || sess.PathFormat != chunkfmt.PathFormatSealed {
-			t.Fatalf("expected finished sealed session, got %+v", sess)
+		if sess == nil || !sess.Finished || sess.PathFormat != chunkfmt.PathFormatSealedStream {
+			t.Fatalf("expected finished format-4 sealed session, got %+v", sess)
 		}
 	})
 }

@@ -224,6 +224,92 @@ func (f *fakeSealedServer) lastSession() *fakeSealedSession {
 	return f.sessions[f.sessionOrder[len(f.sessionOrder)-1]]
 }
 
+func openSealedStreamForTest(t *testing.T, key chunkfmt.SealKey, sess *fakeSealedSession) (*sealedArchive, map[string]metaEntry) {
+	t.Helper()
+	rc, err := chunkfmt.OpenArchiveStream(key, sess.Files[chunkfmt.SealHeaderFile], func(i int) ([]byte, error) {
+		b, ok := sess.Files[chunkfmt.SealArchivePartName(i)]
+		if !ok {
+			return nil, fmt.Errorf("missing part %d", i)
+		}
+		return b, nil
+	})
+	if err != nil {
+		t.Fatalf("OpenArchiveStream: %v", err)
+	}
+	arch := &sealedArchive{
+		BackupType: sess.BackupType,
+		BackupID:   sess.BackupID,
+		BackupTime: sess.BackupTime,
+	}
+	meta := map[string]metaEntry{}
+	_, readErr := newSealedStreamReader(rc).ReadAll(sess.BackupType, sess.BackupID, sess.BackupTime, sealedStreamCallbacks{
+		OnHeader: func(h sealedStreamHeader) error {
+			arch.Version = h.Version
+			arch.GOOS = h.GOOS
+			arch.Meta.Header = h.MetaHeader
+			return nil
+		},
+		OnPiece: func(_ int64, dig [32]byte, size int64, _ int64) error {
+			arch.Pieces = append(arch.Pieces, sealedPiece{
+				ID:   hex.EncodeToString(dig[:]),
+				Size: size,
+			})
+			return nil
+		},
+		OnFile: func(_ int64, p string, size int64, sum [32]byte, _ int64) error {
+			arch.Files = append(arch.Files, sealedFile{
+				Path:   p,
+				Size:   size,
+				SHA256: hex.EncodeToString(sum[:]),
+			})
+			return nil
+		},
+		OnMeta: func(e metaEntry) error {
+			meta[e.Path] = e
+			arch.Meta.Entries = append(arch.Meta.Entries, e)
+			return nil
+		},
+	})
+	closeErr := rc.Close()
+	if readErr != nil {
+		t.Fatalf("sealedStreamReader.ReadAll: %v", readErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("OpenArchiveStream Close: %v", closeErr)
+	}
+	return arch, meta
+}
+
+func collectSealedDidxPartsForTest(t *testing.T, sess *fakeSealedSession) ([][]chunkfmt.DynamicEntry, int) {
+	t.Helper()
+	if _, legacy := sess.Files[chunkfmt.SealIndexFile]; legacy {
+		t.Fatalf("unexpected legacy format-3 %s in format-4 session", chunkfmt.SealIndexFile)
+	}
+	maxPart := 0
+	for name := range sess.Files {
+		if n, ok := chunkfmt.SealIndexPartIndex(name); ok && n > maxPart {
+			maxPart = n
+		}
+	}
+	if maxPart == 0 {
+		t.Fatalf("missing format-4 piece index parts in session files: %v", sess.UploadOrder)
+	}
+	parts := make([][]chunkfmt.DynamicEntry, maxPart)
+	for i := 1; i <= maxPart; i++ {
+		name := chunkfmt.SealIndexPartName(i)
+		raw, ok := sess.Files[name]
+		if !ok {
+			t.Fatalf("missing contiguous piece index part %s", name)
+		}
+		entries, err := chunkfmt.ParseDynamicIndex(raw)
+		if err != nil {
+			t.Fatalf("ParseDynamicIndex(%s): %v", name, err)
+		}
+		parts[i-1] = entries
+	}
+	return parts, maxPart
+}
+
 // AC1: nothing about file names, folders, link targets, xattrs, or file contents
 // leaks to the server in any URL, query, header, or body; small files are packed
 // across one stream so no piece size reflects an individual small file boundary;
@@ -301,11 +387,11 @@ func TestBackupSealed_AC1_NoCleartextLeakAndRoundTrip(t *testing.T) {
 	if sess == nil || !sess.Finished || sess.Canceled {
 		t.Fatalf("session state unexpected: %+v", sess)
 	}
-	if sess.PathFormat != chunkfmt.PathFormatSealed {
-		t.Fatalf("path_format = %d, want %d", sess.PathFormat, chunkfmt.PathFormatSealed)
+	if sess.PathFormat != chunkfmt.PathFormatSealedStream {
+		t.Fatalf("path_format = %d, want %d", sess.PathFormat, chunkfmt.PathFormatSealedStream)
 	}
 
-	// Snapshot layout must contain ONLY seal.blob, seal-archive-0001..N.blob, and seal\pieces.didx.
+	// Snapshot layout must contain ONLY seal.blob, seal-archive-0001..N.blob, and seal\pieces-0001..M.didx.
 	headerBytes, ok := sess.Files[chunkfmt.SealHeaderFile]
 	if !ok {
 		t.Fatalf("missing %s in session files: %v", chunkfmt.SealHeaderFile, sess.UploadOrder)
@@ -314,10 +400,8 @@ func TestBackupSealed_AC1_NoCleartextLeakAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseSealHeader: %v", err)
 	}
-	if _, ok := sess.Files[chunkfmt.SealIndexFile]; !ok {
-		t.Fatalf("missing %s in session files: %v", chunkfmt.SealIndexFile, sess.UploadOrder)
-	}
-	wantFileCount := 2 + hdr.ArchiveParts
+	didxParts, didxPartCount := collectSealedDidxPartsForTest(t, sess)
+	wantFileCount := 1 + hdr.ArchiveParts + didxPartCount
 	if len(sess.Files) != wantFileCount {
 		t.Fatalf("session has %d files (%v), want %d", len(sess.Files), sess.UploadOrder, wantFileCount)
 	}
@@ -330,7 +414,10 @@ func TestBackupSealed_AC1_NoCleartextLeakAndRoundTrip(t *testing.T) {
 	for i := 1; i <= hdr.ArchiveParts; i++ {
 		wantOrder = append(wantOrder, chunkfmt.SealArchivePartName(i))
 	}
-	wantOrder = append(wantOrder, chunkfmt.SealHeaderFile, chunkfmt.SealIndexFile)
+	wantOrder = append(wantOrder, chunkfmt.SealHeaderFile)
+	for i := 1; i <= didxPartCount; i++ {
+		wantOrder = append(wantOrder, chunkfmt.SealIndexPartName(i))
+	}
 	if strings.Join(sess.UploadOrder, ",") != strings.Join(wantOrder, ",") {
 		t.Fatalf("upload order = %v, want %v", sess.UploadOrder, wantOrder)
 	}
@@ -400,21 +487,7 @@ func TestBackupSealed_AC1_NoCleartextLeakAndRoundTrip(t *testing.T) {
 		t.Fatal("password-derived key does not match recovery key")
 	}
 
-	plainArchive, err := chunkfmt.OpenArchive(rk, headerBytes, func(i int) ([]byte, error) {
-		b, ok := sess.Files[chunkfmt.SealArchivePartName(i)]
-		if !ok {
-			return nil, fmt.Errorf("missing part %d", i)
-		}
-		return b, nil
-	})
-	if err != nil {
-		t.Fatalf("OpenArchive: %v", err)
-	}
-
-	arch, meta, err := decodeSealedArchive(plainArchive, sess.BackupType, sess.BackupID, sess.BackupTime)
-	if err != nil {
-		t.Fatalf("decodeSealedArchive: %v", err)
-	}
+	arch, meta := openSealedStreamForTest(t, rk, sess)
 
 	// Verify packing: all small files were packed into one piece whose plaintext
 	// size is the sum of all files, NOT any individual small file's size.
@@ -427,10 +500,10 @@ func TestBackupSealed_AC1_NoCleartextLeakAndRoundTrip(t *testing.T) {
 		}
 	}
 
-	// Verify seal\pieces.didx matches stored pieces (sorted, unique, offsets from sealed sizes).
-	didxEntries, err := chunkfmt.ParseDynamicIndex(sess.Files[chunkfmt.SealIndexFile])
-	if err != nil {
-		t.Fatalf("ParseDynamicIndex: %v", err)
+	// Verify seal\pieces-0001.didx matches stored pieces (sorted, unique, offsets from sealed sizes).
+	var didxEntries []chunkfmt.DynamicEntry
+	for _, part := range didxParts {
+		didxEntries = append(didxEntries, part...)
 	}
 	if len(didxEntries) != 1 {
 		t.Fatalf("didx entries = %d, want 1", len(didxEntries))
@@ -535,15 +608,12 @@ func TestBackupSealed_EmptyFolder(t *testing.T) {
 	}
 
 	sess := srv.lastSession()
-	if sess == nil || !sess.Finished {
-		t.Fatalf("session not finished: %+v", sess)
+	if sess == nil || !sess.Finished || sess.PathFormat != chunkfmt.PathFormatSealedStream {
+		t.Fatalf("session not finished as format 4: %+v", sess)
 	}
-	didxEntries, err := chunkfmt.ParseDynamicIndex(sess.Files[chunkfmt.SealIndexFile])
-	if err != nil {
-		t.Fatalf("ParseDynamicIndex: %v", err)
-	}
-	if len(didxEntries) != 0 {
-		t.Fatalf("empty folder should have empty piece list, got %d entries", len(didxEntries))
+	didxParts, didxPartCount := collectSealedDidxPartsForTest(t, sess)
+	if didxPartCount != 1 || len(didxParts[0]) != 0 {
+		t.Fatalf("empty folder should have 1 empty piece list part, got %d parts (%d entries in part 1)", didxPartCount, len(didxParts[0]))
 	}
 
 	rkRaw, _ := os.ReadFile(rkFile)
@@ -551,16 +621,7 @@ func TestBackupSealed_EmptyFolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, err := chunkfmt.OpenArchive(rk, sess.Files[chunkfmt.SealHeaderFile], func(i int) ([]byte, error) {
-		return sess.Files[chunkfmt.SealArchivePartName(i)], nil
-	})
-	if err != nil {
-		t.Fatalf("OpenArchive: %v", err)
-	}
-	arch, meta, err := decodeSealedArchive(plain, sess.BackupType, sess.BackupID, sess.BackupTime)
-	if err != nil {
-		t.Fatalf("decodeSealedArchive: %v", err)
-	}
+	arch, meta := openSealedStreamForTest(t, rk, sess)
 	if len(arch.Pieces) != 0 || len(arch.Files) != 0 {
 		t.Fatalf("expected 0 pieces and 0 files, got %d and %d", len(arch.Pieces), len(arch.Files))
 	}
@@ -665,18 +726,19 @@ func TestBackupSealed_EntryCapRefusesBeforeSending(t *testing.T) {
 	cfg.Paths = []string{src}
 
 	oldCap := maxSealedEntries
-	maxSealedEntries = 5
+	maxSealedEntries = 5 // old entry cap is no longer enforced
 	defer func() { maxSealedEntries = oldCap }()
 
-	_, err := Backup(cfg, nil)
-	if err == nil || !errors.Is(err, ErrUsage) {
-		t.Fatalf("over entry cap: want ErrUsage, got %v", err)
+	res, err := Backup(cfg, nil)
+	if err != nil {
+		t.Fatalf("backup over old entry cap failed: %v", err)
 	}
-	if !strings.Contains(err.Error(), "split this into several backups with their own -id") {
-		t.Fatalf("over entry cap error = %q", err.Error())
+	if res.Files != 6 || res.Folders != 1 {
+		t.Fatalf("unexpected result: %+v", res)
 	}
-	if srv.requestCount() != 0 {
-		t.Fatalf("over entry cap sent %d requests, want 0", srv.requestCount())
+	sess := srv.lastSession()
+	if sess == nil || !sess.Finished || sess.Canceled || sess.PathFormat != chunkfmt.PathFormatSealedStream {
+		t.Fatalf("expected finished format-4 session, got %+v", sess)
 	}
 }
 
@@ -739,21 +801,15 @@ func TestBackupSealed_MultiBatchAndWithinRunDedup(t *testing.T) {
 	}
 
 	sess := srv.lastSession()
+	if sess == nil || !sess.Finished || sess.PathFormat != chunkfmt.PathFormatSealedStream {
+		t.Fatalf("session not finished as format 4: %+v", sess)
+	}
 	rkRaw, _ := os.ReadFile(rkFile)
 	rk, err := chunkfmt.ParseSealRecoveryKey(string(rkRaw))
 	if err != nil {
 		t.Fatal(err)
 	}
-	plainArchive, err := chunkfmt.OpenArchive(rk, sess.Files[chunkfmt.SealHeaderFile], func(i int) ([]byte, error) {
-		return sess.Files[chunkfmt.SealArchivePartName(i)], nil
-	})
-	if err != nil {
-		t.Fatalf("OpenArchive: %v", err)
-	}
-	arch, _, err := decodeSealedArchive(plainArchive, sess.BackupType, sess.BackupID, sess.BackupTime)
-	if err != nil {
-		t.Fatalf("decodeSealedArchive: %v", err)
-	}
+	arch, _ := openSealedStreamForTest(t, rk, sess)
 
 	srv.mu.Lock()
 	for id, count := range srv.chunkUploads {
@@ -770,36 +826,51 @@ func TestBackupSealed_MultiBatchAndWithinRunDedup(t *testing.T) {
 	}
 	srv.mu.Unlock()
 
+	pieceRefs := map[string]int{}
 	for i, p := range arch.Pieces {
 		if p.Size < 1 || p.Size > int64(chunkfmt.MaxSealedPiecePlaintext) {
 			t.Fatalf("piece %d plaintext size %d out of range", i, p.Size)
 		}
+		pieceRefs[p.ID]++
+	}
+	repeatedPieces := 0
+	for _, refs := range pieceRefs {
+		if refs > 1 {
+			repeatedPieces++
+		}
+	}
+	if repeatedPieces == 0 {
+		t.Fatalf("expected repeated piece references inside format-4 stream (total=%d unique=%d)", len(arch.Pieces), len(pieceRefs))
 	}
 
-	// Verify didx has every unique piece once, sorted, with sealed-size offsets.
-	didxEntries, err := chunkfmt.ParseDynamicIndex(sess.Files[chunkfmt.SealIndexFile])
-	if err != nil {
-		t.Fatalf("ParseDynamicIndex: %v", err)
-	}
-	if len(didxEntries) != len(chunks) {
-		t.Fatalf("didx count = %d, want %d unique pieces", len(didxEntries), len(chunks))
-	}
-	if len(didxEntries) >= len(arch.Pieces) {
-		t.Fatalf("expected didx unique pieces (%d) < archive pieces (%d) from within-run dedup", len(didxEntries), len(arch.Pieces))
-	}
+	// Verify seal\pieces-NNNN.didx parts have every unique piece once, strictly sorted, with per-part sealed-size offsets.
+	didxParts, _ := collectSealedDidxPartsForTest(t, sess)
+	totalDidx := 0
 	var prevID string
-	var prevEnd uint64
-	for _, e := range didxEntries {
-		id := hex.EncodeToString(e.Digest[:])
-		if prevID != "" && id <= prevID {
-			t.Fatalf("didx not strictly sorted: %s after %s", id, prevID)
+	for _, entries := range didxParts {
+		var prevEnd uint64
+		for _, e := range entries {
+			id := hex.EncodeToString(e.Digest[:])
+			if prevID != "" && id <= prevID {
+				t.Fatalf("didx not strictly sorted: %s after %s", id, prevID)
+			}
+			prevID = id
+			wantEnd := prevEnd + uint64(len(chunks[id]))
+			if e.EndOffset != wantEnd {
+				t.Fatalf("didx offset for %s = %d, want %d", id, e.EndOffset, wantEnd)
+			}
+			prevEnd = e.EndOffset
+			totalDidx++
 		}
-		prevID = id
-		wantEnd := prevEnd + uint64(len(chunks[id]))
-		if e.EndOffset != wantEnd {
-			t.Fatalf("didx offset for %s = %d, want %d", id, e.EndOffset, wantEnd)
-		}
-		prevEnd = e.EndOffset
+	}
+	if totalDidx != len(chunks) {
+		t.Fatalf("didx count = %d, want %d unique pieces", totalDidx, len(chunks))
+	}
+	if totalDidx != res.ChunksPushed {
+		t.Fatalf("didx count = %d, want ChunksPushed %d", totalDidx, res.ChunksPushed)
+	}
+	if totalDidx >= len(arch.Pieces) {
+		t.Fatalf("expected didx unique pieces (%d) < archive pieces (%d) from within-run dedup", totalDidx, len(arch.Pieces))
 	}
 
 	// Reconstruct all 3 files and verify every byte.

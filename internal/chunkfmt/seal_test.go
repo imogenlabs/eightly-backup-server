@@ -47,8 +47,14 @@ func TestSealLayoutNames(t *testing.T) {
 	if got := SealArchivePartName(1000); got != "seal-archive-1000.blob" {
 		t.Fatalf("SealArchivePartName(1000) = %q", got)
 	}
+	if got := SealArchivePartName(1001); got != "seal-archive-1001.blob" {
+		t.Fatalf("SealArchivePartName(1001) = %q", got)
+	}
+	if got := SealArchivePartName(10000); got != "seal-archive-10000.blob" {
+		t.Fatalf("SealArchivePartName(10000) = %q", got)
+	}
 
-	for _, i := range []int{1, 2, 42, 999, 1000} {
+	for _, i := range []int{1, 2, 42, 999, 1000, 1001, 10000} {
 		name := SealArchivePartName(i)
 		got, ok := SealArchivePartIndex(name)
 		if !ok || got != i {
@@ -62,7 +68,6 @@ func TestSealLayoutNames(t *testing.T) {
 	for _, bad := range []string{
 		"",
 		"seal-archive-0000.blob",
-		"seal-archive-1001.blob",
 		"seal-archive-1.blob",
 		"seal-archive-00001.blob",
 		"seal-archive--001.blob",
@@ -78,7 +83,7 @@ func TestSealLayoutNames(t *testing.T) {
 		}
 	}
 
-	for _, yes := range []string{"seal.blob", `seal\pieces.didx`, "seal-archive-0001.blob", "seal-archive-1000.blob"} {
+	for _, yes := range []string{"seal.blob", `seal\pieces.didx`, "seal-archive-0001.blob", "seal-archive-1000.blob", "seal-archive-1001.blob", "seal-archive-10000.blob"} {
 		if !IsSealedLayoutName(yes) {
 			t.Errorf("IsSealedLayoutName(%q) = false, want true", yes)
 		}
@@ -93,7 +98,7 @@ func TestSealLayoutNames(t *testing.T) {
 		"seal-archive-anything",
 		"seal-archive-notes.txt.didx",
 		"seal-archive-0000.blob",
-		"seal-archive-1001.blob",
+		"seal-archive-00001.blob",
 		"seal-archive-0001.didx",
 		"seal-archive-0001.blob.didx",
 		"seal-archive-1.blob",
@@ -388,7 +393,22 @@ func TestParseSealHeaderLimits(t *testing.T) {
 	badCase("short archive_salt", func(h *SealHeader) { h.ArchiveSalt = archSalt[:31] })
 	badCase("short check_public_key", func(h *SealHeader) { h.CheckPublicKey = pub[:31] })
 	badCase("archive_parts 0", func(h *SealHeader) { h.ArchiveParts = 0 })
-	badCase("archive_parts 1001", func(h *SealHeader) { h.ArchiveParts = 1001 })
+
+	// Archive part counts above the old 1000 cap are now accepted.
+	for _, parts := range []int{1001, 10000} {
+		h := valid
+		h.ArchiveParts = parts
+		b, err := json.Marshal(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ParseSealHeader(b)
+		if err != nil {
+			t.Errorf("ParseSealHeader refused archive_parts=%d: %v", parts, err)
+		} else if got.ArchiveParts != parts {
+			t.Errorf("ParseSealHeader archive_parts = %d, want %d", got.ArchiveParts, parts)
+		}
+	}
 
 	// Unknown JSON field.
 	var m map[string]any

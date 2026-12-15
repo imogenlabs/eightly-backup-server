@@ -3,12 +3,12 @@ package agent
 import (
 	"archive/tar"
 	"bytes"
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 func TestBackupSealed_SizeCapRefusesBeforeSending(t *testing.T) {
@@ -19,10 +19,10 @@ func TestBackupSealed_SizeCapRefusesBeforeSending(t *testing.T) {
 	cfg.SealPasswordFile = pwFile
 
 	oldCap := maxSealedArchivePieces
-	maxSealedArchivePieces = 1 // 1 * 512 KiB = 512 KiB budget
+	maxSealedArchivePieces = 1 // old 512 KiB budget is no longer enforced
 	defer func() { maxSealedArchivePieces = oldCap }()
 
-	t.Run("directory over budget sends nothing", func(t *testing.T) {
+	t.Run("directory over old budget succeeds", func(t *testing.T) {
 		src := filepath.Join(t.TempDir(), "oversize")
 		if err := os.MkdirAll(src, 0o755); err != nil {
 			t.Fatal(err)
@@ -37,33 +37,38 @@ func TestBackupSealed_SizeCapRefusesBeforeSending(t *testing.T) {
 		c := cfg
 		c.Paths = []string{src}
 
-		_, err := Backup(c, nil)
-		if err == nil || !errors.Is(err, ErrUsage) {
-			t.Fatalf("over size cap: want ErrUsage, got %v", err)
+		res, err := Backup(c, nil)
+		if err != nil {
+			t.Fatalf("directory over old size cap failed: %v", err)
 		}
-		if !strings.Contains(err.Error(), "larger than one sealed backup can hold (about 1 TB)") ||
-			!strings.Contains(err.Error(), "split it into several backups with their own -id") {
-			t.Fatalf("over size cap error = %q", err.Error())
+		if res.Files != 2 || res.BytesRead != int64(len(chunk)*2) {
+			t.Fatalf("unexpected backup result: %+v", res)
 		}
-		if srv.requestCount() != 0 {
-			t.Fatalf("over size cap sent %d requests, want 0", srv.requestCount())
+		sess := srv.lastSession()
+		if sess == nil || !sess.Finished || sess.Canceled || sess.PathFormat != chunkfmt.PathFormatSealedStream {
+			t.Fatalf("expected finished format-4 session, got %+v", sess)
 		}
 	})
 
-	t.Run("single file over budget sends nothing", func(t *testing.T) {
+	t.Run("single file over old budget succeeds", func(t *testing.T) {
 		filePath := filepath.Join(t.TempDir(), "big.bin")
-		if err := os.WriteFile(filePath, make([]byte, sealedAvgChunkSize+1), 0o644); err != nil {
+		size := sealedAvgChunkSize + 1
+		if err := os.WriteFile(filePath, make([]byte, size), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		c := cfg
 		c.Paths = []string{filePath}
 
-		_, err := Backup(c, nil)
-		if err == nil || !errors.Is(err, ErrUsage) {
-			t.Fatalf("single file over size cap: want ErrUsage, got %v", err)
+		res, err := Backup(c, nil)
+		if err != nil {
+			t.Fatalf("single file over old size cap failed: %v", err)
 		}
-		if srv.requestCount() != 0 {
-			t.Fatalf("single file over size cap sent %d requests, want 0", srv.requestCount())
+		if res.Files != 1 || res.BytesRead != int64(size) {
+			t.Fatalf("unexpected backup result: %+v", res)
+		}
+		sess := srv.lastSession()
+		if sess == nil || !sess.Finished || sess.Canceled || sess.PathFormat != chunkfmt.PathFormatSealedStream {
+			t.Fatalf("expected finished format-4 session, got %+v", sess)
 		}
 	})
 }
@@ -87,10 +92,10 @@ func TestBackupSealed_StreamedVolumeSizeCapStopsWhenBudgetPassed(t *testing.T) {
 	cfg.SealPasswordFile = pwFile
 
 	oldCap := maxSealedArchivePieces
-	maxSealedArchivePieces = 1 // 512 KiB budget
+	maxSealedArchivePieces = 1 // old 512 KiB budget is no longer enforced
 	defer func() { maxSealedArchivePieces = oldCap }()
 
-	// Regular file takes 300 KiB (fits inside 512 KiB pre-flight check).
+	// Regular file takes 300 KiB.
 	src := filepath.Join(t.TempDir(), "hostdata")
 	if err := os.MkdirAll(src, 0o755); err != nil {
 		t.Fatal(err)
@@ -100,7 +105,7 @@ func TestBackupSealed_StreamedVolumeSizeCapStopsWhenBudgetPassed(t *testing.T) {
 	}
 
 	// Streamed Docker volume holds a 2 MiB file; combined with the 300 KiB local
-	// file it crosses the 512 KiB budget after ~212 KiB of volume data.
+	// file it exceeds the old 512 KiB budget and must now complete cleanly.
 	volTar := tarOf(t,
 		&tar.Header{Name: "./", Typeflag: tar.TypeDir, Mode: 0o755},
 		&tar.Header{Name: "./huge.bin", Typeflag: tar.TypeReg, Size: 2 << 20, Mode: 0o644},
@@ -125,20 +130,27 @@ func TestBackupSealed_StreamedVolumeSizeCapStopsWhenBudgetPassed(t *testing.T) {
 	cfg.Paths = []string{src}
 	cfg.Volumes = []string{"app_data"}
 
-	_, err := Backup(cfg, nil)
-	if err == nil || !errors.Is(err, ErrUsage) {
-		t.Fatalf("streamed volume over budget: want ErrUsage, got %v", err)
+	res, err := Backup(cfg, nil)
+	if err != nil {
+		t.Fatalf("streamed volume over old budget failed: %v", err)
 	}
-	if !strings.Contains(err.Error(), "larger than one sealed backup can hold (about 1 TB)") ||
-		!strings.Contains(err.Error(), "split it into several backups with their own -id") {
-		t.Fatalf("streamed volume error = %q", err.Error())
+	wantBytes := int64((300 << 10) + (2 << 20))
+	if res.Files != 2 || res.BytesRead != wantBytes {
+		t.Fatalf("result = %+v, want 2 files / %d bytes", res, wantBytes)
 	}
 	sess := srv.lastSession()
-	if sess == nil || sess.Finished || !sess.Canceled {
-		t.Fatalf("expected canceled unfinished session, got %+v", sess)
+	if sess == nil || !sess.Finished || sess.Canceled || sess.PathFormat != chunkfmt.PathFormatSealedStream {
+		t.Fatalf("expected finished format-4 session, got %+v", sess)
 	}
-	// Must have stopped as soon as the budget was crossed rather than reading all 2 MiB.
-	if cr.read >= 512<<10 {
-		t.Fatalf("volume stream kept reading past budget: read %d bytes", cr.read)
+	// Entire 2 MiB volume stream must have been read, with every sealed piece <= 4 MiB.
+	if cr.read < 2<<20 {
+		t.Fatalf("volume stream stopped early: read %d bytes, want >= %d", cr.read, 2<<20)
 	}
+	srv.mu.Lock()
+	for id, body := range srv.chunks {
+		if len(body) > 4<<20 {
+			t.Errorf("sealed piece %s is %d bytes, exceeds 4 MiB per-piece bound", id, len(body))
+		}
+	}
+	srv.mu.Unlock()
 }

@@ -71,7 +71,7 @@ func makeSealedDidx(t *testing.T, pieces [][]byte) ([]byte, []string) {
 
 func TestSealedSession_RejectsUnsupportedPathFormats(t *testing.T) {
 	_, mux := setup(t)
-	for _, pf := range []int{-1, 1, 4, 99} {
+	for _, pf := range []int{-1, 1, 5, 99} {
 		body, _ := json.Marshal(map[string]any{
 			"store":       "test-store",
 			"backup_type": "host",
@@ -83,6 +83,42 @@ func TestSealedSession_RejectsUnsupportedPathFormats(t *testing.T) {
 		mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/backup", bytes.NewReader(body)))
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("path_format=%d: want 400, got %d: %s", pf, w.Code, w.Body.String())
+		}
+	}
+
+	// Both format 3 (legacy sealed) and format 4 (streaming sealed) are accepted.
+	for _, tc := range []struct {
+		pf int
+		ts string
+	}{
+		{session.PathFormatSealed, "2026-06-01T10:01:00Z"},
+		{session.PathFormatSealedStream, "2026-06-01T10:02:00Z"},
+	} {
+		body, _ := json.Marshal(map[string]any{
+			"store":       "test-store",
+			"backup_type": "host",
+			"backup_id":   "box",
+			"backup_time": tc.ts,
+			"path_format": tc.pf,
+		})
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/backup", bytes.NewReader(body)))
+		if w.Code != http.StatusOK {
+			t.Errorf("path_format=%d: want 200, got %d: %s", tc.pf, w.Code, w.Body.String())
+			continue
+		}
+		var resp struct {
+			Success bool `json:"success"`
+			Data    struct {
+				PathFormat int `json:"path_format"`
+			} `json:"data"`
+		}
+		if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+			t.Errorf("path_format=%d: decode response: %v", tc.pf, err)
+			continue
+		}
+		if !resp.Success || resp.Data.PathFormat != tc.pf {
+			t.Errorf("path_format=%d: got %+v", tc.pf, resp)
 		}
 	}
 }
@@ -101,7 +137,6 @@ func TestSealedSession_UploadAllowlistAndCaps(t *testing.T) {
 		{"blob", "taxes-2026.blob"},
 		{"blob", "seal-archive-0000.blob"},
 		{"blob", "seal-archive-1.blob"},
-		{"blob", "seal-archive-1001.blob"},
 		{"blob", "SEAL.BLOB"},
 		{"dynamic-index", "taxes__2026.txt.didx"},
 		{"dynamic-index", `seal\pieces.DIDX`},
@@ -120,6 +155,16 @@ func TestSealedSession_UploadAllowlistAndCaps(t *testing.T) {
 		}
 		if strings.Contains(w.Body.String(), "taxes") || strings.Contains(w.Body.String(), tc.name) {
 			t.Errorf("%s %q: response leaked rejected filename: %s", tc.action, tc.name, w.Body.String())
+		}
+	}
+
+	// Archive part numbers above the old 1000 cap are now allowed.
+	for _, name := range []string{"seal-archive-1001.blob", "seal-archive-10000.blob"} {
+		u := "/api/backup/" + sid + "/blob?filename=" + url.QueryEscape(name)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, u, bytes.NewReader([]byte("x"))))
+		if w.Code != http.StatusOK {
+			t.Errorf("blob %q: want 200, got %d: %s", name, w.Code, w.Body.String())
 		}
 	}
 
