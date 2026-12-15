@@ -86,6 +86,12 @@ func hostname() string {
 // new "host" backup. Chunks already on the server are skipped (dedup); each file
 // becomes a .didx index referencing its chunks.
 func Backup(cfg Config, log func(string)) (*BackupResult, error) {
+	if !cfg.Seal && (cfg.SealPasswordFile != "" || cfg.SealRecoveryKeyFile != "" || cfg.SealConfigFile != "") {
+		return nil, usageErr("add -seal to seal this backup, or leave out the sealing options")
+	}
+	if cfg.Seal && cfg.SealRecoveryKeyFile != "" {
+		return nil, usageErr("a sealed backup needs the sealing password; the recovery key is for restoring")
+	}
 	logf := func(f string, a ...interface{}) {
 		if log != nil {
 			log(fmt.Sprintf(f, a...))
