@@ -2,7 +2,9 @@ package agent
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -191,7 +193,12 @@ func TestSealedBackupThenRestore_NonUTF8FileName(t *testing.T) {
 	}
 	manifest := &chunkfmt.Manifest{BackupType: "host", BackupID: sess.BackupID, BackupTime: bt, PathFormat: chunkfmt.PathFormatSealed}
 	for name, data := range sess.Files {
-		manifest.Files = append(manifest.Files, chunkfmt.ManifestFile{Filename: name, Size: int64(len(data))})
+		sum := sha256.Sum256(data)
+		manifest.Files = append(manifest.Files, chunkfmt.ManifestFile{
+			Filename: name,
+			Size:     int64(len(data)),
+			CSum:     hex.EncodeToString(sum[:]),
+		})
 	}
 	fx := &sealedFixture{
 		datastore:  bcfg.Datastore,

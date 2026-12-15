@@ -26,10 +26,26 @@ func TestBackup_SealFlagValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hookMarker := filepath.Join(t.TempDir(), "prehook-ran")
-	preHook := "touch " + hookMarker
+	hookDir := filepath.Join(t.TempDir(), "hook dir with spaces")
+	if err := os.MkdirAll(hookDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hookMarker := filepath.Join(hookDir, "prehook ran")
+	preHook := "touch '" + strings.ReplaceAll(hookMarker, "'", `'\''`) + "'"
 	if runtime.GOOS == "windows" {
-		preHook = "type nul > " + hookMarker
+		preHook = `type nul > "` + hookMarker + `"`
+	}
+
+	// Positive control: prove the exact hook command creates hookMarker even
+	// when the path contains spaces, before relying on its absence below.
+	if err := runHooks("pre", []string{preHook}, func(string, ...interface{}) {}); err != nil {
+		t.Fatalf("positive control hook failed: %v", err)
+	}
+	if _, err := os.Stat(hookMarker); err != nil {
+		t.Fatalf("positive control hook did not create marker %q: %v", hookMarker, err)
+	}
+	if err := os.Remove(hookMarker); err != nil {
+		t.Fatal(err)
 	}
 
 	refusalCases := []struct {

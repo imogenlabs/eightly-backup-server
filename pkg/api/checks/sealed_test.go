@@ -310,3 +310,37 @@ func TestSealedCheckReport_FailedOutcomeSummaryFromCountsOnly(t *testing.T) {
 		t.Errorf("summary = %q, want counts 3 and 10", got.Summary)
 	}
 }
+
+func TestSealedCheckReport_SampledPassSummarySaysSample(t *testing.T) {
+	env := newChecksEnv(t)
+	var k chunkfmt.SealKey
+	k[0] = 19
+	const ts = "2026-04-01T12:00:00Z"
+	hash := env.makeSealedSnapshot("host", "vault", ts, k)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	proof := makeSealProof(k, env.store, "host", "vault", ts, hash, "all_came_back", true, 3, 10, now, "password")
+	rec := env.post("/api/checks/mystore/host/vault/"+ts, map[string]any{
+		"manifest_sha256": hash,
+		"kind":            "recovery",
+		"claimed_at":      now,
+		"files_checked":   3,
+		"files_total":     10,
+		"sample":          true,
+		"outcome":         "all_came_back",
+		"key_used":        "password",
+		"seal_proof":      proof,
+	}, env.owner, "agent-vault")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	all, err := bkp.ListAllChecks(env.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := all[0]
+	want := "3 of 10 file(s) restored and matched (sample)"
+	if got.Summary != want {
+		t.Fatalf("Summary = %q, want %q", got.Summary, want)
+	}
+}

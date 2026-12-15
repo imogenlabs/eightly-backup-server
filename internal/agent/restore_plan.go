@@ -76,9 +76,10 @@ type preparedRestore struct {
 	plan         *restorePlan
 	metaProblems []string
 	// Optional sealed-backup hooks (nil for unsealed restores).
-	sealed   *openedSealedBackup
-	fetch    func(digest string) ([]byte, error)
-	getIndex func(f restoreFile) ([]chunkfmt.DynamicEntry, error)
+	sealed    *openedSealedBackup
+	sealedSrc *sealedRestoreSource
+	fetch     func(digest string) ([]byte, error)
+	getIndex  func(f restoreFile) ([]chunkfmt.DynamicEntry, error)
 }
 
 // prepareRestore loads and authenticates a backup's manifest and metadata list

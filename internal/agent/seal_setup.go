@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -85,6 +87,13 @@ func SealSetup(cfg Config, opts SealSetupOptions) (*SealSetupResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("locate sealing settings: %w", err)
 	}
+	same, err := sameFilePath(settingsPath, opts.RecoveryKeyOut)
+	if err != nil {
+		return nil, fmt.Errorf("compare sealing settings and recovery key paths: %w", err)
+	}
+	if same {
+		return nil, usageErr("-seal-config and -recovery-key-out must be different files (%s)", opts.RecoveryKeyOut)
+	}
 
 	existed := false
 	if _, err := os.Stat(settingsPath); err == nil {
@@ -94,6 +103,21 @@ func SealSetup(cfg Config, opts SealSetupOptions) (*SealSetupResult, error) {
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("check sealing settings %s: %w", settingsPath, err)
+	}
+
+	if _, err := os.Lstat(opts.RecoveryKeyOut); err == nil {
+		return nil, usageErr("recovery key file %s already exists; choose a new path", opts.RecoveryKeyOut)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("check recovery key file %s: %w", opts.RecoveryKeyOut, err)
+	}
+	rkDir := filepath.Dir(opts.RecoveryKeyOut)
+	if fi, err := os.Stat(rkDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, usageErr("recovery key folder %s does not exist", rkDir)
+		}
+		return nil, fmt.Errorf("check recovery key folder %s: %w", rkDir, err)
+	} else if !fi.IsDir() {
+		return nil, usageErr("recovery key parent %s is not a folder", rkDir)
 	}
 
 	pw, err := obtainSetupPassword(cfg, opts.Stdin, opts.PromptOut)
@@ -225,6 +249,9 @@ func readLineExact(r io.Reader) (string, error) {
 func writeRecoveryKeyExclusive(path string, k chunkfmt.SealKey) error {
 	f, err := ownerfile.CreateNew(path)
 	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return usageErr("recovery key file %s already exists; choose a new path", path)
+		}
 		return fmt.Errorf("create recovery key file %s: %w", path, err)
 	}
 	content := chunkfmt.FormatSealRecoveryKey(k)
@@ -357,4 +384,30 @@ func loadProvenSealSettings(cfg Config) (sealSettings, error) {
 		return sealSettings{}, usageErr("sealing settings %s have invalid recovery proof time: %v", path, err)
 	}
 	return s, nil
+}
+
+func sameFilePath(a, b string) (bool, error) {
+	absA, err := canonicalPathForCompare(a)
+	if err != nil {
+		return false, err
+	}
+	absB, err := canonicalPathForCompare(b)
+	if err != nil {
+		return false, err
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(absA, absB), nil
+	}
+	return absA == absB, nil
+}
+
+func canonicalPathForCompare(p string) (string, error) {
+	abs, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		return "", err
+	}
+	if parent, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Join(parent, filepath.Base(abs)), nil
+	}
+	return abs, nil
 }

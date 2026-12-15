@@ -413,10 +413,17 @@ func (h *Handler) provenSealedKeyUsed(snapDir, storeName, backupType, backupID, 
 // sealedCheckSummary builds a server-authored summary for a sealed backup
 // check purely from outcome and counts, never storing agent-supplied text.
 func sealedCheckSummary(outcome bkp.CheckOutcome, filesChecked, filesTotal, failedCount int64) string {
+	sampled := filesTotal > 0 && filesChecked < filesTotal
 	switch outcome {
 	case bkp.CheckOutcomeAllCameBack:
+		if sampled {
+			return fmt.Sprintf("%d of %d file(s) restored and matched (sample)", filesChecked, filesTotal)
+		}
 		return fmt.Sprintf("all %d file(s) restored and matched", filesChecked)
 	case bkp.CheckOutcomeLeftOff:
+		if sampled {
+			return fmt.Sprintf("%d of %d file(s) restored and matched (sample); some permissions or details were left off", filesChecked, filesTotal)
+		}
 		return fmt.Sprintf("all %d file(s) restored and matched; some permissions or details were left off", filesChecked)
 	case bkp.CheckOutcomeFailed:
 		if failedCount > 0 && filesTotal > 0 {

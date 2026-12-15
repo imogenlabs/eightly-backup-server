@@ -25,3 +25,45 @@ func TestParseSealRecoveryKeyAcceptsNotepadSavedFile(t *testing.T) {
 		t.Fatal("datastore parser accepted a Notepad-saved sealing recovery key file")
 	}
 }
+
+func TestParseRecoveryKey_MatchesSealingHeaderAsWholeLine(t *testing.T) {
+	var mk MasterKey
+	for i := range mk {
+		mk[i] = byte(i + 11)
+	}
+	dsText := FormatRecoveryKey("production", mk)
+
+	// An operator note mentioning the sealing header inline must not break
+	// parsing an otherwise valid datastore recovery key file.
+	withNote := dsText + "\nNote: do not confuse with an " + sealRecoveryKeyHeader + " file.\n"
+	got, err := ParseRecoveryKey(withNote)
+	if err != nil {
+		t.Fatalf("ParseRecoveryKey refused datastore key with inline note: %v", err)
+	}
+	if got != mk {
+		t.Fatal("parsed datastore key differs from expected")
+	}
+
+	// A whole line equal to the sealing header (with or without leading BOM /
+	// CRLF, even on a later line) must still be refused.
+	var sk SealKey
+	copy(sk[:], mk[:])
+	sealPlain := FormatSealRecoveryKey(sk)
+	sealCRLF := strings.ReplaceAll(sealPlain, "\n", "\r\n")
+	sealBOM := "\xef\xbb\xbf" + sealCRLF
+	laterLine := "comment\r\n" + sealRecoveryKeyHeader + "\r\n" + FormatRecoveryKey("production", mk)
+	for name, bad := range map[string]string{
+		"plain":     sealPlain,
+		"crlf":      sealCRLF,
+		"bom+crlf":  sealBOM,
+		"laterLine": laterLine,
+	} {
+		_, err := ParseRecoveryKey(bad)
+		if err == nil {
+			t.Fatalf("%s: ParseRecoveryKey accepted sealing header line", name)
+		}
+		if !strings.Contains(err.Error(), "this is a sealing recovery key") {
+			t.Fatalf("%s: unexpected error %q", name, err)
+		}
+	}
+}

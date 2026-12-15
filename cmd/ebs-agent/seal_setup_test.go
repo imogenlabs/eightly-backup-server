@@ -113,3 +113,43 @@ func TestBackupSealCLI_PreflightReturnsExit2(t *testing.T) {
 		t.Fatalf("backup -seal before setup: want exit 2, got %d (stderr=%q)", code, errout.String())
 	}
 }
+
+func TestSealSetupCLI_SamePathAndExistingRecoveryKeyExit2(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("EBS_SEAL_PASSWORD", "")
+	_ = os.Unsetenv("EBS_SEAL_PASSWORD")
+
+	// Same path for -seal-config and -recovery-key-out with -replace -> exit 2, no prompt.
+	same := filepath.Join(dir, "seal.json")
+	var out, errout bytes.Buffer
+	code := runWithInput(
+		[]string{"seal-setup", "-seal-config", same, "-recovery-key-out", same, "-replace"},
+		strings.NewReader(""),
+		&out, &errout,
+	)
+	if code != 2 {
+		t.Fatalf("same path: want exit 2, got %d (stderr=%q)", code, errout.String())
+	}
+	if strings.Contains(errout.String(), "Enter sealing password") {
+		t.Fatalf("same path prompted for password: %q", errout.String())
+	}
+
+	// Existing -recovery-key-out -> exit 2, no prompt.
+	existing := filepath.Join(dir, "existing-rk.txt")
+	if err := os.WriteFile(existing, []byte("precious"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errout.Reset()
+	code = runWithInput(
+		[]string{"seal-setup", "-seal-config", filepath.Join(dir, "other.json"), "-recovery-key-out", existing},
+		strings.NewReader(""),
+		&out, &errout,
+	)
+	if code != 2 {
+		t.Fatalf("existing recovery key: want exit 2, got %d (stderr=%q)", code, errout.String())
+	}
+	if strings.Contains(errout.String(), "Enter sealing password") {
+		t.Fatalf("existing recovery key prompted for password: %q", errout.String())
+	}
+}
