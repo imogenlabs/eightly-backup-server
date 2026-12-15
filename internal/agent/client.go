@@ -171,6 +171,9 @@ func (c *client) CreateSession(datastore, typ, id, backupTime string, pathFormat
 	}
 	if out.PathFormat != pathFormat {
 		_ = c.CancelSession(out.ID)
+		if pathFormat == chunkfmt.PathFormatSealed {
+			return "", fmt.Errorf("this server does not support sealed backups; upgrade it before backing up")
+		}
 		return "", fmt.Errorf("this server is too old to keep file paths exactly; upgrade it before backing up")
 	}
 	return out.ID, nil
@@ -187,10 +190,18 @@ func (c *client) CheckChunks(sessionID string, digests []string) ([]string, erro
 }
 
 func (c *client) UploadChunk(sessionID, digest string, data []byte) error {
+	return c.uploadChunkMode(sessionID, digest, "compressed", data)
+}
+
+func (c *client) UploadChunkPlain(sessionID, digest string, data []byte) error {
+	return c.uploadChunkMode(sessionID, digest, "plain", data)
+}
+
+func (c *client) uploadChunkMode(sessionID, digest, mode string, data []byte) error {
 	req, _ := http.NewRequest(http.MethodPost, c.baseURL+"/api/backup/"+url.PathEscape(sessionID)+"/chunk", bytes.NewReader(data))
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Chunk-Digest", digest)
-	req.Header.Set("X-Chunk-Mode", "compressed") // agent compresses before upload
+	req.Header.Set("X-Chunk-Mode", mode)
 	resp, err := c.do(req)
 	if err != nil {
 		return err

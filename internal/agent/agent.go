@@ -95,6 +95,9 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 	if id == "" {
 		id = hostname()
 	}
+	if cfg.Seal {
+		return backupSealed(cfg, id, logf)
+	}
 
 	if err := runHooks("pre", cfg.PreHooks, logf); err != nil {
 		return nil, err

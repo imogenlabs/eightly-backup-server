@@ -76,6 +76,12 @@ func collectVolume(name string, rec *metaRecorder) ([]fileEntry, int, error) {
 // to each as it arrives, so nothing is staged on disk however big the volume.
 // The helper runs nothing and is removed afterwards.
 func streamVolume(name string, rec *metaRecorder, each func(rel string, r io.Reader, linkTo string) error) (files, skipped int, err error) {
+	return streamVolumeWithLinkReader(name, rec, func(rel string, r io.Reader, linkTo string, _ func(string) (io.ReadCloser, error)) error {
+		return each(rel, r, linkTo)
+	})
+}
+
+func streamVolumeWithLinkReader(name string, rec *metaRecorder, each func(rel string, r io.Reader, linkTo string, openLink func(string) (io.ReadCloser, error)) error) (files, skipped int, err error) {
 	image, err := helperImage(name)
 	if err != nil {
 		return 0, 0, err
@@ -106,7 +112,17 @@ func streamVolume(name string, rec *metaRecorder, each func(rel string, r io.Rea
 	if err := cp.Start(); err != nil {
 		return 0, 0, fmt.Errorf("docker volume %s: read: %w", name, err)
 	}
-	files, skipped, err = eachTarFile(stdout, "volume/"+name+"/", rec, each)
+	prefix := "volume/" + name + "/"
+	openLink := func(linkTo string) (io.ReadCloser, error) {
+		relTarget, ok := strings.CutPrefix(linkTo, prefix)
+		if !ok {
+			return nil, fmt.Errorf("docker volume %s: unexpected hard link target %q", name, linkTo)
+		}
+		return openHelperTarFile(helper, relTarget)
+	}
+	files, skipped, err = eachTarFile(stdout, prefix, rec, func(rel string, r io.Reader, linkTo string) error {
+		return each(rel, r, linkTo, openLink)
+	})
 	if err != nil {
 		cp.Process.Kill()
 		cp.Wait()
@@ -116,6 +132,54 @@ func streamVolume(name string, rec *metaRecorder, each func(rel string, r io.Rea
 		return files, skipped, fmt.Errorf("docker volume %s: read: %v %s", name, werr, strings.TrimSpace(stderr.String()))
 	}
 	return files, skipped, nil
+}
+
+// openHelperTarFile streams one regular file out of the stopped read-only helper
+// container so sealed backups can pack hard-linked volume entries without staging
+// them in memory.
+func openHelperTarFile(helper, relPath string) (io.ReadCloser, error) {
+	cp := exec.Command("docker", "cp", helper+":"+helperMount+"/"+relPath, "-")
+	stdout, err := cp.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var stderr strings.Builder
+	cp.Stderr = &stderr
+	if err := cp.Start(); err != nil {
+		return nil, err
+	}
+	tr := tar.NewReader(stdout)
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			cp.Process.Kill()
+			cp.Wait()
+			return nil, fmt.Errorf("read hard-linked volume file %s: %w %s", relPath, err, strings.TrimSpace(stderr.String()))
+		}
+		if h.Typeflag == tar.TypeReg {
+			return &helperFileReader{tr: tr, stdout: stdout, cp: cp, stderr: &stderr}, nil
+		}
+	}
+}
+
+type helperFileReader struct {
+	tr     *tar.Reader
+	stdout io.ReadCloser
+	cp     *exec.Cmd
+	stderr *strings.Builder
+}
+
+func (h *helperFileReader) Read(p []byte) (int, error) {
+	return h.tr.Read(p)
+}
+
+func (h *helperFileReader) Close() error {
+	_, _ = io.Copy(io.Discard, h.stdout)
+	_ = h.stdout.Close()
+	if err := h.cp.Wait(); err != nil {
+		return fmt.Errorf("finish reading volume file: %w %s", err, strings.TrimSpace(h.stderr.String()))
+	}
+	return nil
 }
 
 // helperMount is where the helper container mounts the volume being read.
