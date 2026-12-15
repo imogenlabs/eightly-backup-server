@@ -18,7 +18,7 @@ import (
 // ErrKeyMismatch is returned when a datastore already holds a different key.
 var ErrKeyMismatch = errors.New("this datastore already has a different key")
 
-var recoveryKeyHex = regexp.MustCompile(`(?m)^\s*([0-9a-fA-F]{64})\s*$`)
+var recoveryKeyHex = regexp.MustCompile(`(?m)^[ \t]*([0-9a-fA-F]{64})[ \t]*$`)
 
 // FormatRecoveryKey renders a datastore's key as a short text file.
 func FormatRecoveryKey(datastore string, mk MasterKey) string {
@@ -38,7 +38,7 @@ cannot be restored. Anyone who has it and the backups can read them.
 // recovery key header so a sealing key can never be installed as a datastore key.
 func ParseRecoveryKey(text string) (MasterKey, error) {
 	var mk MasterKey
-	text = strings.TrimPrefix(text, "\xef\xbb\xbf")
+	text = normalizeRecoveryText(text)
 	if hasSealingHeaderLine(text) {
 		return mk, errors.New("this is a sealing recovery key, not a datastore recovery key")
 	}
@@ -54,11 +54,15 @@ func ParseRecoveryKey(text string) (MasterKey, error) {
 	return mk, nil
 }
 
-func hasSealingHeaderLine(text string) bool {
-	normalized := strings.ReplaceAll(text, "\r\n", "\n")
-	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+func normalizeRecoveryText(text string) string {
+	text = strings.TrimPrefix(text, "\xef\xbb\xbf")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	return strings.ReplaceAll(text, "\r", "\n")
+}
+
+func hasSealingHeaderLine(normalized string) bool {
 	for _, line := range strings.Split(normalized, "\n") {
-		if line == sealRecoveryKeyHeader {
+		if strings.TrimSpace(strings.TrimPrefix(line, "\xef\xbb\xbf")) == sealRecoveryKeyHeader {
 			return true
 		}
 	}
