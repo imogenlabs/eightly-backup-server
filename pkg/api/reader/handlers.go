@@ -244,8 +244,8 @@ func (h *Handler) handleDownloadFile(w http.ResponseWriter, r *http.Request, sna
 		writeErr(w, http.StatusBadRequest, "invalid filename")
 		return
 	}
-	if m, err := chunkfmt.ReadManifest(snapDir); err == nil && m.PathFormat == chunkfmt.PathFormatSealed {
-		if filename != "index.json" && !session.ValidSealedBlobName(filename) && !session.ValidSealedIndexName(filename) {
+	if filename != "index.json" && !session.ValidSealedBlobName(filename) && !session.ValidSealedIndexName(filename) {
+		if info, err := os.Stat(filepath.Join(snapDir, session.SealedHeaderFile)); err == nil && !info.IsDir() {
 			writeErr(w, http.StatusBadRequest, "this backup is sealed; its files are listed by the agent that made it")
 			return
 		}
