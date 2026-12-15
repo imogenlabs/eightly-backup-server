@@ -116,8 +116,14 @@ func SealSetup(cfg Config, opts SealSetupOptions) (*SealSetupResult, error) {
 	if err := writeRecoveryKeyExclusive(opts.RecoveryKeyOut, k); err != nil {
 		return nil, err
 	}
+	removeCreatedRecoveryKey := func(cause error) error {
+		if rerr := os.Remove(opts.RecoveryKeyOut); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return fmt.Errorf("%w (could not remove recovery key %s: %v)", cause, opts.RecoveryKeyOut, rerr)
+		}
+		return fmt.Errorf("%w (removed recovery key %s)", cause, opts.RecoveryKeyOut)
+	}
 	if err := proveRecoveryKeyFile(opts.RecoveryKeyOut, k); err != nil {
-		return nil, fmt.Errorf("verify recovery key at %s: %w", opts.RecoveryKeyOut, err)
+		return nil, removeCreatedRecoveryKey(fmt.Errorf("verify recovery key at %s: %w", opts.RecoveryKeyOut, err))
 	}
 
 	settings := sealSettings{
@@ -129,7 +135,7 @@ func SealSetup(cfg Config, opts SealSetupOptions) (*SealSetupResult, error) {
 		RecoveryProvenAt: time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := saveSealSettings(settingsPath, settings, opts.Replace); err != nil {
-		return nil, err
+		return nil, removeCreatedRecoveryKey(err)
 	}
 
 	return &SealSetupResult{

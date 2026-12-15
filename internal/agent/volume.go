@@ -167,13 +167,31 @@ type helperFileReader struct {
 	stdout io.ReadCloser
 	cp     *exec.Cmd
 	stderr *strings.Builder
+	eof    bool
+	closed bool
 }
 
 func (h *helperFileReader) Read(p []byte) (int, error) {
-	return h.tr.Read(p)
+	n, err := h.tr.Read(p)
+	if err == io.EOF {
+		h.eof = true
+	}
+	return n, err
 }
 
 func (h *helperFileReader) Close() error {
+	if h.closed {
+		return nil
+	}
+	h.closed = true
+	if !h.eof {
+		if h.cp.Process != nil {
+			_ = h.cp.Process.Kill()
+		}
+		_ = h.stdout.Close()
+		_ = h.cp.Wait()
+		return nil
+	}
 	_, _ = io.Copy(io.Discard, h.stdout)
 	_ = h.stdout.Close()
 	if err := h.cp.Wait(); err != nil {
@@ -192,6 +210,13 @@ const helperMount = "/.ebs-agent-volume-reader"
 // attributes, go into rec; devices and the like are counted as skipped.
 func eachTarFile(r io.Reader, prefix string, rec *metaRecorder, each func(rel string, r io.Reader, linkTo string) error) (files, skipped int, err error) {
 	tr := tar.NewReader(r)
+	addMeta := func(e metaEntry) error {
+		rec.add(e)
+		if rec != nil && rec.limitErr != nil {
+			return rec.limitErr
+		}
+		return nil
+	}
 	// Names of skipped entries: a hard link to one of them is skipped too, not
 	// treated as missing. Docker sends a hard-linked symbolic link as a hard
 	// link to the first name, so links' targets are kept by name.
@@ -207,7 +232,9 @@ func eachTarFile(r io.Reader, prefix string, rec *metaRecorder, each func(rel st
 		}
 		rel, ok := safeTarName(h.Name)
 		if h.Typeflag == tar.TypeDir && !ok && path.Clean(strings.TrimPrefix(h.Name, "./")) == "." {
-			rec.add(tarEntry(strings.TrimSuffix(prefix, "/"), kindDir, h))
+			if err := addMeta(tarEntry(strings.TrimSuffix(prefix, "/"), kindDir, h)); err != nil {
+				return files, skipped, err
+			}
 			if rec != nil {
 				rec.roots++
 			}
@@ -218,7 +245,9 @@ func eachTarFile(r io.Reader, prefix string, rec *metaRecorder, each func(rel st
 		}
 		switch h.Typeflag {
 		case tar.TypeDir:
-			rec.add(tarEntry(prefix+rel, kindDir, h))
+			if err := addMeta(tarEntry(prefix+rel, kindDir, h)); err != nil {
+				return files, skipped, err
+			}
 			continue
 		case tar.TypeSymlink:
 			if h.Linkname == "" || strings.ContainsRune(h.Linkname, 0) {
@@ -226,7 +255,9 @@ func eachTarFile(r io.Reader, prefix string, rec *metaRecorder, each func(rel st
 			}
 			e := tarEntry(prefix+rel, kindLink, h)
 			e.Target = h.Linkname
-			rec.add(e)
+			if err := addMeta(e); err != nil {
+				return files, skipped, err
+			}
 			linkTargets[rel] = h.Linkname
 			continue
 		case tar.TypeReg, tar.TypeLink:
@@ -249,7 +280,9 @@ func eachTarFile(r io.Reader, prefix string, rec *metaRecorder, each func(rel st
 			if t, isLink := linkTargets[target]; isLink {
 				e := tarEntry(prefix+rel, kindLink, h)
 				e.Target = t
-				rec.add(e)
+				if err := addMeta(e); err != nil {
+					return files, skipped, err
+				}
 				linkTargets[rel] = t
 				continue
 			}
@@ -260,7 +293,9 @@ func eachTarFile(r io.Reader, prefix string, rec *metaRecorder, each func(rel st
 		}
 		e := tarEntry(prefix+rel, kindFile, h)
 		e.Hard = linkTo // its index is a copy of the first name's
-		rec.add(e)
+		if err := addMeta(e); err != nil {
+			return files, skipped, err
+		}
 		files++
 	}
 }

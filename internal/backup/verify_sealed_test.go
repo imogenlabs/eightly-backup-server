@@ -249,7 +249,7 @@ func TestGC_SealedBackupKeepsPiecesAndPausesWithoutIndex(t *testing.T) {
 		t.Error("GC did not sweep unreferenced chunk")
 	}
 
-	// Removing __sealed|.didx must pause GC without exposing __sealed|.didx in the pause text.
+	// Removing seal\pieces.didx must pause GC without exposing seal\pieces.didx in the pause text.
 	if err := os.Remove(filepath.Join(snapDir, sealedIndexFile)); err != nil {
 		t.Fatal(err)
 	}

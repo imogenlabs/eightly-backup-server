@@ -34,7 +34,7 @@ func checkSealed(client *client, restoreCfg, cfg Config, opts CheckOptions, id s
 	opened := prep.sealed
 	files := opened.archive.Files
 
-	manifestSHA256, manifestHashErr := fetchSealedManifestSHA256(client, cfg.Datastore, "host", id, ts, cfg.MasterKey)
+	manifestSHA256, manifestHashErr := fetchSealedManifestSHA256(client, cfg.Datastore, "host", id, ts, cfg.MasterKey, opened.manifest)
 
 	var realSize int64
 	for _, f := range files {
@@ -203,7 +203,7 @@ func checkSealed(client *client, restoreCfg, cfg Config, opts CheckOptions, id s
 	return res, nil
 }
 
-func fetchSealedManifestSHA256(c *client, ds, typ, id, ts string, masterKey []byte) (string, error) {
+func fetchSealedManifestSHA256(c *client, ds, typ, id, ts string, masterKey []byte, openedManifest *chunkfmt.Manifest) (string, error) {
 	raw, err := c.GetFileCapped(ds, typ, id, ts, "index.json", maxManifestDownloadBytes)
 	if err != nil {
 		return "", fmt.Errorf("download raw index.json: %w", err)
@@ -215,6 +215,9 @@ func fetchSealedManifestSHA256(c *client, ds, typ, id, ts string, masterKey []by
 	if m.PathFormat != chunkfmt.PathFormatSealed {
 		return "", fmt.Errorf("raw index.json has path format %d, expected %d", m.PathFormat, chunkfmt.PathFormatSealed)
 	}
+	if err := checkSealedManifestMatch(openedManifest, m); err != nil {
+		return "", err
+	}
 	if len(masterKey) == 32 {
 		var mk chunkfmt.MasterKey
 		copy(mk[:], masterKey)
@@ -224,6 +227,42 @@ func fetchSealedManifestSHA256(c *client, ds, typ, id, ts string, masterKey []by
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// checkSealedManifestMatch verifies that the raw index.json whose SHA-256 will
+// be signed matches the manifest that opened and restored the sealed backup.
+func checkSealedManifestMatch(want, got *chunkfmt.Manifest) error {
+	if want == nil || got == nil {
+		return errors.New("raw index.json cannot be compared with missing manifest")
+	}
+	if got.BackupType != want.BackupType ||
+		got.BackupID != want.BackupID ||
+		!got.BackupTime.Equal(want.BackupTime) ||
+		got.PathFormat != want.PathFormat {
+		return errors.New("raw index.json does not match the manifest used for restore")
+	}
+	if len(got.Files) != len(want.Files) {
+		return errors.New("raw index.json file list does not match the manifest used for restore")
+	}
+	wantFiles := make(map[string]chunkfmt.ManifestFile, len(want.Files))
+	for _, f := range want.Files {
+		if _, dup := wantFiles[f.Filename]; dup {
+			return errors.New("manifest used for restore has duplicate file entries")
+		}
+		wantFiles[f.Filename] = f
+	}
+	seenGot := make(map[string]struct{}, len(got.Files))
+	for _, gf := range got.Files {
+		if _, dup := seenGot[gf.Filename]; dup {
+			return errors.New("raw index.json has duplicate file entries")
+		}
+		seenGot[gf.Filename] = struct{}{}
+		wf, ok := wantFiles[gf.Filename]
+		if !ok || gf.Size != wf.Size || gf.CSum != wf.CSum {
+			return errors.New("raw index.json file entry does not match the manifest used for restore")
+		}
+	}
+	return nil
 }
 
 func verifySealedRestoredFile(root *os.Root, f sealedFile) (int64, error) {

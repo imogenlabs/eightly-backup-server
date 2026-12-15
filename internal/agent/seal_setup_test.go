@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -211,4 +212,78 @@ func TestBackupSealed_UnprovenSettingsRefused(t *testing.T) {
 	if srv.requestCount() != 0 {
 		t.Fatalf("unproven settings sent %d requests, want 0", srv.requestCount())
 	}
+}
+
+func TestSealSetup_RemovesRecoveryKeyWhenSavingSettingsFails(t *testing.T) {
+	dir := t.TempDir()
+	pwFile := filepath.Join(dir, "pw.txt")
+	if err := os.WriteFile(pwFile, []byte("cleanup-recovery-key-pw-123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keepSibling := filepath.Join(dir, "unrelated.txt")
+	if err := os.WriteFile(keepSibling, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("unwritable read-only settings directory", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("POSIX read-only directory permissions require non-root Unix")
+		}
+		roDir := filepath.Join(dir, "ro-settings")
+		if err := os.MkdirAll(roDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+
+		rkPath := filepath.Join(dir, "rk-ro.txt")
+		_, err := SealSetup(Config{
+			SealPasswordFile: pwFile,
+			SealConfigFile:   filepath.Join(roDir, "seal.json"),
+		}, SealSetupOptions{
+			RecoveryKeyOut: rkPath,
+		})
+		if err == nil {
+			t.Fatal("expected error for unwritable settings directory")
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "removed") {
+			t.Errorf("error should state that recovery key was removed, got: %v", err)
+		}
+		if _, statErr := os.Stat(rkPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("recovery key %s still exists after failed setup (stat err = %v)", rkPath, statErr)
+		}
+		if _, statErr := os.Stat(keepSibling); statErr != nil {
+			t.Fatalf("unrelated file was disturbed: %v", statErr)
+		}
+	})
+
+	t.Run("settings target is a non-empty directory on replace", func(t *testing.T) {
+		blockingDir := filepath.Join(dir, "blocking-dir")
+		if err := os.MkdirAll(blockingDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(blockingDir, "inside"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rkPath := filepath.Join(dir, "rk-dir.txt")
+		_, err := SealSetup(Config{
+			SealPasswordFile: pwFile,
+			SealConfigFile:   blockingDir,
+		}, SealSetupOptions{
+			RecoveryKeyOut: rkPath,
+			Replace:        true,
+		})
+		if err == nil {
+			t.Fatal("expected error when settings path is a non-empty directory")
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "removed") {
+			t.Errorf("error should state that recovery key was removed, got: %v", err)
+		}
+		if _, statErr := os.Stat(rkPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("recovery key %s still exists after failed setup (stat err = %v)", rkPath, statErr)
+		}
+		if _, statErr := os.Stat(keepSibling); statErr != nil {
+			t.Fatalf("unrelated file was disturbed: %v", statErr)
+		}
+	})
 }

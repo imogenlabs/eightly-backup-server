@@ -394,18 +394,23 @@ func filterSealedRestore(allFiles []restoreFile, allMeta map[string]metaEntry, f
 		}
 	}
 
-	// Re-root hard-link groups when a group's original leader was filtered out.
+	// Re-root hard-link groups when a group's original leader (or an
+	// intermediate link in its chain) was filtered out.
 	newLeaderForOrig := map[string]string{}
 	for _, f := range files {
 		origLead := fullPlan.leaderOf[f.rel]
 		if origLead == "" {
 			continue
 		}
-		if keptFiles[origLead] {
-			continue
-		}
 		e, ok := meta[f.rel]
 		if !ok {
+			continue
+		}
+		if keptFiles[origLead] {
+			if e.Hard != origLead {
+				e.Hard = origLead
+				meta[f.rel] = e
+			}
 			continue
 		}
 		if promoted, exists := newLeaderForOrig[origLead]; exists {

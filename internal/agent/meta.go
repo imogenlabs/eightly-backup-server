@@ -187,6 +187,10 @@ type metaRecorder struct {
 	// no restore could put back; the backup stops on it before anything is
 	// stored.
 	conflict error
+	// maxEntries, when positive, caps len(entries) so streamed sources stop as
+	// soon as the entry cap is passed.
+	maxEntries int
+	limitErr   error
 }
 
 // add records an entry once: two sources with the same folder name share it.
@@ -204,6 +208,12 @@ func (r *metaRecorder) add(e metaEntry) {
 	if k, ok := r.seen[e.Path]; ok {
 		if (k != kindDir || e.Kind != kindDir) && r.conflict == nil {
 			r.conflict = fmt.Errorf("two sources both hold %s (as a %s and a %s); back them up in separate runs, each with its own -id", e.Path, kindName(k), kindName(e.Kind))
+		}
+		return
+	}
+	if r.maxEntries > 0 && len(r.entries) >= r.maxEntries {
+		if r.limitErr == nil {
+			r.limitErr = usageErr("source has more than %d entries; split this into several backups with their own -id", r.maxEntries)
 		}
 		return
 	}

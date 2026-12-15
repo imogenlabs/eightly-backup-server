@@ -77,8 +77,7 @@ export default function ReadinessMachineRow({
 
   const storage = machine.newest_storage_check;
   const recovery = machine.newest_recovery_check;
-  const isSealedStorageOnly =
-    machine.sealed && (!recovery || recovery.outcome === 'could_not_check');
+  const isSealedStorageOnly = machine.sealed && machine.state === 'storage_only';
   const showReason =
     !machine.green && recovery?.outcome === 'all_came_back' && Boolean(machine.reason);
 
