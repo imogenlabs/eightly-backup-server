@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"time"
 
@@ -77,11 +76,6 @@ var removeScratch = removeScratchDir
 // files returns a populated CheckResult (Outcome == "failed") and a nil error
 // so the CLI can print the result, report to the server, and exit 1.
 func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error) {
-	logf := func(f string, a ...interface{}) {
-		if log != nil {
-			log(fmt.Sprintf(f, a...))
-		}
-	}
 	start := time.Now()
 
 	id := cfg.BackupID
@@ -96,278 +90,50 @@ func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error
 
 	client := newRestoreClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
 
-	manifest, resolvedTS, err := resolveSnapshotManifestForSealed(client, cfg.Datastore, "host", id, opts.BackupTime, hasSealKeySource(cfg))
+	manifestSpillParent := ""
+	if opts.Scratch != "" {
+		if fi, serr := os.Stat(opts.Scratch); serr == nil && fi.IsDir() {
+			manifestSpillParent = opts.Scratch
+		}
+	}
+	manifest, resolvedTS, ms, err := streamAndClassifyManifest(client, cfg.Datastore, "host", id, opts.BackupTime, manifestSpillParent)
 	if err != nil {
 		return nil, err
 	}
 	if manifest.PathFormat == chunkfmt.PathFormatSealedStream {
 		if !hasSealKeySource(cfg) {
+			_ = ms.Close()
 			return nil, ErrSealKeyRequired
+		}
+		if err := ms.materializeSealedFiles(manifest); err != nil {
+			return nil, err
 		}
 		return checkSealedStream(client, restoreCfg, cfg, opts, id, resolvedTS, manifest, start, log)
 	}
-
-	prep, err := prepareAnyRestoreWithManifest(client, cfg, id, resolvedTS, manifest, runtime.GOOS != "windows", nil, "check")
-	if err != nil {
-		return nil, err
-	}
-	if prep.sealed != nil {
+	if manifest.PathFormat == chunkfmt.PathFormatSealed {
+		if !hasSealKeySource(cfg) {
+			_ = ms.Close()
+			return nil, ErrSealKeyRequired
+		}
+		if err := ms.materializeSealedFiles(manifest); err != nil {
+			return nil, err
+		}
+		prep, err := prepareAnyRestoreWithManifest(client, cfg, id, resolvedTS, manifest, runtime.GOOS != "windows", nil, "check")
+		if err != nil {
+			return nil, err
+		}
 		return checkSealed(client, restoreCfg, cfg, opts, id, prep, start, log)
 	}
-	ts := prep.timestamp
-
-	manifestSHA256, manifestHashErr := fetchManifestSHA256(client, cfg.Datastore, "host", id, ts, cfg.MasterKey)
-
-	files := append([]restoreFile(nil), prep.files...)
-	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
-
-	// Size the backup from the real file sizes in the validated indexes (never
-	// Manifest.TotalSize), caching parsed entries up to maxCachedIndexEntries so
-	// post-restore verification does not re-download them.
-	var (
-		indexed     = make([]indexedFile, 0, len(files))
-		realSize    int64
-		cachedCount int
-		indexFailed []string
-	)
-	for _, f := range files {
-		entries, idxErr := getValidatedIndex(client, cfg.Datastore, "host", id, ts, f)
-		if idxErr != nil {
-			logf("index check failed for %s: %v", f.rel, idxErr)
-			indexFailed = append(indexFailed, f.rel)
-			continue
-		}
-		size, serr := indexDataSize(entries)
-		if serr != nil {
-			logf("index size check failed for %s: %v", f.rel, serr)
-			indexFailed = append(indexFailed, f.rel)
-			continue
-		}
-		realSize = addDryRunSize(realSize, size)
-		item := indexedFile{file: f, size: size}
-		if cachedCount+len(entries) <= maxCachedIndexEntries {
-			item.entries = entries
-			item.cached = true
-			cachedCount += len(entries)
-		}
-		indexed = append(indexed, item)
+	if ms.firstSealed != nil {
+		fn := ms.firstSealed.Filename
+		_ = ms.Close()
+		return nil, fmt.Errorf("refusing to restore: manifest contains sealed backup file %q under path format %d", fn, manifest.PathFormat)
 	}
-	if len(indexFailed) > 0 {
-		res := &CheckResult{
-			BackupID:     id,
-			BackupTime:   ts,
-			FilesChecked: int64(len(files)),
-			FilesTotal:   int64(len(files)),
-			Duration:     time.Since(start),
-			Outcome:      DryRunFailed,
-			FailedPaths:  indexFailed,
-			FailedCount:  int64(len(indexFailed)),
-			Summary:      fmt.Sprintf("%d of %d file(s) had damaged or missing indexes", len(indexFailed), len(files)),
-		}
-		res.ReportErr = sendCheckReport(client, cfg, id, ts, manifestSHA256, manifestHashErr, res)
-		if res.ReportErr != nil {
-			logf("could not send check report to server: %v", res.ReportErr)
-		}
-		return res, nil
+	if hasSealKeySource(cfg) {
+		_ = ms.Close()
+		return nil, unsealedBackupWithKeyErr(cfg, "check")
 	}
-
-	// Refuse before creating the scratch folder or writing anything if the
-	// scratch filesystem has less free space than the backup's real size + 10%.
-	probeDir, err := scratchProbeDir(opts.Scratch)
-	if err != nil {
-		return nil, fmt.Errorf("check scratch folder: %w", err)
-	}
-	freeBytes, err := diskFreeBytes(probeDir)
-	if err != nil {
-		return nil, fmt.Errorf("check free space in %s: %w", probeDir, err)
-	}
-	// The metadata list names every file and folder; an old backup without one
-	// has only its files.
-	entries := uint64(len(prep.meta))
-	if n := uint64(len(files)); n > entries {
-		entries = n
-	}
-	neededBytes := requiredScratchBytes(uint64(realSize))
-	if overhead := entries * scratchBytesPerEntry; neededBytes > math.MaxUint64-overhead {
-		neededBytes = math.MaxUint64
-	} else {
-		neededBytes += overhead
-	}
-	if freeBytes < neededBytes {
-		return nil, fmt.Errorf("not enough free space in %s: need %s (%s backup plus 10%% headroom and room for %d files and folders), only %s available",
-			probeDir, formatBytesPlain(neededBytes), formatBytesPlain(uint64(realSize)), entries, formatBytesPlain(freeBytes))
-	}
-	if freeInodes, known, ierr := diskFreeInodes(probeDir); ierr != nil {
-		return nil, fmt.Errorf("check free inodes in %s: %w", probeDir, ierr)
-	} else if needInodes := entries + entries/10 + 1; known && freeInodes < needInodes {
-		return nil, fmt.Errorf("not enough free inodes in %s: the check restores %d files and folders and needs %d free, only %d available",
-			probeDir, entries, needInodes, freeInodes)
-	}
-
-	if opts.Scratch != "" {
-		if err := os.MkdirAll(opts.Scratch, 0o700); err != nil {
-			return nil, fmt.Errorf("create scratch folder %s: %w", opts.Scratch, err)
-		}
-	}
-	scratchDir, err := os.MkdirTemp(opts.Scratch, "ebs-check-*")
-	if err != nil {
-		return nil, fmt.Errorf("create scratch folder: %w", err)
-	}
-	// The scratch folder holds restored files. It is removed before any result
-	// is reported; the deferred call covers the early error returns.
-	cleaned := opts.Keep
-	cleanup := func() error {
-		if cleaned {
-			return nil
-		}
-		cleaned = true
-		if rerr := removeScratch(scratchDir); rerr != nil {
-			logf("could not remove scratch folder %s: %v", scratchDir, rerr)
-			return fmt.Errorf("could not remove scratch folder %s, which holds restored files: %w", scratchDir, rerr)
-		}
-		return nil
-	}
-	defer func() { _ = cleanup() }()
-
-	restoreRes, rerr := Restore(restoreCfg, ts, scratchDir, log)
-	if rerr != nil {
-		var failedPaths []string
-		if p := extractFailedPath(rerr, files, prep.plan); p != "" {
-			failedPaths = []string{p}
-		}
-		var checkedFiles, bytesWritten, leftOff int64
-		if restoreRes != nil {
-			checkedFiles = int64(restoreRes.Files)
-			bytesWritten = restoreRes.BytesWritten
-			leftOff = int64(restoreRes.LeftOffTotal())
-		}
-		if len(failedPaths) > 0 && checkedFiles < int64(len(files)) {
-			checkedFiles++
-		}
-		failedCount := int64(len(failedPaths))
-		if failedCount == 0 {
-			failedCount = 1
-		}
-		res := &CheckResult{
-			BackupID:     id,
-			BackupTime:   ts,
-			ScratchDir:   scratchDir,
-			Kept:         opts.Keep,
-			FilesChecked: checkedFiles,
-			FilesTotal:   int64(len(files)),
-			BytesChecked: bytesWritten,
-			Duration:     time.Since(start),
-			Outcome:      DryRunFailed,
-			FailedPaths:  failedPaths,
-			FailedCount:  failedCount,
-			LeftOffCount: leftOff,
-			Summary:      rerr.Error(),
-			Restore:      restoreRes,
-		}
-		res.CleanupErr = cleanup()
-		res.ReportErr = reportUnlessLeftBehind(client, cfg, id, ts, manifestSHA256, manifestHashErr, res)
-		if res.ReportErr != nil {
-			logf("could not send check report to server: %v", res.ReportErr)
-		}
-		return res, nil
-	}
-
-	// Verify every restored file's contents on disk against its validated index
-	// chunk digests and size, and confirm every metadata item exists with its
-	// recorded type.
-	// Restored permissions may deny the owner reading a file or opening a
-	// folder (a backed-up 0000 file, checked without root). The check is about
-	// the contents, so give the owner read access to its own scratch copy.
-	if runtime.GOOS != "windows" {
-		grantOwnerRead(scratchDir)
-	}
-	root, err := os.OpenRoot(scratchDir)
-	if err != nil {
-		return nil, fmt.Errorf("open scratch folder for verification: %w", err)
-	}
-
-	failedSet := map[string]bool{}
-	var failedPaths []string
-	addFailed := func(p string) {
-		if !failedSet[p] {
-			failedSet[p] = true
-			failedPaths = append(failedPaths, p)
-		}
-	}
-
-	var bytesVerified int64
-	for _, item := range indexed {
-		entries := item.entries
-		if !item.cached {
-			var idxErr error
-			entries, idxErr = getValidatedIndex(client, cfg.Datastore, "host", id, ts, item.file)
-			if idxErr != nil {
-				addFailed(item.file.rel)
-				logf("check failed for %s: %v", item.file.rel, idxErr)
-				continue
-			}
-		}
-		n, verr := verifyRestoredFile(root, item.file.rel, entries)
-		if verr != nil {
-			addFailed(item.file.rel)
-			logf("check failed for %s: %v", item.file.rel, verr)
-			continue
-		}
-		bytesVerified += n
-	}
-
-	if prep.meta != nil {
-		metaPaths := make([]string, 0, len(prep.meta))
-		for p := range prep.meta {
-			metaPaths = append(metaPaths, p)
-		}
-		sort.Strings(metaPaths)
-		for _, p := range metaPaths {
-			e := prep.meta[p]
-			if merr := verifyRestoredMetaType(root, e); merr != nil {
-				addFailed(e.Path)
-				logf("metadata check failed for %s: %v", e.Path, merr)
-			}
-		}
-	}
-
-	leftOffCount := int64(restoreRes.LeftOffTotal()) + int64(len(prep.metaProblems))
-	outcome := DryRunAllCameBack
-	var summary string
-	switch {
-	case len(failedPaths) > 0:
-		outcome = DryRunFailed
-		summary = fmt.Sprintf("%d of %d file(s) failed recovery verification", len(failedPaths), len(files))
-	case leftOffCount > 0:
-		outcome = DryRunLeftOff
-		summary = "all files restored and matched; some permissions or details were left off"
-	default:
-		summary = fmt.Sprintf("all %d file(s) restored and matched", len(files))
-	}
-
-	res := &CheckResult{
-		BackupID:     id,
-		BackupTime:   ts,
-		ScratchDir:   scratchDir,
-		Kept:         opts.Keep,
-		FilesChecked: int64(len(files)),
-		FilesTotal:   int64(len(files)),
-		BytesChecked: bytesVerified,
-		Duration:     time.Since(start),
-		Outcome:      outcome,
-		FailedPaths:  failedPaths,
-		FailedCount:  int64(len(failedPaths)),
-		LeftOffCount: leftOffCount,
-		Summary:      summary,
-		Restore:      restoreRes,
-	}
-	_ = root.Close()
-	res.CleanupErr = cleanup()
-	res.ReportErr = reportUnlessLeftBehind(client, cfg, id, ts, manifestSHA256, manifestHashErr, res)
-	if res.ReportErr != nil {
-		logf("could not send check report to server: %v", res.ReportErr)
-	}
-	return res, nil
+	return checkUnsealedStream(client, restoreCfg, cfg, opts, id, resolvedTS, manifest, ms, start, log)
 }
 
 // fetchManifestSHA256 downloads the snapshot's raw index.json bytes and hashes

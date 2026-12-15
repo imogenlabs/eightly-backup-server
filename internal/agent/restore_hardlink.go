@@ -127,16 +127,20 @@ func (r *RestoreResult) othersAreFollowers(root *os.Root, name string, fi os.Fil
 	}
 	seen[lead.base] = append(seen[lead.base], lead)
 	count := uint64(0)
-	for _, other := range r.groups[filepath.ToSlash(name)] {
+	checkOther := func(other string) bool {
 		// Only a name that was there when the restore started counts: one linked
 		// in meanwhile is not part of what was checked.
-		if r.before != nil && r.before[other] == nil {
-			continue
+		if r.stream != nil && r.stream.beforeHas != nil {
+			if !r.stream.beforeHas(other) {
+				return true
+			}
+		} else if r.before != nil && r.before[other] == nil {
+			return true
 		}
 		p := filepath.FromSlash(other)
 		ofi, err := root.Lstat(p)
 		if err != nil || !os.SameFile(ofi, fi) {
-			continue
+			return true
 		}
 		en, ok := entryOf(p)
 		if !ok {
@@ -149,9 +153,33 @@ func (r *RestoreResult) othersAreFollowers(root *os.Root, name string, fi os.Fil
 		}
 		seen[en.base] = append(seen[en.base], en)
 		count++
+		return true
+	}
+	if r.stream != nil && r.stream.forEachFollower != nil {
+		failed := false
+		if err := r.stream.forEachFollower(filepath.ToSlash(name), func(other string) error {
+			if !checkOther(other) {
+				failed = true
+				return errStopIter
+			}
+			return nil
+		}); err != nil && !errors.Is(err, errStopIter) {
+			return false
+		}
+		if failed {
+			return false
+		}
+		return count > 0 && count == links-1
+	}
+	for _, other := range r.groups[filepath.ToSlash(name)] {
+		if !checkOther(other) {
+			return false
+		}
 	}
 	return count > 0 && count == links-1
 }
+
+var errStopIter = errors.New("stop iteration")
 
 // inPlaceUnsafe reports whether an existing file that has several names must
 // not be written into: when a name of the same group has a different index,

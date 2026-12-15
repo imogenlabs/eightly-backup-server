@@ -582,6 +582,10 @@ func validateSortedTree(s *pathKindSorter) error {
 }
 
 func validateSortedTreeDetailed(s *pathKindSorter, onFileMeta func(fileIdx, metaOff uint64) error) (treeValidationResult, error) {
+	return validateSortedTreeWithMetaCheck(s, true, onFileMeta, nil)
+}
+
+func validateSortedTreeWithMetaCheck(s *pathKindSorter, checkMetaMatch bool, onFileMeta func(fileIdx, metaOff uint64) error, onMetaProblem func(msg string)) (treeValidationResult, error) {
 	type nonDirPrefix struct {
 		path string
 		kind byte
@@ -604,11 +608,19 @@ func validateSortedTreeDetailed(s *pathKindSorter, onFileMeta func(fileIdx, meta
 			return nil
 		}
 		hasMetaFile := prevHasMeta && prevMetaKind == pathKindMetaFile
-		if prevHasFile && !hasMetaFile {
-			res.metaProblemCount++
-		}
-		if hasMetaFile && !prevHasFile {
-			res.metaProblemCount++
+		if checkMetaMatch {
+			if prevHasFile && !hasMetaFile {
+				res.metaProblemCount++
+				if onMetaProblem != nil {
+					onMetaProblem(fmt.Sprintf("%s is in the backup but missing from the folder and permission list", prevPath))
+				}
+			}
+			if hasMetaFile && !prevHasFile {
+				res.metaProblemCount++
+				if onMetaProblem != nil {
+					onMetaProblem(fmt.Sprintf("%s is in the folder and permission list but has no file in the backup", prevPath))
+				}
+			}
 		}
 		if prevHasFile && hasMetaFile && onFileMeta != nil {
 			if err := onFileMeta(prevFileIdx, prevMetaOff); err != nil {

@@ -52,21 +52,48 @@ func RestoreWithOptions(cfg Config, opts RestoreOptions, log func(string)) (*Res
 		id = hostname()
 	}
 	c := newRestoreClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
-	manifest, ts, err := resolveSnapshotManifestForSealed(c, cfg.Datastore, "host", id, opts.Timestamp, hasSealKeySource(cfg))
+	manifest, ts, ms, err := streamAndClassifyManifest(c, cfg.Datastore, "host", id, opts.Timestamp, "")
 	if err != nil {
 		return nil, err
 	}
 	if manifest.PathFormat == chunkfmt.PathFormatSealedStream {
 		if !hasSealKeySource(cfg) {
+			_ = ms.Close()
 			return nil, ErrSealKeyRequired
+		}
+		if err := ms.materializeSealedFiles(manifest); err != nil {
+			return nil, err
 		}
 		return restoreSealedStream(c, cfg, "host", id, ts, manifest, opts, log)
 	}
-	prep, err := prepareAnyRestoreWithManifest(c, cfg, id, ts, manifest, runtime.GOOS != "windows", opts.Paths, "restore")
-	if err != nil {
-		return nil, err
+	if manifest.PathFormat == chunkfmt.PathFormatSealed {
+		if !hasSealKeySource(cfg) {
+			_ = ms.Close()
+			return nil, ErrSealKeyRequired
+		}
+		if err := ms.materializeSealedFiles(manifest); err != nil {
+			return nil, err
+		}
+		prep, err := prepareAnyRestoreWithManifest(c, cfg, id, ts, manifest, runtime.GOOS != "windows", opts.Paths, "restore")
+		if err != nil {
+			return nil, err
+		}
+		return restorePrepared(cfg, c, id, prep, opts.Dest, log)
 	}
-	return restorePrepared(cfg, c, id, prep, opts.Dest, log)
+	if ms.firstSealed != nil {
+		fn := ms.firstSealed.Filename
+		_ = ms.Close()
+		return nil, fmt.Errorf("refusing to restore: manifest contains sealed backup file %q under path format %d", fn, manifest.PathFormat)
+	}
+	if hasSealKeySource(cfg) {
+		_ = ms.Close()
+		return nil, unsealedBackupWithKeyErr(cfg, "restore")
+	}
+	if len(opts.Paths) > 0 {
+		_ = ms.Close()
+		return nil, errors.New("-path is only supported when restoring a sealed backup")
+	}
+	return restoreUnsealedStream(c, cfg, "host", id, ts, manifest, ms, opts.Dest, log)
 }
 
 type openedSealedBackup struct {
@@ -112,7 +139,6 @@ func resolveSnapshotManifestForSealed(c *client, datastore, typ, id, ts string, 
 	}
 	var (
 		files          []chunkfmt.ManifestFile
-		buffered       int64
 		firstSealed    *chunkfmt.ManifestFile
 		firstNonSealed *chunkfmt.ManifestFile
 	)
@@ -130,10 +156,6 @@ func resolveSnapshotManifestForSealed(c *client, datastore, typ, id, ts string, 
 		}
 		if firstNonSealed != nil {
 			return nil
-		}
-		buffered += manifestFileMemBytes(mf)
-		if buffered > maxBufferedManifestBytes {
-			return fmt.Errorf("%w: manifest file list exceeds maximum allowed size of %d bytes", errResponseTooLarge, maxBufferedManifestBytes)
 		}
 		files = append(files, mf)
 		return nil

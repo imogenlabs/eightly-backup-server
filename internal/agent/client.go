@@ -287,23 +287,9 @@ func (c *client) ListSnapshots(datastore, typ, id string) ([]string, error) {
 	return out, nil
 }
 
-// maxBufferedManifestBytes caps total estimated RAM buffered when a caller
-// materializes Manifest.Files via GetManifest (matching maxJSONResponseBytes).
-// Package var so tests can shrink it without allocating 1 GiB.
-var maxBufferedManifestBytes int64 = maxJSONResponseBytes
-
-func manifestFileMemBytes(mf chunkfmt.ManifestFile) int64 {
-	return int64(len(mf.Filename)) + int64(len(mf.CSum)) + 80
-}
-
 func (c *client) GetManifest(datastore, typ, id, ts string) (*chunkfmt.Manifest, error) {
 	var files []chunkfmt.ManifestFile
-	var buffered int64
 	m, err := c.StreamManifest(datastore, typ, id, ts, func(mf chunkfmt.ManifestFile) error {
-		buffered += manifestFileMemBytes(mf)
-		if buffered > maxBufferedManifestBytes {
-			return fmt.Errorf("%w: manifest file list exceeds maximum allowed size of %d bytes", errResponseTooLarge, maxBufferedManifestBytes)
-		}
 		files = append(files, mf)
 		return nil
 	})

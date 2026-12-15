@@ -40,14 +40,6 @@ const (
 // lower it to exercise multi-part streaming.
 var metaPartSize = 64 << 20
 
-// Limits on the buffering decodeMeta wrapper used by unsealed restores (which
-// materialize entries into a map). Streaming decodeMetaStream imposes only
-// per-record bounds. Package vars so tests can lower them without huge inputs.
-var (
-	maxBufferedMetaBytes   int64 = 2 << 30
-	maxBufferedMetaEntries       = 20_000_000
-)
-
 // metaHeader is the first line of the metadata. OS is where the backup was
 // made: extended attribute names only mean something on the same system.
 type metaHeader struct {
@@ -357,14 +349,11 @@ func encodeMetaWith(h metaHeader, entries []metaEntry) ([][]byte, error) {
 	return parts, nil
 }
 
-// decodeMeta reads compressed JSON lines into a map, enforcing both per-record
-// bounds and total decompressed byte / entry limits against hostile streams.
+// decodeMeta reads compressed JSON lines into a map, enforcing per-record
+// bounds (maxMetaLine and zstd decoder window) with no total byte or entry cap.
 func decodeMeta(r io.Reader) (metaHeader, map[string]metaEntry, error) {
 	out := map[string]metaEntry{}
-	h, err := decodeMetaStreamWithLimit(r, runtime.GOOS, maxBufferedMetaBytes, func(e metaEntry) error {
-		if len(out) >= maxBufferedMetaEntries {
-			return errors.New("too many entries")
-		}
+	h, err := decodeMetaStreamForOS(r, runtime.GOOS, func(e metaEntry) error {
 		if _, dup := out[e.Path]; dup {
 			return fmt.Errorf("%q is listed twice", e.Path)
 		}

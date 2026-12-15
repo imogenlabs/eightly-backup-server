@@ -9,12 +9,15 @@ import (
 	"unicode/utf8"
 )
 
-// restoreStreamState holds bounded-memory tracking state for streaming format-4
-// restores without keeping per-file published maps in RestoreResult.
+// restoreStreamState holds bounded-memory tracking state for streaming restores
+// (format-4 sealed and unsealed) without keeping per-file published maps in
+// RestoreResult.
 type restoreStreamState struct {
-	leaders  *diskStatMap
-	isLeader func(rel string) bool
-	isFollow bool
+	leaders         *diskStatMap
+	isLeader        func(rel string) bool
+	isFollow        bool
+	forEachFollower func(lead string, fn func(other string) error) error
+	beforeHas       func(rel string) bool
 }
 
 func (r *RestoreResult) noteStreamInfo(root *os.Root, name string, fi os.FileInfo) {

@@ -194,10 +194,6 @@ func decodeMetaStream(r io.Reader, onEntry func(metaEntry) error) (metaHeader, e
 }
 
 func decodeMetaStreamForOS(r io.Reader, goos string, onEntry func(metaEntry) error) (metaHeader, error) {
-	return decodeMetaStreamWithLimit(r, goos, 0, onEntry)
-}
-
-func decodeMetaStreamWithLimit(r io.Reader, goos string, maxDecompressedBytes int64, onEntry func(metaEntry) error) (metaHeader, error) {
 	var h metaHeader
 	zr, err := zstd.NewReader(r,
 		zstd.WithDecoderMaxMemory(64<<20),
@@ -208,19 +204,9 @@ func decodeMetaStreamWithLimit(r io.Reader, goos string, maxDecompressedBytes in
 	}
 	defer zr.Close()
 
-	var decReader io.Reader = zr
-	var cr *capReader
-	if maxDecompressedBytes > 0 {
-		cr = &capReader{r: zr, left: maxDecompressedBytes}
-		decReader = cr
-	}
-
-	sc := bufio.NewScanner(decReader)
+	sc := bufio.NewScanner(zr)
 	sc.Buffer(make([]byte, 64<<10), maxMetaLine)
 	if !sc.Scan() {
-		if cr != nil && cr.hitLimit {
-			return h, errMetaTooLarge
-		}
 		if err := sc.Err(); err != nil {
 			if errors.Is(err, bufio.ErrTooLong) {
 				return h, errMetaTooLarge
@@ -230,9 +216,6 @@ func decodeMetaStreamWithLimit(r io.Reader, goos string, maxDecompressedBytes in
 		return h, errors.New("empty")
 	}
 	if err := json.Unmarshal(sc.Bytes(), &h); err != nil {
-		if cr != nil && cr.hitLimit {
-			return h, errMetaTooLarge
-		}
 		return h, fmt.Errorf("header: %w", err)
 	}
 	if h.V != metaVersion {
@@ -242,9 +225,6 @@ func decodeMetaStreamWithLimit(r io.Reader, goos string, maxDecompressedBytes in
 	for sc.Scan() {
 		var e metaEntry
 		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
-			if cr != nil && cr.hitLimit {
-				return h, errMetaTooLarge
-			}
 			return h, err
 		}
 		e = e.fromWire()

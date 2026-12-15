@@ -557,15 +557,19 @@ func executeSpilledFormat4Restore(c *client, cfg Config, id, ts string, spilled 
 }
 
 func precheckStream(root *os.Root, spilled *spilledFormat4Archive, metaF *os.File, pol metaPolicy, dest string, overwrite bool) (*diskStatMap, bool, error) {
+	return precheckPlanSorter(root, spilled.dir, spilled.planSorter, metaF, spilled.winSDFiles, pol, dest, overwrite)
+}
+
+func precheckPlanSorter(root *os.Root, spillDir string, planSorter *pathKindSorter, metaF *os.File, winSDFiles int, pol metaPolicy, dest string, overwrite bool) (*diskStatMap, bool, error) {
 	var (
 		beforeMap      *diskStatMap
 		existingCount  int
 		firstExisting  []string
 		lastPath       string
-		anyWinReplaces = pol.winSD && pol.winAttrs && spilled.winSDFiles > 0
+		anyWinReplaces = pol.winSD && pol.winAttrs && winSDFiles > 0
 		metaScratch    []byte
 	)
-	err := spilled.planSorter.Merge(func(p string, kind byte, metaOff uint64) error {
+	err := planSorter.Merge(func(p string, kind byte, metaOff uint64) error {
 		if p == lastPath {
 			return nil
 		}
@@ -573,7 +577,7 @@ func precheckStream(root *os.Root, spilled *spilledFormat4Archive, metaF *os.Fil
 		name := filepath.FromSlash(p)
 		fi, lerr := root.Lstat(name)
 		if errors.Is(lerr, fs.ErrNotExist) {
-			if !anyWinReplaces && kind == pathKindDir && pol.winSD && pol.winAttrs && metaOff != noMetaOffset {
+			if !anyWinReplaces && kind == pathKindDir && pol.winSD && pol.winAttrs && metaOff != noMetaOffset && metaF != nil {
 				if e, merr := readSpilledMetaAt(metaF, metaOff, &metaScratch); merr == nil && winReplaces(&e, pol) {
 					anyWinReplaces = true
 				}
@@ -585,7 +589,7 @@ func precheckStream(root *os.Root, spilled *spilledFormat4Archive, metaF *os.Fil
 		}
 		if beforeMap == nil {
 			var merr error
-			beforeMap, merr = newDiskStatMap(spilled.dir)
+			beforeMap, merr = newDiskStatMap(spillDir)
 			if merr != nil {
 				return merr
 			}
@@ -630,10 +634,14 @@ func precheckStream(root *os.Root, spilled *spilledFormat4Archive, metaF *os.Fil
 }
 
 func checkCollisionsStream(root *os.Root, spilled *spilledFormat4Archive) error {
+	return checkClashSorter(root, spilled.clashSorter)
+}
+
+func checkClashSorter(root *os.Root, clashSorter *strPairSorter) error {
 	probed := map[string]bool{}
 	var prevKey, prevFull string
 	havePrev := false
-	return spilled.clashSorter.Merge(func(key, full string, _ uint64) error {
+	return clashSorter.Merge(func(key, full string, _ uint64) error {
 		if havePrev && key == prevKey {
 			if full == prevFull {
 				return nil
