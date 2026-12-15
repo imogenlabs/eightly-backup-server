@@ -35,6 +35,9 @@ func List(cfg Config, timestamp string) ([]SealedFileEntry, error) {
 				return nil, fmt.Errorf("refusing to list: manifest contains sealed backup file %q under path format %d", mf.Filename, manifest.PathFormat)
 			}
 		}
+		if hasSealKeySource(cfg) {
+			return nil, unsealedBackupWithKeyErr(cfg, "list")
+		}
 		return nil, errors.New("this backup is not sealed; use the dashboard's file list")
 	}
 

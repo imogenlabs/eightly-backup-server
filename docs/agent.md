@@ -286,7 +286,8 @@ Sealing is opt-in and off by default. Turn it on when you back up to a server yo
 - The server cannot run test restores on a sealed backup. Run `ebs-agent check` on a machine that holds the password or sealing recovery key.
 - Agents older than this release refuse sealed backups and write nothing.
 - If you lose both your password and your sealing recovery key, nobody can read the backups.
-- A sealed backup holds at most 1,000,000 entries. Split larger sources into separate runs with their own `-id`.
+- The server holds what it needs to test password guesses offline, so use a long password that is used nowhere else (a passphrase of several random words); the 12-character minimum is a floor, not a goal.
+- A sealed backup holds at most 1,000,000 entries and about 1 TB of data. Split larger sources into separate runs with their own `-id`.
 
 ### Set up sealing
 
@@ -374,7 +375,7 @@ EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent check -server your-serve
 
 You can also use `EBS_SEAL_PASSWORD` or `-seal-recovery-key`, along with `-time`, `-scratch`, and `-keep`. The agent restores into a temporary folder, checks every file's contents and every folder and link, removes the temporary folder (unless `-keep`), and sends a signed recovery check report to the server. That report includes counts only and never names a file.
 
-The server's own storage check confirms only that the sealed pieces are present and unchanged. The server marks a sealed backup as recovery-verified only after `ebs-agent check` passes and reports back, never on its own storage check.
+The server's own storage check confirms only that the sealed pieces are present and unchanged. The server marks a sealed backup as recovery-verified only after `ebs-agent check` passes and reports back, never on its own storage check. A recovery check of a sealed backup proves that whoever holds the sealing key restored it; it does not prove the machine that made the backup was trustworthy.
 
 ### Sealing flags
 
@@ -395,7 +396,7 @@ The exit codes keep the same meanings as [Did everything come back?](#did-everyt
 These sealed refusals exit `2` without sending or writing data:
 
 - `seal-setup`: missing `-recovery-key-out`, sealing already set up without `-replace`, a password under 12 characters, mismatched passwords at the prompt, or a missing or empty password file or `EBS_SEAL_PASSWORD`.
-- `backup -seal`: sealing not set up on this machine (or invalid or unproven settings), no password provided, a password that does not match this machine's sealing setup, or a source with more than 1,000,000 entries.
+- `backup -seal`: sealing not set up on this machine (or invalid or unproven settings), no password provided, a password that does not match this machine's sealing setup, a source with more than 1,000,000 entries, or a source larger than one sealed backup can hold (about 1 TB).
 - `list`, `restore`, and `check`: opening a sealed backup without `-seal-password-file`, `-seal-recovery-key`, or `EBS_SEAL_PASSWORD`.
 
 A wrong password or wrong recovery key on `list`, `restore`, or `check` refuses before writing anything and exits `1`.

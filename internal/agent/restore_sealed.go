@@ -49,7 +49,7 @@ func RestoreWithOptions(cfg Config, opts RestoreOptions, log func(string)) (*Res
 		id = hostname()
 	}
 	c := newRestoreClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
-	prep, err := prepareAnyRestore(c, cfg, id, opts.Timestamp, runtime.GOOS != "windows", opts.Paths)
+	prep, err := prepareAnyRestore(c, cfg, id, opts.Timestamp, runtime.GOOS != "windows", opts.Paths, "restore")
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +91,7 @@ func resolveSnapshotManifest(c *client, datastore, typ, id, ts string) (*chunkfm
 
 // prepareAnyRestore applies the sealed/unsealed downgrade rules first, then
 // prepares either a sealed or unsealed restore plan before dest is touched.
-func prepareAnyRestore(c *client, cfg Config, id, timestamp string, keepLinks bool, paths []string) (*preparedRestore, error) {
+func prepareAnyRestore(c *client, cfg Config, id, timestamp string, keepLinks bool, paths []string, action string) (*preparedRestore, error) {
 	manifest, ts, err := resolveSnapshotManifest(c, cfg.Datastore, "host", id, timestamp)
 	if err != nil {
 		return nil, err
@@ -105,7 +105,7 @@ func prepareAnyRestore(c *client, cfg Config, id, timestamp string, keepLinks bo
 			}
 		}
 		if hasKey {
-			return nil, fmt.Errorf("refusing to restore: a sealing key was provided, so only sealed backups (path format %d) are accepted; this backup uses path format %d", chunkfmt.PathFormatSealed, manifest.PathFormat)
+			return nil, unsealedBackupWithKeyErr(cfg, action)
 		}
 		if len(paths) > 0 {
 			return nil, errors.New("-path is only supported when restoring a sealed backup")

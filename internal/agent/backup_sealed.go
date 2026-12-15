@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime"
 	"sort"
@@ -24,6 +25,46 @@ const sealedAvgChunkSize = 512 << 10
 // maxSealedEntries is a package variable so tests can exercise the entry cap
 // without creating a million files on disk.
 var maxSealedEntries = 1_000_000
+
+// Package seams so tests can exercise Docker-streamed volumes without Docker.
+var (
+	collectVolumeFn              = collectVolume
+	streamVolumeWithLinkReaderFn = streamVolumeWithLinkReader
+)
+
+func maxSealedSourceBytes() int64 {
+	if maxSealedArchivePieces <= 0 {
+		return 0
+	}
+	const avg = int64(sealedAvgChunkSize)
+	if int64(maxSealedArchivePieces) > math.MaxInt64/avg {
+		return math.MaxInt64
+	}
+	return int64(maxSealedArchivePieces) * avg
+}
+
+func sealedTooLargeErr() error {
+	return usageErr("this source is larger than one sealed backup can hold (about 1 TB); split it into several backups with their own -id")
+}
+
+// sealedBudgetWriter counts every plaintext byte fed into the sealed piece
+// stream (both walked files and Docker-streamed volumes) and stops immediately
+// once the backup's byte budget is passed.
+type sealedBudgetWriter struct {
+	dst     io.Writer
+	written int64
+	limit   int64
+}
+
+func (w *sealedBudgetWriter) Write(p []byte) (int, error) {
+	rem := w.limit - w.written
+	if int64(len(p)) > rem {
+		return 0, sealedTooLargeErr()
+	}
+	n, err := w.dst.Write(p)
+	w.written += int64(n)
+	return n, err
+}
 
 func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*BackupResult, error) {
 	// Pre-flight checks run before hooks or any network request so a missing
@@ -65,7 +106,7 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 
 	var streamed []string
 	for _, vol := range cfg.Volumes {
-		vfiles, vskipped, verr := collectVolume(vol, rec)
+		vfiles, vskipped, verr := collectVolumeFn(vol, rec)
 		if errors.Is(verr, errVolumeNotReadable) {
 			streamed = append(streamed, vol)
 			continue
@@ -85,6 +126,18 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 	}
 	if len(files)+len(rec.entries) > maxSealedEntries || len(files) > maxSealedArchiveFiles {
 		return nil, usageErr("source has more than %d entries; split this into several backups with their own -id", maxSealedEntries)
+	}
+	maxBytes := maxSealedSourceBytes()
+	var plannedBytes int64
+	for _, f := range files {
+		if f.size <= 0 {
+			continue
+		}
+		var ok bool
+		plannedBytes, ok = addInt64Checked(plannedBytes, f.size)
+		if !ok || plannedBytes > maxBytes {
+			return nil, sealedTooLargeErr()
+		}
 	}
 
 	client := newBackupClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
@@ -110,6 +163,7 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 	}()
 
 	stream := startSealedPieceStream(client, sessionID, key)
+	budgetWriter := &sealedBudgetWriter{dst: stream.pw, limit: maxBytes}
 	var archiveFiles []sealedFile
 	copyBuf := make([]byte, 32*1024)
 
@@ -124,9 +178,12 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 			if oerr != nil {
 				return fmt.Errorf("back up %s: %w", f.rel, oerr)
 			}
-			sf, ferr := feedOpenFileSealed(fh, f.rel, rec, stream.pw, copyBuf)
+			sf, ferr := feedOpenFileSealed(fh, f.rel, rec, budgetWriter, copyBuf)
 			fh.Close()
 			if ferr != nil {
+				if errors.Is(ferr, ErrUsage) {
+					return ferr
+				}
 				return fmt.Errorf("back up %s: %w", f.rel, ferr)
 			}
 			archiveFiles = append(archiveFiles, sf)
@@ -140,7 +197,7 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 				names[encodeIndexName(f.rel)] = displayPath(f)
 			}
 			for _, vol := range streamed {
-				n, vskipped, verr := streamVolumeWithLinkReader(vol, rec, func(rel string, r io.Reader, linkTo string, openLink func(string) (io.ReadCloser, error)) error {
+				n, vskipped, verr := streamVolumeWithLinkReaderFn(vol, rec, func(rel string, r io.Reader, linkTo string, openLink func(string) (io.ReadCloser, error)) error {
 					name := encodeIndexName(rel)
 					if prev, dup := names[name]; dup {
 						return fmt.Errorf("%s and %s would both be stored as %s; back them up in separate runs or with different -id", prev, rel, rel)
@@ -159,7 +216,7 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 						srcReader = rc
 						closer = rc
 					}
-					sf, serr := feedReaderSealed(srcReader, rel, stream.pw, copyBuf)
+					sf, serr := feedReaderSealed(srcReader, rel, budgetWriter, copyBuf)
 					if closer != nil {
 						cerr := closer.Close()
 						if serr == nil {
@@ -167,6 +224,9 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 						}
 					}
 					if serr != nil {
+						if errors.Is(serr, ErrUsage) {
+							return serr
+						}
 						return fmt.Errorf("back up %s: %w", rel, serr)
 					}
 					archiveFiles = append(archiveFiles, sf)
