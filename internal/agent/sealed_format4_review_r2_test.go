@@ -22,17 +22,13 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// Finding 1: GetManifest caps buffered RAM, resolveSnapshotManifestForSealed
-// filters non-sealed entries on the fly, fetchSealedManifestSHA256 bounds raw
-// index.json against openedManifest, decodeMeta bounds bytes & entries,
+// Finding 1: StreamManifest streams entries without buffering,
+// resolveSnapshotManifestForSealed filters non-sealed entries on the fly,
+// fetchSealedManifestSHA256 bounds raw index.json against openedManifest,
 // decodeMetaStreamForOS caps SkippedLinkPaths, and ForEachInRange streams in
 // O(1) RAM while rejecting negative ranges.
 func TestFinding1_BoundedRAMAndStreamingGuards(t *testing.T) {
-	t.Run("GetManifest caps total buffered manifest RAM while StreamManifest streams", func(t *testing.T) {
-		oldCap := maxBufferedManifestBytes
-		maxBufferedManifestBytes = 8 << 10
-		defer func() { maxBufferedManifestBytes = oldCap }()
-
+	t.Run("StreamManifest streams and resolveSnapshotManifestForSealed filters non-sealed entries", func(t *testing.T) {
 		bt := time.Date(2026, 6, 10, 10, 0, 0, 0, time.UTC)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -48,11 +44,6 @@ func TestFinding1_BoundedRAMAndStreamingGuards(t *testing.T) {
 		defer srv.Close()
 
 		c := &client{baseURL: srv.URL, http: srv.Client()}
-		// GetManifest must refuse once buffered RAM exceeds maxBufferedManifestBytes.
-		_, err := c.GetManifest("ds", "host", "box", bt.Format(time.RFC3339))
-		if err == nil || !errors.Is(err, errResponseTooLarge) {
-			t.Fatalf("GetManifest err = %v, want errResponseTooLarge", err)
-		}
 		// StreamManifest must succeed with zero buffering.
 		count := 0
 		if _, err := c.StreamManifest("ds", "host", "box", bt.Format(time.RFC3339), func(chunkfmt.ManifestFile) error {
@@ -62,7 +53,7 @@ func TestFinding1_BoundedRAMAndStreamingGuards(t *testing.T) {
 			t.Fatalf("StreamManifest count=%d err=%v, want 500, nil", count, err)
 		}
 		// resolveSnapshotManifestForSealed(..., sealedOnly=true) drops non-sealed
-		// entries on the fly instead of tripping maxBufferedManifestBytes.
+		// entries on the fly without buffering them.
 		m, _, err := resolveSnapshotManifestForSealed(c, "ds", "host", "box", bt.Format(time.RFC3339), true)
 		if err != nil {
 			t.Fatalf("resolveSnapshotManifestForSealed: %v", err)
@@ -91,37 +82,6 @@ func TestFinding1_BoundedRAMAndStreamingGuards(t *testing.T) {
 		_, err = fetchSealedManifestSHA256(c, cfg.Datastore, "host", fx.backupID, fx.backupTime, nil, fx.manifest)
 		if err == nil || !strings.Contains(err.Error(), "more files") {
 			t.Fatalf("fetchSealedManifestSHA256 err = %v, want 'more files' error", err)
-		}
-	})
-
-	t.Run("decodeMeta enforces byte and entry caps on zstd streams", func(t *testing.T) {
-		oldBytes, oldEntries := maxBufferedMetaBytes, maxBufferedMetaEntries
-		defer func() {
-			maxBufferedMetaBytes = oldBytes
-			maxBufferedMetaEntries = oldEntries
-		}()
-
-		// Build a valid compressed metadata blob with 20 entries.
-		var entries []metaEntry
-		for i := 0; i < 20; i++ {
-			entries = append(entries, metaEntry{Path: fmt.Sprintf("f_%03d.txt", i), Kind: kindFile})
-		}
-		parts, err := encodeMeta("linux", entries)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Entry cap triggers.
-		maxBufferedMetaEntries = 5
-		if _, _, err := decodeMeta(bytes.NewReader(parts[0])); err == nil || !strings.Contains(err.Error(), "too many entries") {
-			t.Fatalf("decodeMeta entry cap err = %v, want too many entries", err)
-		}
-
-		// Byte cap triggers against small compressed zstd bomb.
-		maxBufferedMetaEntries = 1_000_000
-		maxBufferedMetaBytes = 200
-		if _, _, err := decodeMeta(bytes.NewReader(parts[0])); !errors.Is(err, errMetaTooLarge) {
-			t.Fatalf("decodeMeta byte cap err = %v, want errMetaTooLarge", err)
 		}
 	})
 

@@ -166,12 +166,10 @@ func TestFormat4HardLinkValidation_ListFullAndPathRestore(t *testing.T) {
 // Major 6: Format-4 check spills inside opts.Scratch (not os.TempDir), and
 // truncated spill files are caught by record-count verification.
 func TestFormat4Check_UsesScratchForSpillAndDetectsTruncatedSpill(t *testing.T) {
-	mode644 := uint32(0o644)
-	mode755 := uint32(0o755)
 	files := []f4FileSpec{{path: "docs/a.txt", content: []byte("scratch-test")}}
 	meta := []metaEntry{
-		{Path: "docs", Kind: kindDir, Mode: &mode755},
-		{Path: "docs/a.txt", Kind: kindFile, Mode: &mode644},
+		{Path: "docs", Kind: kindDir, Mode: unixModeOnly(0o755)},
+		{Path: "docs/a.txt", Kind: kindFile, Mode: unixModeOnly(0o644)},
 	}
 	if runtime.GOOS != "windows" {
 		meta = append(meta, metaEntry{Path: "docs/sym", Kind: kindLink, Target: "a.txt"})
