@@ -145,3 +145,88 @@ func TestSealedRestore_PathFilterOmitsUnrelatedNoAttrs(t *testing.T) {
 		}
 	}
 }
+
+func TestFilterSealedRestore_SkippedLinksAndNoAttrs(t *testing.T) {
+	m755 := uint32(0o755)
+	m644 := uint32(0o644)
+	allFiles := []restoreFile{
+		{rel: "dirB/report.txt"},
+		{rel: "volume/db/data.bin"},
+	}
+	allMeta := map[string]metaEntry{
+		"dirB":               {Path: "dirB", Kind: kindDir, Mode: &m755},
+		"dirB/report.txt":    {Path: "dirB/report.txt", Kind: kindFile, Mode: &m644},
+		"volume":             {Path: "volume", Kind: kindDir, Mode: &m755},
+		"volume/db":          {Path: "volume/db", Kind: kindDir, Mode: &m755},
+		"volume/db/data.bin": {Path: "volume/db/data.bin", Kind: kindFile, Mode: &m644},
+	}
+	fullPlan, err := planRestore(allFiles, allMeta, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origHdr := metaHeader{
+		V:                metaVersion,
+		OS:               "linux",
+		NoAttrs:          []string{"volume/db"},
+		SkippedLinks:     2,
+		SkippedLinkPaths: []string{"dirA/foo:bar", "dirC/link-only"},
+	}
+
+	t.Run("unrelated path drops skipped links and no-attrs without mutating original header", func(t *testing.T) {
+		files, _, hdr, err := filterSealedRestore(allFiles, allMeta, origHdr, fullPlan, []string{"dirB/report.txt"})
+		if err != nil {
+			t.Fatalf("filterSealedRestore: %v", err)
+		}
+		if len(files) != 1 || files[0].rel != "dirB/report.txt" {
+			t.Fatalf("files = %+v, want [dirB/report.txt]", files)
+		}
+		if hdr.SkippedLinks != 0 || len(hdr.SkippedLinkPaths) != 0 {
+			t.Fatalf("expected 0 skipped links, got count=%d paths=%v", hdr.SkippedLinks, hdr.SkippedLinkPaths)
+		}
+		if len(hdr.NoAttrs) != 0 {
+			t.Fatalf("expected empty NoAttrs, got %v", hdr.NoAttrs)
+		}
+		if origHdr.SkippedLinks != 2 || len(origHdr.SkippedLinkPaths) != 2 || len(origHdr.NoAttrs) != 1 {
+			t.Fatalf("original header was mutated: %+v", origHdr)
+		}
+	})
+
+	t.Run("path naming a skipped link directly counts as matched and keeps it", func(t *testing.T) {
+		files, _, hdr, err := filterSealedRestore(allFiles, allMeta, origHdr, fullPlan, []string{"dirC/link-only"})
+		if err != nil {
+			t.Fatalf("filterSealedRestore(skipped link): %v", err)
+		}
+		if len(files) != 0 {
+			t.Fatalf("expected 0 regular files, got %+v", files)
+		}
+		if hdr.SkippedLinks != 1 || len(hdr.SkippedLinkPaths) != 1 || hdr.SkippedLinkPaths[0] != "dirC/link-only" {
+			t.Fatalf("expected dirC/link-only kept, got count=%d paths=%v", hdr.SkippedLinks, hdr.SkippedLinkPaths)
+		}
+	})
+
+	t.Run("path naming folder of skipped link with colon counts as matched and keeps it", func(t *testing.T) {
+		files, _, hdr, err := filterSealedRestore(allFiles, allMeta, origHdr, fullPlan, []string{"dirA"})
+		if err != nil {
+			t.Fatalf("filterSealedRestore(dirA): %v", err)
+		}
+		if len(files) != 0 {
+			t.Fatalf("expected 0 regular files, got %+v", files)
+		}
+		if hdr.SkippedLinks != 1 || len(hdr.SkippedLinkPaths) != 1 || hdr.SkippedLinkPaths[0] != "dirA/foo:bar" {
+			t.Fatalf("expected dirA/foo:bar kept, got count=%d paths=%v", hdr.SkippedLinks, hdr.SkippedLinkPaths)
+		}
+	})
+
+	t.Run("path inside no-attrs volume preserves that no-attrs entry", func(t *testing.T) {
+		_, _, hdr, err := filterSealedRestore(allFiles, allMeta, origHdr, fullPlan, []string{"volume/db/data.bin"})
+		if err != nil {
+			t.Fatalf("filterSealedRestore(volume file): %v", err)
+		}
+		if len(hdr.NoAttrs) != 1 || hdr.NoAttrs[0] != "volume/db" {
+			t.Fatalf("expected NoAttrs=[volume/db], got %v", hdr.NoAttrs)
+		}
+		if hdr.SkippedLinks != 0 {
+			t.Fatalf("expected 0 skipped links, got %d", hdr.SkippedLinks)
+		}
+	})
+}

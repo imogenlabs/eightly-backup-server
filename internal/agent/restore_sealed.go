@@ -141,9 +141,10 @@ func prepareAnyRestore(c *client, cfg Config, id, timestamp string, keepLinks bo
 
 	files := allFiles
 	meta := opened.meta
+	hdr := opened.hdr
 	plan := fullPlan
 	if len(paths) > 0 {
-		files, meta, err = filterSealedRestore(allFiles, opened.meta, fullPlan, paths)
+		files, meta, hdr, err = filterSealedRestore(allFiles, opened.meta, opened.hdr, fullPlan, paths)
 		if err != nil {
 			return nil, err
 		}
@@ -160,7 +161,7 @@ func prepareAnyRestore(c *client, cfg Config, id, timestamp string, keepLinks bo
 		manifest:     manifest,
 		verified:     true, // authenticated by the owner's sealing key
 		files:        files,
-		hdr:          opened.hdr,
+		hdr:          hdr,
 		meta:         meta,
 		plan:         plan,
 		metaProblems: matchMetaAndFiles(files, meta),
@@ -331,16 +332,17 @@ func checkManifestCSum(data []byte, mf chunkfmt.ManifestFile) error {
 	return nil
 }
 
-// filterSealedRestore restricts files and meta to items matching at least one
-// requested -path (exact match or inside a chosen folder), preserving ancestor
-// folder metadata and re-rooting hard-link groups whose original leader was
-// filtered out.
-func filterSealedRestore(allFiles []restoreFile, allMeta map[string]metaEntry, fullPlan *restorePlan, rawPaths []string) ([]restoreFile, map[string]metaEntry, error) {
+// filterSealedRestore restricts files, meta, and a copy of allHdr (its
+// skipped-link and no-attrs lists) to items matching at least one requested
+// -path (exact match or inside a chosen folder), preserving ancestor folder
+// metadata and re-rooting hard-link groups whose original leader was filtered
+// out. A -path that names a skipped link counts as matched.
+func filterSealedRestore(allFiles []restoreFile, allMeta map[string]metaEntry, allHdr metaHeader, fullPlan *restorePlan, rawPaths []string) ([]restoreFile, map[string]metaEntry, metaHeader, error) {
 	filters := make([]string, 0, len(rawPaths))
 	for _, raw := range rawPaths {
 		p := strings.Trim(filepath.ToSlash(raw), "/")
 		if p == "" || !validRestorePath(p) {
-			return nil, nil, fmt.Errorf("invalid -path %q", raw)
+			return nil, nil, metaHeader{}, fmt.Errorf("invalid -path %q", raw)
 		}
 		filters = append(filters, p)
 	}
@@ -376,9 +378,39 @@ func filterSealedRestore(allFiles []restoreFile, allMeta map[string]metaEntry, f
 		}
 	}
 
+	hdr := allHdr
+	if len(allHdr.SkippedLinkPaths) > 0 {
+		var keptLinks []string
+		for _, p := range allHdr.SkippedLinkPaths {
+			if matchesAny(p) {
+				keptLinks = append(keptLinks, p)
+			}
+		}
+		hdr.SkippedLinkPaths = keptLinks
+		hdr.SkippedLinks = len(keptLinks)
+	} else {
+		hdr.SkippedLinkPaths = nil
+		hdr.SkippedLinks = 0
+	}
+
+	if len(allHdr.NoAttrs) > 0 {
+		var keptNoAttrs []string
+		for _, na := range allHdr.NoAttrs {
+			for _, f := range filters {
+				if matchesFilter(na, f) || matchesFilter(f, na) {
+					keptNoAttrs = append(keptNoAttrs, na)
+					break
+				}
+			}
+		}
+		hdr.NoAttrs = keptNoAttrs
+	} else {
+		hdr.NoAttrs = nil
+	}
+
 	for i, hit := range filterHit {
 		if !hit {
-			return nil, nil, fmt.Errorf("no files or folders in this backup matched -path %q", rawPaths[i])
+			return nil, nil, metaHeader{}, fmt.Errorf("no files or folders in this backup matched -path %q", rawPaths[i])
 		}
 	}
 
@@ -426,7 +458,7 @@ func filterSealedRestore(allFiles []restoreFile, allMeta map[string]metaEntry, f
 		meta[f.rel] = e
 	}
 
-	return files, meta, nil
+	return files, meta, hdr, nil
 }
 
 // sealedPieceCache keeps a small LRU of opened sealed pieces so adjacent files
