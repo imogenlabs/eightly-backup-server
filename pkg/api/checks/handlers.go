@@ -399,30 +399,40 @@ func (h *Handler) provenSealedKeyUsed(snapDir string, manifest *chunkfmt.Manifes
 	if err != nil {
 		return ""
 	}
-	f, err := os.Open(filepath.Join(snapDir, chunkfmt.SealHeaderFile))
+	if manifest == nil {
+		return ""
+	}
+	var hdrEntry *chunkfmt.ManifestFile
+	for i := range manifest.Files {
+		if manifest.Files[i].Filename == chunkfmt.SealHeaderFile {
+			hdrEntry = &manifest.Files[i]
+			break
+		}
+	}
+	if hdrEntry == nil || hdrEntry.CSum == "" {
+		return ""
+	}
+	hdrPath := filepath.Join(snapDir, chunkfmt.SealHeaderFile)
+	lfi, err := os.Lstat(hdrPath)
+	if err != nil || lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+		return ""
+	}
+	f, err := os.Open(hdrPath)
 	if err != nil {
 		return ""
 	}
 	defer f.Close()
-	hdrBytes, err := io.ReadAll(io.LimitReader(f, maxSealHeaderRead+1))
-	if err != nil || len(hdrBytes) > maxSealHeaderRead {
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || !os.SameFile(lfi, fi) {
 		return ""
 	}
-	if manifest != nil && len(manifest.Files) > 0 {
-		var hdrEntry *chunkfmt.ManifestFile
-		for i := range manifest.Files {
-			if manifest.Files[i].Filename == chunkfmt.SealHeaderFile {
-				hdrEntry = &manifest.Files[i]
-				break
-			}
-		}
-		if hdrEntry == nil || hdrEntry.CSum == "" || int64(len(hdrBytes)) != hdrEntry.Size {
-			return ""
-		}
-		hdrSum := sha256.Sum256(hdrBytes)
-		if !strings.EqualFold(hex.EncodeToString(hdrSum[:]), hdrEntry.CSum) {
-			return ""
-		}
+	hdrBytes, err := io.ReadAll(io.LimitReader(f, maxSealHeaderRead+1))
+	if err != nil || len(hdrBytes) > maxSealHeaderRead || int64(len(hdrBytes)) != hdrEntry.Size {
+		return ""
+	}
+	hdrSum := sha256.Sum256(hdrBytes)
+	if !strings.EqualFold(hex.EncodeToString(hdrSum[:]), hdrEntry.CSum) {
+		return ""
 	}
 	hdr, err := chunkfmt.ParseSealHeader(hdrBytes)
 	if err != nil {

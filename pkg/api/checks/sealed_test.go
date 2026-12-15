@@ -2,7 +2,9 @@ package checks
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -18,7 +20,10 @@ import (
 
 func (e *checksEnv) makeSealedSnapshot(bType, bID, bTime string, k chunkfmt.SealKey) string {
 	e.t.Helper()
-	hash := e.makeSnapshot(bType, bID, bTime, chunkfmt.PathFormatSealed)
+	snapDir := filepath.Join(e.dir, bType, bID, bTime)
+	if err := os.MkdirAll(snapDir, 0o700); err != nil {
+		e.t.Fatal(err)
+	}
 	pub, _ := k.CheckKeyPair()
 	hdrBytes, err := json.Marshal(chunkfmt.SealHeader{
 		Format:         "ebs-sealed-v1",
@@ -32,11 +37,31 @@ func (e *checksEnv) makeSealedSnapshot(bType, bID, bTime string, k chunkfmt.Seal
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	snapDir := filepath.Join(e.dir, bType, bID, bTime)
 	if err := os.WriteFile(filepath.Join(snapDir, chunkfmt.SealHeaderFile), hdrBytes, 0o600); err != nil {
 		e.t.Fatal(err)
 	}
-	return hash
+	hdrSum := sha256.Sum256(hdrBytes)
+	m := &chunkfmt.Manifest{
+		BackupType: bType,
+		BackupID:   bID,
+		BackupTime: time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC),
+		CreatedAt:  time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC),
+		PathFormat: chunkfmt.PathFormatSealed,
+		Files: []chunkfmt.ManifestFile{{
+			Filename: chunkfmt.SealHeaderFile,
+			Size:     int64(len(hdrBytes)),
+			CSum:     hex.EncodeToString(hdrSum[:]),
+		}},
+	}
+	if err := chunkfmt.WriteManifest(snapDir, m); err != nil {
+		e.t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(snapDir, "index.json"))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 func makeSealProof(k chunkfmt.SealKey, store, bType, bID, bTime, hash, outcome string, sample bool, checked, total int64, claimedAt time.Time, keyUsed string) string {

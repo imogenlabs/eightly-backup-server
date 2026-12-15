@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
@@ -500,8 +501,8 @@ func newSealedPieceCache(c *client, datastore string, key chunkfmt.SealKey, capa
 }
 
 // sealedDataError marks a genuine backup/data integrity error (missing 404
-// piece, bad ciphertext/size/hash/range) as distinct from transient transport
-// or 5xx server failures.
+// piece, server-reported damaged chunk, bad ciphertext/size/hash/range) as
+// distinct from transient transport or 5xx server failures.
 type sealedDataError struct{ err error }
 
 func (e sealedDataError) Error() string { return e.err.Error() }
@@ -510,6 +511,24 @@ func (e sealedDataError) Unwrap() error { return e.err }
 func isSealedDataErr(err error) bool {
 	var de sealedDataError
 	return errors.As(err, &de)
+}
+
+// isDamagedChunkHTTPError reports whether an HTTP 500 error from the chunk
+// reader explicitly reports on-disk chunk corruption, as opposed to a generic
+// or transient server failure.
+func isDamagedChunkHTTPError(err *httpStatusError) bool {
+	if err == nil || err.StatusCode != http.StatusInternalServerError {
+		return false
+	}
+	msg := err.Body
+	var env struct {
+		Success bool   `json:"success"`
+		Error   string `json:"error"`
+	}
+	if json.Unmarshal([]byte(err.Body), &env) == nil && !env.Success && env.Error != "" {
+		msg = env.Error
+	}
+	return strings.HasPrefix(msg, "chunk ") && strings.Contains(msg, " is damaged")
 }
 
 func (pc *sealedPieceCache) get(pieceID string, expectedSize int64) ([]byte, error) {
@@ -528,7 +547,7 @@ func (pc *sealedPieceCache) get(pieceID string, expectedSize int64) ([]byte, err
 	sealed, err := pc.c.GetChunkCapped(pc.datastore, pieceID, maxSealedPieceDownload)
 	if err != nil {
 		var statusErr *httpStatusError
-		if (errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound) || errors.Is(err, errResponseTooLarge) {
+		if (errors.As(err, &statusErr) && (statusErr.StatusCode == http.StatusNotFound || isDamagedChunkHTTPError(statusErr))) || errors.Is(err, errResponseTooLarge) {
 			return nil, sealedDataError{err}
 		}
 		return nil, err

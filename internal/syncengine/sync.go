@@ -209,8 +209,19 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 		return fmt.Errorf("the copy here was not pulled from this remote (it is not the remote's signed copy); left as it is")
 	}
 
+	if manifest.PathFormat != 0 && manifest.PathFormat != chunkfmt.PathFormatEscaped && manifest.PathFormat != chunkfmt.PathFormatSealed {
+		return fmt.Errorf("unsupported snapshot path format %d", manifest.PathFormat)
+	}
+
 	// Download every file referenced by the manifest, verifying its checksum.
 	for _, f := range manifest.Files {
+		base := filepath.Base(f.Filename)
+		if base == "index.json" || base == "." || base == ".." || base == "" {
+			return fmt.Errorf("invalid snapshot filename %q", f.Filename)
+		}
+		if manifest.PathFormat != chunkfmt.PathFormatSealed && chunkfmt.IsSealedLayoutName(base) {
+			return fmt.Errorf("unsealed snapshot contains sealed filename %q", f.Filename)
+		}
 		data, err := puller.GetFile(remoteDatastore, typ, id, ts, f.Filename)
 		if err != nil {
 			return fmt.Errorf("download %s: %w", f.Filename, err)
@@ -225,7 +236,7 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 		if got := hex.EncodeToString(sum[:]); !strings.EqualFold(got, f.CSum) {
 			return fmt.Errorf("checksum mismatch on %s", f.Filename)
 		}
-		if err := os.WriteFile(filepath.Join(tmpDir, filepath.Base(f.Filename)), data, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(tmpDir, base), data, 0o644); err != nil {
 			return err
 		}
 	}
