@@ -166,7 +166,7 @@ func TestReadinessWithin_WindowText(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReadinessWithin(7d): %v", err)
 		}
-		want7 := "Yes: every machine's backups came back in a test this week (1 checked by sample)"
+		want7 := "Yes: every machine's backups came back in a test this week. 1 was checked by sample, not every file."
 		if rep7.Line != want7 {
 			t.Fatalf("7d Line = %q, want %q", rep7.Line, want7)
 		}
@@ -175,7 +175,7 @@ func TestReadinessWithin_WindowText(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReadinessWithin(8d): %v", err)
 		}
-		want8 := "Yes: every machine's backups came back in a test in the last 8 days (1 checked by sample)"
+		want8 := "Yes: every machine's backups came back in a test in the last 8 days. 1 was checked by sample, not every file."
 		if rep8.Line != want8 {
 			t.Fatalf("8d Line = %q, want %q", rep8.Line, want8)
 		}
@@ -184,7 +184,7 @@ func TestReadinessWithin_WindowText(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReadinessWithin(31d): %v", err)
 		}
-		want31 := "Yes: every machine's backups came back in a test in the last 31 days (1 checked by sample)"
+		want31 := "Yes: every machine's backups came back in a test in the last 31 days. 1 was checked by sample, not every file."
 		if rep31.Line != want31 {
 			t.Fatalf("31d Line = %q, want %q", rep31.Line, want31)
 		}

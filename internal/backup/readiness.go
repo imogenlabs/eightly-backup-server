@@ -291,12 +291,14 @@ func evaluateMachineReadiness(
 	window time.Duration,
 ) MachineReadiness {
 	newest := g.snapshots[0]
-	sealed := newest.pathFormat == pathFormatSealed
+	sealed := newest.pathFormat == chunkfmt.PathFormatSealed
 	realSize := SnapshotDataSize(newest.dir)
 
 	snapTimeByName := make(map[string]time.Time, len(g.snapshots))
+	snapFormatByName := make(map[string]int, len(g.snapshots))
 	for _, s := range g.snapshots {
 		snapTimeByName[s.backupTime] = s.at
+		snapFormatByName[s.backupTime] = s.pathFormat
 	}
 
 	var newestStorage *CheckRecord
@@ -306,6 +308,7 @@ func evaluateMachineReadiness(
 	var newestServerRecovery *CheckRecord
 	var newestUnproven *CheckRecord // newest keyless agent pass
 	snapDecisiveRecovery := make(map[string][]*CheckRecord)
+	snapClearingRecovery := make(map[string][]*CheckRecord)
 
 	// records are already sorted newest-first by ReceivedAt.
 	for i := range records {
@@ -324,6 +327,26 @@ func evaluateMachineReadiness(
 				decisiveStorage = rec
 			}
 		case CheckKindRecovery:
+			// Once a machine is sealed, a passing recovery check on an older
+			// unsealed snapshot or from the server cannot verify the sealing
+			// key. A decisive full recovery pass on an older unsealed snapshot
+			// still clears earlier failures on that same unsealed snapshot so
+			// switching to sealed backups does not resurrect them.
+			if sealed && rec.Outcome == CheckOutcomeAllCameBack &&
+				(snapFormatByName[rec.BackupTime] != chunkfmt.PathFormatSealed || rec.Reporter == "server") {
+				if snapFormatByName[rec.BackupTime] != chunkfmt.PathFormatSealed && isDecisiveFullRecoveryPass(rec) {
+					snapClearingRecovery[rec.BackupTime] = append(snapClearingRecovery[rec.BackupTime], rec)
+				}
+				continue
+			}
+			// Skip an earlier failure on an older unsealed snapshot that was
+			// already cleared by a later decisive full recovery pass on that
+			// same snapshot (records are sorted newest-first).
+			if sealed && snapFormatByName[rec.BackupTime] != chunkfmt.PathFormatSealed &&
+				(rec.Outcome == CheckOutcomeFailed || rec.Outcome == CheckOutcomeLeftOff) &&
+				storageFailureClearedByRecovery(rec, snapClearingRecovery[rec.BackupTime]) {
+				continue
+			}
 			if newestRecovery == nil {
 				newestRecovery = rec
 			}
@@ -336,6 +359,9 @@ func evaluateMachineReadiness(
 					decisiveRecovery = rec
 				}
 				snapDecisiveRecovery[rec.BackupTime] = append(snapDecisiveRecovery[rec.BackupTime], rec)
+				if isDecisiveFullRecoveryPass(rec) {
+					snapClearingRecovery[rec.BackupTime] = append(snapClearingRecovery[rec.BackupTime], rec)
+				}
 			}
 			if newestServerRecovery == nil && rec.Reporter == "server" && rec.BytesChecked > 0 && rec.DurationMS > 0 {
 				newestServerRecovery = rec
@@ -363,24 +389,34 @@ func evaluateMachineReadiness(
 		}
 	}
 
-	if newestRecovery != nil {
+	reportedRecovery := newestRecovery
+	if reportedRecovery != nil && reportedRecovery.Outcome == CheckOutcomeCouldNotCheck {
+		// Show the record that decided the machine's state, not a server
+		// could_not_check written on top of it.
+		if decisiveRecovery != nil {
+			reportedRecovery = decisiveRecovery
+		} else if newestUnproven != nil {
+			reportedRecovery = newestUnproven
+		}
+	}
+	if reportedRecovery != nil {
 		recView := &ReadinessRecoveryCheck{
-			BackupTime:   newestRecovery.BackupTime,
-			ReceivedAt:   newestRecovery.ReceivedAt,
-			Outcome:      newestRecovery.Outcome,
-			Reporter:     newestRecovery.Reporter,
-			Sample:       newestRecovery.Sample,
-			FilesChecked: newestRecovery.FilesChecked,
-			FilesTotal:   newestRecovery.FilesTotal,
-			BytesChecked: newestRecovery.BytesChecked,
-			DurationMS:   newestRecovery.DurationMS,
-			FailedCount:  newestRecovery.FailedCount,
-			LeftOffCount: newestRecovery.LeftOffCount,
-			Summary:      newestRecovery.Summary,
+			BackupTime:   reportedRecovery.BackupTime,
+			ReceivedAt:   reportedRecovery.ReceivedAt,
+			Outcome:      reportedRecovery.Outcome,
+			Reporter:     reportedRecovery.Reporter,
+			Sample:       reportedRecovery.Sample,
+			FilesChecked: reportedRecovery.FilesChecked,
+			FilesTotal:   reportedRecovery.FilesTotal,
+			BytesChecked: reportedRecovery.BytesChecked,
+			DurationMS:   reportedRecovery.DurationMS,
+			FailedCount:  reportedRecovery.FailedCount,
+			LeftOffCount: reportedRecovery.LeftOffCount,
+			Summary:      reportedRecovery.Summary,
 		}
 		// Never expose filenames for sealed backups.
-		if !sealed && len(newestRecovery.FailedPaths) > 0 {
-			recView.FailedPaths = append([]string(nil), newestRecovery.FailedPaths...)
+		if !sealed && len(reportedRecovery.FailedPaths) > 0 {
+			recView.FailedPaths = append([]string(nil), reportedRecovery.FailedPaths...)
 		}
 		row.NewestRecoveryCheck = recView
 	}
@@ -392,7 +428,7 @@ func evaluateMachineReadiness(
 		}
 	}
 
-	evaluateMachineState(&row, g, snapTimeByName, snapStorage, snapDecisiveRecovery, newestStorage, newestRecovery, decisiveStorage, decisiveRecovery, newestUnproven, now, window)
+	evaluateMachineState(&row, g, snapTimeByName, snapStorage, snapDecisiveRecovery, snapClearingRecovery, newestStorage, newestRecovery, decisiveStorage, decisiveRecovery, newestUnproven, now, window)
 	return row
 }
 
@@ -417,6 +453,7 @@ func evaluateMachineState(
 	snapTimeByName map[string]time.Time,
 	snapStorage map[string][]CheckRecord,
 	snapDecisiveRecovery map[string][]*CheckRecord,
+	snapClearingRecovery map[string][]*CheckRecord,
 	newestStorage, newestRecovery, decisiveStorage, decisiveRecovery, newestUnproven *CheckRecord,
 	now time.Time,
 	window time.Duration,
@@ -461,7 +498,8 @@ func evaluateMachineState(
 	// 2. No decisive recovery check at all (none yet, or only could_not_check).
 	if decisiveRecovery == nil {
 		row.Green = false
-		if decisiveStorage != nil && decisiveStorage.Outcome != CheckOutcomeAllCameBack {
+		if decisiveStorage != nil && decisiveStorage.Outcome != CheckOutcomeAllCameBack &&
+			!storageFailureClearedByRecovery(decisiveStorage, snapClearingRecovery[decisiveStorage.BackupTime]) {
 			row.State = MachineStateFailed
 			row.Reason = fmt.Sprintf("%s: the last storage check failed", id)
 			return
@@ -484,7 +522,11 @@ func evaluateMachineState(
 				return
 			}
 			row.State = MachineStateUnchecked
-			row.Reason = fmt.Sprintf("%s: the last test restore ran without the recovery key; run ebs-agent check with -keyfile", id)
+			if row.Sealed {
+				row.Reason = fmt.Sprintf("%s: the last test restore ran without the recovery key; run ebs-agent check with the sealing password or -seal-recovery-key", id)
+			} else {
+				row.Reason = fmt.Sprintf("%s: the last test restore ran without the recovery key; run ebs-agent check with -keyfile", id)
+			}
 			return
 		}
 		if newestRecovery != nil && newestRecovery.Outcome == CheckOutcomeCouldNotCheck {
@@ -545,7 +587,8 @@ func evaluateMachineState(
 	//    (never claimed_at).
 	if now.Sub(decisiveRecovery.ReceivedAt) > window {
 		row.Green = false
-		if decisiveStorage != nil && decisiveStorage.Outcome != CheckOutcomeAllCameBack {
+		if decisiveStorage != nil && decisiveStorage.Outcome != CheckOutcomeAllCameBack &&
+			!storageFailureClearedByRecovery(decisiveStorage, snapClearingRecovery[decisiveStorage.BackupTime]) {
 			row.State = MachineStateFailed
 			row.Reason = fmt.Sprintf("%s: the last storage check failed", id)
 			return
@@ -559,20 +602,24 @@ func evaluateMachineState(
 	//    have a decisive passing storage check.
 
 	// A failed storage check of the recovery-checked backup itself means that
-	// backup is damaged.
-	for _, sr := range snapStorage[gKey+"/"+decisiveRecovery.BackupTime] {
-		// A full recovery check read every file, so only a storage check made
-		// after it counts. A sample skipped files, so any storage check counts.
-		if sr.Outcome == CheckOutcomeCouldNotCheck || (!decisiveRecovery.Sample && !sr.ReceivedAt.After(decisiveRecovery.ReceivedAt)) {
+	// backup is damaged, unless cleared by a newer decisive full recovery pass
+	// on that same backup (matching standingDroppedStorageIndex).
+	recSnapRecs := snapClearingRecovery[decisiveRecovery.BackupTime]
+	for i := range snapStorage[gKey+"/"+decisiveRecovery.BackupTime] {
+		sr := &snapStorage[gKey+"/"+decisiveRecovery.BackupTime][i]
+		if sr.Outcome == CheckOutcomeCouldNotCheck {
 			continue
 		}
-		if sr.Outcome != CheckOutcomeAllCameBack {
-			row.Green = false
-			row.State = MachineStateFailed
-			row.Reason = fmt.Sprintf("%s: the tested backup has since failed its storage check", id)
-			return
+		if sr.Outcome == CheckOutcomeAllCameBack {
+			break // the newest decisive storage check passed
 		}
-		break // the newest decisive storage check after the recovery check passed
+		if storageFailureClearedByRecovery(sr, recSnapRecs) {
+			continue
+		}
+		row.Green = false
+		row.State = MachineStateFailed
+		row.Reason = fmt.Sprintf("%s: the tested backup has since failed its storage check", id)
+		return
 	}
 
 	missingStorage := false
@@ -630,6 +677,18 @@ func standingRecoveryFailure(recs []*CheckRecord) *CheckRecord {
 	return nil
 }
 
+// storageFailureClearedByRecovery reports whether a storage failure sr on a
+// backup has been cleared by a decisive full recovery pass on that same backup
+// that is at least as new as sr, matching standingDroppedStorageIndex.
+func storageFailureClearedByRecovery(sr *CheckRecord, recs []*CheckRecord) bool {
+	for _, r := range recs {
+		if isDecisiveFullRecoveryPass(r) && !sr.ReceivedAt.After(r.ReceivedAt) {
+			return true
+		}
+	}
+	return false
+}
+
 // hasDecisiveRecoveryPass reports whether a backup's decisive recovery records
 // include at least one passing check (full or sample; keyless agent passes and
 // could_not_check are excluded before calling).
@@ -683,8 +742,10 @@ func buildReadinessAnswer(machines []MachineReadiness, windowDays int) (Readines
 	if windowDays != 7 {
 		line = fmt.Sprintf("Yes: every machine's backups came back in a test in the last %d days", windowDays)
 	}
-	if sampleCount > 0 {
-		line = fmt.Sprintf("%s (%d checked by sample)", line, sampleCount)
+	if sampleCount == 1 {
+		line += ". 1 was checked by sample, not every file."
+	} else if sampleCount > 1 {
+		line = fmt.Sprintf("%s. %d were checked by sample, not every file.", line, sampleCount)
 	}
 	return ReadinessAnswerYes, line, sampleCount
 }

@@ -47,6 +47,33 @@ describe('parseRecoveryKey', () => {
       expect(() => parseRecoveryKey(bad)).toThrow();
     }
   });
+
+  it('rejects a sealing recovery key (plain, CRLF, and UTF-8 BOM + CRLF)', () => {
+    const sealingKey = [
+      'Eight.ly Backup sealing recovery key',
+      '',
+      EXPECTED_HEX,
+      '',
+      'Keep this file safe.',
+      '',
+    ].join('\n');
+    const crlf = sealingKey.replace(/\n/g, '\r\n');
+    const bomCrlf = `\uFEFF${crlf}`;
+
+    for (const input of [sealingKey, crlf, bomCrlf]) {
+      expect(() => parseRecoveryKey(input)).toThrow(
+        'This is a sealing recovery key, not a datastore recovery key.',
+      );
+    }
+  });
+
+  it('still parses a datastore recovery key with a BOM or a note mentioning the sealing header', () => {
+    const withBom = `\uFEFF${GO_FORMATTED_KEY}`;
+    expect(toHex(parseRecoveryKey(withBom))).toBe(EXPECTED_HEX);
+
+    const withNote = `${GO_FORMATTED_KEY}\nNote: do not confuse with an Eight.ly Backup sealing recovery key file.\n`;
+    expect(toHex(parseRecoveryKey(withNote))).toBe(EXPECTED_HEX);
+  });
 });
 
 describe('computeRecoveryKeyConfirmMac', () => {

@@ -1,17 +1,21 @@
 // Command ebs-agent is the cross-platform Eight.ly backup agent CLI.
 //
 //	ebs-agent backup  -server HOST -token TOK -datastore DS [-id NAME] [PATH...]
-//	ebs-agent restore -server HOST -token TOK -datastore DS [-id NAME] -dest DIR [-ts TIMESTAMP]
+//	ebs-agent restore -server HOST -token TOK -datastore DS [-id NAME] -dest DIR [-ts TIMESTAMP] [-path PATH]
+//	ebs-agent list    -server HOST -token TOK -datastore DS [-id NAME] [-ts TIMESTAMP] [-json]
 //	ebs-agent check   -server HOST -token TOK -datastore DS [-id NAME] [-time TIMESTAMP] [-scratch DIR] [-keep]
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/agent"
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
@@ -24,6 +28,10 @@ var buildVersion = "dev"
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	return runWithInput(args, os.Stdin, stdout, stderr)
+}
+
+func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		usage(stderr)
 		return 2
@@ -37,7 +45,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "ebs-agent %s\n", buildVersion)
 		return 0
 	}
-	if mode != "enroll" && mode != "backup" && mode != "restore" && mode != "check" {
+	if mode == "seal-setup" {
+		return runSealSetup(args[1:], stdin, stdout, stderr)
+	}
+	if mode != "enroll" && mode != "backup" && mode != "restore" && mode != "list" && mode != "check" {
 		usage(stderr)
 		return 2
 	}
@@ -69,9 +80,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ignoreOwnership := fs.Bool("ignore-ownership", false, "restore: do not restore owners")
 	ignorePermissions := fs.Bool("ignore-permissions", false, "restore: do not restore permissions")
 	strict := fs.Bool("strict", false, "restore: fail (exit 1) if anything was left off, after finishing the restore")
-	jsonOut := fs.Bool("json", false, "restore: print one JSON result on stdout (messages go to stderr)")
+	jsonOut := fs.Bool("json", false, "restore, list: print JSON on stdout (restore messages go to stderr)")
+	seal := fs.Bool("seal", false, "backup: seal files, names and metadata on this machine before sending them to the server")
+	sealPasswordFile := fs.String("seal-password-file", "", "file whose first line holds the sealing password (or set EBS_SEAL_PASSWORD)")
+	sealRecoveryKey := fs.String("seal-recovery-key", "", "sealing recovery key file (for listing, restoring or checking a sealed backup without the password)")
+	sealConfig := fs.String("seal-config", "", "sealing settings file (default: seal.json in the agent config folder)")
 	var volumes stringList
 	fs.Var(&volumes, "volume", "docker volume to back up (repeatable)")
+	var restorePaths stringList
+	fs.Var(&restorePaths, "path", "restore: restore only this file or folder from a sealed backup (repeatable)")
 	reordered, err := interspersedArgs(fs, args[1:])
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
@@ -93,11 +110,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if mode != "enroll" && *datastore == "" {
-		fmt.Fprintln(stderr, "error: -datastore is required for backup, restore and check")
+		fmt.Fprintln(stderr, "error: -datastore is required for backup, restore, list and check")
 		return 2
 	}
 	if mode == "enroll" && (*token == "" || *out == "") {
 		fmt.Fprintln(stderr, "error: enroll needs -token and -out")
+		return 2
+	}
+	if len(restorePaths) > 0 && mode != "restore" {
+		fmt.Fprintln(stderr, "error: -path is only valid for restore")
 		return 2
 	}
 
@@ -114,6 +135,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		PreHooks: preHooks, PostHooks: postHooks,
 		Overwrite: *overwrite, IgnoreACLs: *ignoreACLs, IgnoreXattrs: *ignoreXattrs,
 		IgnoreOwnership: *ignoreOwnership, IgnorePermissions: *ignorePermissions,
+		Seal: *seal, SealPasswordFile: *sealPasswordFile,
+		SealRecoveryKeyFile: *sealRecoveryKey, SealConfigFile: *sealConfig,
 	}
 	logln := func(s string) { fmt.Fprintln(stderr, s) }
 
@@ -127,6 +150,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		res, err := agent.Backup(cfg, logln)
 		if err != nil {
 			fmt.Fprintf(stderr, "backup failed: %v\n", err)
+			if errors.Is(err, agent.ErrUsage) {
+				return 2
+			}
 			return 1
 		}
 		fmt.Fprintf(stdout, "OK: %d files, %d/%d chunks uploaded, %d bytes (%s @ %s)\n",
@@ -155,13 +181,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 			}
 			cfg.MasterKey = key
 		}
-		res, err := agent.Restore(cfg, *ts, *dest, logln)
+		res, err := agent.RestoreWithOptions(cfg, agent.RestoreOptions{
+			Timestamp: *ts,
+			Dest:      *dest,
+			Paths:     restorePaths,
+		}, logln)
 		if err != nil {
+			code := exitFailed
+			if errors.Is(err, agent.ErrSealKeyRequired) {
+				code = 2
+			}
 			fmt.Fprintf(stderr, "restore failed: %v\n", err)
 			if *jsonOut {
-				return report(res, err, exitFailed)
+				return report(res, err, code)
 			}
-			return exitFailed
+			return code
 		}
 		code, line := restoreOutcome(res, *dest, *strict)
 		if *jsonOut {
@@ -170,6 +204,44 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintln(stdout, line)
 		return code
+	case "list":
+		if len(fs.Args()) > 0 {
+			fmt.Fprintln(stderr, "error: list takes no positional arguments")
+			return 2
+		}
+		if *keyfile != "" {
+			key, err := readKeyFile(*keyfile)
+			if err != nil {
+				fmt.Fprintf(stderr, "read keyfile: %v\n", err)
+				return exitFailed
+			}
+			cfg.MasterKey = key
+		}
+		entries, err := agent.List(cfg, *ts)
+		if err != nil {
+			fmt.Fprintf(stderr, "list failed: %v\n", err)
+			if errors.Is(err, agent.ErrSealKeyRequired) {
+				return 2
+			}
+			return exitFailed
+		}
+		if *jsonOut {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(entries); err != nil {
+				fmt.Fprintf(stderr, "could not write the list: %v\n", err)
+				return exitFailed
+			}
+			return 0
+		}
+		for _, e := range entries {
+			p := e.Path
+			if p == "" && len(e.PathB) > 0 {
+				p = string(e.PathB)
+			}
+			fmt.Fprintf(stdout, "%s\t%d\n", escapeListPath(p), e.Size)
+		}
+		return 0
 	case "check":
 		if len(fs.Args()) > 0 {
 			fmt.Fprintln(stderr, "error: check takes no positional arguments")
@@ -190,6 +262,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}, logln)
 		if err != nil {
 			fmt.Fprintf(stderr, "check failed: %v\n", err)
+			if errors.Is(err, agent.ErrSealKeyRequired) {
+				return 2
+			}
 			return exitFailed
 		}
 		code, line := checkOutcome(res)
@@ -294,10 +369,12 @@ func interspersedArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 
 func usage(w io.Writer) {
 	fmt.Fprintln(w, `usage:
-  ebs-agent enroll  -server HOST -port 8007 [-fingerprint SHA256] -token TOKEN -out /etc/ebs-agent.token
-  ebs-agent backup  -server HOST -port 8007 -token TOKEN -datastore main /etc /home --volume myapp_db
-  ebs-agent restore -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt -dest /restore
-  ebs-agent check   -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt [-time TIMESTAMP] [-scratch DIR] [-keep]
+  ebs-agent enroll     -server HOST -port 8007 [-fingerprint SHA256] -token TOKEN -out /etc/ebs-agent.token
+  ebs-agent seal-setup -recovery-key-out recovery-key.txt [-replace]
+  ebs-agent backup     -server HOST -port 8007 -token TOKEN -datastore main [-seal] /etc /home --volume myapp_db
+  ebs-agent restore    -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt -dest /restore [-path PATH]
+  ebs-agent list       -server HOST -port 8007 -token TOKEN -datastore main -seal-password-file pw.txt [-ts TIMESTAMP] [-json]
+  ebs-agent check      -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt [-time TIMESTAMP] [-scratch DIR] [-keep]
   ebs-agent version
 
 The default port is 443. Use -port 8007 when connecting directly to a backup server.
@@ -326,4 +403,38 @@ func readKeyFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	return mk[:], nil
+}
+
+// escapeListPath reversibly escapes control characters, ANSI/C1/bidi sequences,
+// invalid UTF-8 bytes, and backslashes in a plain `ebs-agent list` path so
+// untrusted names cannot inject terminal escape sequences or break line framing.
+func escapeListPath(p string) string {
+	var b strings.Builder
+	b.Grow(len(p))
+	for i := 0; i < len(p); {
+		r, size := utf8.DecodeRuneInString(p[i:])
+		if r == utf8.RuneError && size == 1 {
+			fmt.Fprintf(&b, `\x%02x`, p[i])
+			i++
+			continue
+		}
+		switch {
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		case (r >= 0x80 && r <= 0x9f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069):
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteString(p[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
 }

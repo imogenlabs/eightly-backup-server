@@ -225,7 +225,7 @@ func TestReadiness_Cases(t *testing.T) {
 				})
 			},
 			wantAnswer:        ReadinessAnswerYes,
-			wantLine:          "Yes: every machine's backups came back in a test this week (1 checked by sample)",
+			wantLine:          "Yes: every machine's backups came back in a test this week. 1 was checked by sample, not every file.",
 			wantGreen:         true,
 			wantSampleChecked: true,
 			wantSampleCount:   1,
@@ -236,7 +236,7 @@ func TestReadiness_Cases(t *testing.T) {
 		{
 			name: "sealed machine with only a storage check is storage_only and never yes",
 			setup: func(t *testing.T, root string) {
-				h1 := makeReadinessSnapshot(t, root, "host", "office", t1Str, pathFormatSealed, 25_000)
+				h1 := makeReadinessSnapshot(t, root, "host", "office", t1Str, chunkfmt.PathFormatSealed, 25_000)
 				recordCheckAt(t, root, now.Add(-12*time.Hour), CheckRecord{
 					Datastore:      "main",
 					BackupType:     "host",
@@ -317,7 +317,7 @@ func TestReadiness_Cases(t *testing.T) {
 		{
 			name: "agent claimed_at in the future does not make an 8-day-old check fresh",
 			setup: func(t *testing.T, root string) {
-				h1 := makeReadinessSnapshot(t, root, "host", "traveler", t1Str, pathFormatSealed, 15_000)
+				h1 := makeReadinessSnapshot(t, root, "host", "traveler", t1Str, chunkfmt.PathFormatSealed, 15_000)
 				futureClaimed := now.Add(48 * time.Hour)
 				recordCheckAt(t, root, now.Add(-8*24*time.Hour), CheckRecord{
 					Datastore:      "main",
@@ -477,7 +477,7 @@ func TestReadiness_MultipleMachinesSampleCountAndConfirmedAt(t *testing.T) {
 	if rep.Answer != ReadinessAnswerYes {
 		t.Fatalf("Answer = %q, want yes", rep.Answer)
 	}
-	wantLine := "Yes: every machine's backups came back in a test this week (3 checked by sample)"
+	wantLine := "Yes: every machine's backups came back in a test this week. 3 were checked by sample, not every file."
 	if rep.Line != wantLine {
 		t.Fatalf("Line = %q, want %q", rep.Line, wantLine)
 	}
@@ -486,7 +486,7 @@ func TestReadiness_MultipleMachinesSampleCountAndConfirmedAt(t *testing.T) {
 	}
 
 	// Adding one storage-only sealed machine must flip answer to no.
-	hSealed := makeReadinessSnapshot(t, root, "host", "office", ts, pathFormatSealed, 5_000)
+	hSealed := makeReadinessSnapshot(t, root, "host", "office", ts, chunkfmt.PathFormatSealed, 5_000)
 	recordCheckAt(t, root, now.Add(-time.Hour), CheckRecord{
 		Datastore:      "main",
 		BackupType:     "host",
@@ -529,7 +529,7 @@ func TestReadiness_SealedWithCouldNotCheckIsStorageOnly(t *testing.T) {
 
 	t.Run("with passing storage check", func(t *testing.T) {
 		root := t.TempDir()
-		h := makeReadinessSnapshot(t, root, "host", "office", ts, pathFormatSealed, 25_000)
+		h := makeReadinessSnapshot(t, root, "host", "office", ts, chunkfmt.PathFormatSealed, 25_000)
 		recordCheckAt(t, root, now.Add(-12*time.Hour), CheckRecord{
 			Datastore:      "main",
 			BackupType:     "host",
@@ -575,7 +575,7 @@ func TestReadiness_SealedWithCouldNotCheckIsStorageOnly(t *testing.T) {
 
 	t.Run("without storage check", func(t *testing.T) {
 		root := t.TempDir()
-		h := makeReadinessSnapshot(t, root, "host", "office", ts, pathFormatSealed, 25_000)
+		h := makeReadinessSnapshot(t, root, "host", "office", ts, chunkfmt.PathFormatSealed, 25_000)
 		recordCheckAt(t, root, now.Add(-2*time.Hour), CheckRecord{
 			Datastore:      "main",
 			BackupType:     "host",

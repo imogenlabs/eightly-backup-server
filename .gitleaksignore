@@ -6,3 +6,8 @@
 # in the dashboard test, and an empty key_used string in a Go test.
 62b25c3f3502758a333c3480bc3421ce10e08bec:web/ebs-dashboard/src/pages/Datastore/tabs/ReadinessTab.test.tsx:generic-api-key:8
 2aee090991050705dd1a575409f58e71c5ef8190:internal/backup/checks_test.go:generic-api-key:441
+#
+# Sealed backups (EBS-238): made-up sealing passwords in two agent tests
+# ("ac1-strong-sealing-passphrase" and "secret-downgrade-passphrase-123").
+ed0cefcc9cda4b87b5937349fb89dc2090ce0ab9:internal/agent/backup_sealed_test.go:generic-api-key:232
+84bed580ca568738d3bc94d2969904a8cebd86dc:internal/agent/sealed_downgrade_msg_test.go:generic-api-key:13

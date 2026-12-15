@@ -57,9 +57,15 @@ func RunPush(localPath string, pusher RemotePusher, remoteDatastore string, onPr
 			continue
 		}
 		for _, e := range entries {
-			if e.IsDir() {
-				work = append(work, snap{g.BackupType, g.BackupID, e.Name()})
+			if !e.IsDir() {
+				continue
 			}
+			// Skip in-flight upload directories that do not have a finished
+			// manifest yet so we never push a partial sealed backup as format 0.
+			if _, err := os.Stat(filepath.Join(groupDir, e.Name(), "index.json")); err != nil {
+				continue
+			}
+			work = append(work, snap{g.BackupType, g.BackupID, e.Name()})
 		}
 	}
 
@@ -92,14 +98,14 @@ func RunPush(localPath string, pusher RemotePusher, remoteDatastore string, onPr
 func pushSnapshot(localPath string, cs *bkp.ChunkStore, pusher RemotePusher, remoteDatastore, typ, id, ts string, result *SyncResult) (err error) {
 	snapDir := filepath.Join(localPath, typ, id, ts)
 	manifest, mErr := chunkfmt.ReadManifest(snapDir)
-	backupTime := ts
-	pathFormat := 0
-	if mErr == nil {
-		if !manifest.BackupTime.IsZero() {
-			backupTime = manifest.BackupTime.UTC().Format("2006-01-02T15:04:05Z07:00")
-		}
-		pathFormat = manifest.PathFormat
+	if mErr != nil {
+		return fmt.Errorf("read manifest: %w", mErr)
 	}
+	backupTime := ts
+	if !manifest.BackupTime.IsZero() {
+		backupTime = manifest.BackupTime.UTC().Format("2006-01-02T15:04:05Z07:00")
+	}
+	pathFormat := manifest.PathFormat
 
 	sessionID, err := pusher.CreateSession(remoteDatastore, typ, id, backupTime, pathFormat)
 	if err != nil {

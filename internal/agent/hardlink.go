@@ -35,6 +35,12 @@ func chunkSum(entries []chunkfmt.DynamicEntry) [32]byte {
 // noteHardLink is called once a file's index is uploaded. A file with one
 // name is not tracked.
 func (r *metaRecorder) noteHardLink(rel string, id fileID, links uint64, entries []chunkfmt.DynamicEntry) {
+	r.noteHardLinkSum(rel, id, links, chunkSum(entries))
+}
+
+// noteHardLinkSum tracks a multi-name file using a content digest directly
+// (used by sealed backups, where files share one stream rather than per-file indexes).
+func (r *metaRecorder) noteHardLinkSum(rel string, id fileID, links uint64, sum [32]byte) {
 	if r == nil || links < 2 {
 		return
 	}
@@ -44,7 +50,7 @@ func (r *metaRecorder) noteHardLink(rel string, id fileID, links uint64, entries
 		h.sums = map[string][32]byte{}
 		h.follow = map[string]string{}
 	}
-	h.sums[rel] = chunkSum(entries)
+	h.sums[rel] = sum
 	if first, ok := h.leaders[id]; ok {
 		h.follow[rel] = first
 		return

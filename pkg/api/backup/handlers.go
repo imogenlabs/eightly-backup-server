@@ -80,7 +80,7 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	if req.PathFormat != 0 && req.PathFormat != chunkfmt.PathFormatEscaped {
+	if req.PathFormat != 0 && req.PathFormat != chunkfmt.PathFormatEscaped && req.PathFormat != session.PathFormatSealed {
 		writeErr(w, http.StatusBadRequest, "unsupported path_format")
 		return
 	}
@@ -93,6 +93,10 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 
 	bt, err := time.Parse(time.RFC3339, req.BackupTime)
 	if err != nil {
+		if req.PathFormat == chunkfmt.PathFormatSealed {
+			writeErr(w, http.StatusBadRequest, "sealed backup requires a valid RFC 3339 backup_time")
+			return
+		}
 		bt = time.Now().UTC()
 	}
 
@@ -262,7 +266,7 @@ func (h *Handler) handleUploadChunk(w http.ResponseWriter, r *http.Request, sess
 	})
 }
 
-func (h *Handler) handleUploadBlob(w http.ResponseWriter, r *http.Request, session *session.BackupSession) {
+func (h *Handler) handleUploadBlob(w http.ResponseWriter, r *http.Request, sess *session.BackupSession) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -272,27 +276,54 @@ func (h *Handler) handleUploadBlob(w http.ResponseWriter, r *http.Request, sessi
 		writeErr(w, http.StatusBadRequest, "invalid blob filename")
 		return
 	}
-	h.saveFile(w, r, session, filename, 128*1024*1024)
+	var maxSize int64 = 128 * 1024 * 1024
+	if sess.PathFormat == session.PathFormatSealed {
+		if !session.ValidSealedBlobName(filename) {
+			writeErr(w, http.StatusBadRequest, "invalid blob filename for sealed backup")
+			return
+		}
+		if filename == session.SealedHeaderFile {
+			maxSize = session.MaxSealedHeaderBytes
+		}
+		if !sess.ReserveIndex(filename) {
+			writeErr(w, http.StatusConflict, "blob "+filename+" already uploaded in this session")
+			return
+		}
+		if !h.saveFile(w, r, sess, filename, maxSize) {
+			sess.ReleaseIndex(filename)
+		}
+		return
+	}
+	if session.ValidSealedBlobName(filename) {
+		writeErr(w, http.StatusBadRequest, "invalid blob filename")
+		return
+	}
+	h.saveFile(w, r, sess, filename, maxSize)
 }
 
-func (h *Handler) handleUploadFile(w http.ResponseWriter, r *http.Request, session *session.BackupSession, ext string) {
+func (h *Handler) handleUploadFile(w http.ResponseWriter, r *http.Request, sess *session.BackupSession, ext string) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
 	filename := r.URL.Query().Get("filename")
-	if !validFilename(filename, ext) {
+	if sess.PathFormat == session.PathFormatSealed {
+		if ext != ".didx" || !session.ValidSealedIndexName(filename) {
+			writeErr(w, http.StatusBadRequest, "invalid index filename for sealed backup")
+			return
+		}
+	} else if !validFilename(filename, ext) || session.ValidSealedIndexName(filename) {
 		writeErr(w, http.StatusBadRequest, "invalid filename (must end with "+ext+")")
 		return
 	}
 	// Two files under one name would silently replace each other, and the backup
 	// would still report success (EBS-203).
-	if !session.ReserveIndex(filename) {
+	if !sess.ReserveIndex(filename) {
 		writeErr(w, http.StatusConflict, "index "+filename+" already uploaded in this session")
 		return
 	}
-	if !h.saveFile(w, r, session, filename, 128*1024*1024) {
-		session.ReleaseIndex(filename)
+	if !h.saveFile(w, r, sess, filename, 128*1024*1024) {
+		sess.ReleaseIndex(filename)
 	}
 }
 
@@ -353,6 +384,10 @@ func (h *Handler) handleFinish(w http.ResponseWriter, r *http.Request, sessionID
 	}
 	if errors.Is(err, session.ErrUploadsBusy) {
 		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	if errors.Is(err, session.ErrIncompleteSealed) {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err != nil {

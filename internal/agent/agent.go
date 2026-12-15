@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -49,6 +48,13 @@ type Config struct {
 	// a restore refuses an unsigned or tampered manifest. Leave nil/empty to
 	// skip verification (legacy/unsigned datastores only).
 	MasterKey []byte
+
+	// Sealed backups (EBS-238): client-side sealing with an owner-held password
+	// or sealing recovery key.
+	Seal                bool
+	SealPasswordFile    string
+	SealRecoveryKeyFile string
+	SealConfigFile      string
 }
 
 type BackupResult struct {
@@ -79,6 +85,12 @@ func hostname() string {
 // new "host" backup. Chunks already on the server are skipped (dedup); each file
 // becomes a .didx index referencing its chunks.
 func Backup(cfg Config, log func(string)) (*BackupResult, error) {
+	if !cfg.Seal && (cfg.SealPasswordFile != "" || cfg.SealRecoveryKeyFile != "" || cfg.SealConfigFile != "") {
+		return nil, usageErr("add -seal to seal this backup, or leave out the sealing options")
+	}
+	if cfg.Seal && cfg.SealRecoveryKeyFile != "" {
+		return nil, usageErr("a sealed backup needs the sealing password; the recovery key is for restoring")
+	}
 	logf := func(f string, a ...interface{}) {
 		if log != nil {
 			log(fmt.Sprintf(f, a...))
@@ -87,6 +99,9 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 	id := cfg.BackupID
 	if id == "" {
 		id = hostname()
+	}
+	if cfg.Seal {
+		return backupSealed(cfg, id, logf)
 	}
 
 	if err := runHooks("pre", cfg.PreHooks, logf); err != nil {
@@ -288,7 +303,10 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 // rel its name in the backup. root and inRoot, when set, are the source folder
 // and the file's path inside it, so the file is opened through os.Root and a
 // link swapped in after the walk cannot send the read elsewhere.
-type fileEntry struct{ abs, rel, root, inRoot string }
+type fileEntry struct {
+	abs, rel, root, inRoot string
+	size                   int64
+}
 
 // newBackupClient is a seam so tests can point Backup at a plain-http server.
 var newBackupClient = newClient
@@ -365,7 +383,11 @@ func collectSources(srcs []source, rec *metaRecorder) ([]fileEntry, int, error) 
 		// up nothing. The files keep the name the user gave (EBS-214).
 		root := s.read
 		if !info.IsDir() {
-			out = append(out, fileEntry{abs: root, rel: filepath.Base(p), root: filepath.Dir(root), inRoot: filepath.Base(root)})
+			var sz int64
+			if info.Mode().IsRegular() && info.Size() > 0 {
+				sz = info.Size()
+			}
+			out = append(out, fileEntry{abs: root, rel: filepath.Base(p), root: filepath.Dir(root), inRoot: filepath.Base(root), size: sz})
 			continue
 		}
 		files, n, err := walkTree(root, sourceName(p), rec)
@@ -387,6 +409,9 @@ func walkTree(root, prefix string, rec *metaRecorder) ([]fileEntry, int, error) 
 	err := filepath.Walk(root, func(path string, fi os.FileInfo, werr error) error {
 		if werr != nil {
 			return werr
+		}
+		if rec != nil && rec.limitErr != nil {
+			return rec.limitErr
 		}
 		rel, rerr := filepath.Rel(root, path)
 		if rerr != nil {
@@ -412,7 +437,7 @@ func walkTree(root, prefix string, rec *metaRecorder) ([]fileEntry, int, error) 
 				rec.add(e)
 			}
 		case fi.Mode().IsRegular():
-			out = append(out, fileEntry{abs: path, rel: name, root: root, inRoot: rel})
+			out = append(out, fileEntry{abs: path, rel: name, root: root, inRoot: rel, size: fi.Size()})
 		case fi.Mode()&os.ModeSymlink != 0 && runtime.GOOS != "windows":
 			target, err := os.Readlink(path)
 			if err != nil {
@@ -425,6 +450,15 @@ func walkTree(root, prefix string, rec *metaRecorder) ([]fileEntry, int, error) 
 			}
 		default:
 			skipped++
+		}
+		if rec != nil {
+			if rec.limitErr != nil {
+				return rec.limitErr
+			}
+			if rec.maxEntries > 0 && len(out)+len(rec.entries) > rec.maxEntries {
+				rec.limitErr = usageErr("source has more than %d entries; split this into several backups with their own -id", rec.maxEntries)
+				return rec.limitErr
+			}
 		}
 		return nil
 	})
@@ -622,7 +656,7 @@ func backupStreamIndex(c *client, sessionID string, f io.Reader, rel string, res
 // runHooks executes operator-supplied pre/post backup commands.
 //
 // SECURITY (SA-031 / EBS-102): hook bodies are deliberately run through a shell
-// ("sh -c" / "cmd /C") because their entire purpose is shell-shaped work —
+// ("sh -c" / "cmd /S /C") because their entire purpose is shell-shaped work —
 // app-consistent dumps with pipes and redirects, e.g. `mysqldump db | gzip >
 // /tmp/db.sql`. That convenience is only safe because hook strings are LOCAL to
 // the host running the agent: they come exclusively from the operator's own
@@ -634,17 +668,7 @@ func backupStreamIndex(c *client, sessionID string, f io.Reader, rel string, res
 func runHooks(phase string, hooks []string, logf func(string, ...interface{})) error {
 	for _, h := range hooks {
 		logf("%s-hook: %s", phase, h)
-		var cmd *exec.Cmd
-		// `h` is an admin-configured pre/post backup hook command. Running the
-		// operator's own hook through a shell is the intended feature, so a hook
-		// can be a full command line; the admin already owns the host.
-		if runtime.GOOS == "windows" {
-			// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
-			cmd = exec.Command("cmd", "/C", h)
-		} else {
-			// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
-			cmd = exec.Command("sh", "-c", h)
-		}
+		cmd := hookCommand(h)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("%s-hook %q failed: %v: %s", phase, h, err, strings.TrimSpace(string(out)))
 		}
