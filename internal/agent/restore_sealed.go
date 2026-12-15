@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"net/http"
+	"os"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -30,7 +31,6 @@ const (
 	maxSealedHeaderDownload = 64 << 10    // 64 KiB
 	maxSealedPartDownload   = 64<<20 + 28 // 64 MiB + 12-byte nonce + 16-byte GCM tag
 	maxSealedPieceDownload  = 4 << 20     // 4 MiB
-	maxSealedDidxDownload   = 128 << 20   // 128 MiB
 	sealedPieceCacheCap     = 4           // small cache of opened pieces (<= 16 MiB)
 	emptyFileSHA256         = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 )
@@ -44,15 +44,25 @@ type RestoreOptions struct {
 }
 
 // RestoreWithOptions restores a snapshot with the given options. For sealed
-// backups (path_format 3), opts.Paths may restrict the restore to chosen files
-// or folders.
+// backups (path_format 3 or 4), opts.Paths may restrict the restore to chosen
+// files or folders.
 func RestoreWithOptions(cfg Config, opts RestoreOptions, log func(string)) (*RestoreResult, error) {
 	id := cfg.BackupID
 	if id == "" {
 		id = hostname()
 	}
 	c := newRestoreClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
-	prep, err := prepareAnyRestore(c, cfg, id, opts.Timestamp, runtime.GOOS != "windows", opts.Paths, "restore")
+	manifest, ts, err := resolveSnapshotManifest(c, cfg.Datastore, "host", id, opts.Timestamp)
+	if err != nil {
+		return nil, err
+	}
+	if manifest.PathFormat == chunkfmt.PathFormatSealedStream {
+		if !hasSealKeySource(cfg) {
+			return nil, ErrSealKeyRequired
+		}
+		return restoreSealedStream(c, cfg, "host", id, ts, manifest, opts, log)
+	}
+	prep, err := prepareAnyRestoreWithManifest(c, cfg, id, ts, manifest, runtime.GOOS != "windows", opts.Paths, "restore")
 	if err != nil {
 		return nil, err
 	}
@@ -93,12 +103,16 @@ func resolveSnapshotManifest(c *client, datastore, typ, id, ts string) (*chunkfm
 }
 
 // prepareAnyRestore applies the sealed/unsealed downgrade rules first, then
-// prepares either a sealed or unsealed restore plan before dest is touched.
+// prepares either a sealed (format-3) or unsealed restore plan before dest is touched.
 func prepareAnyRestore(c *client, cfg Config, id, timestamp string, keepLinks bool, paths []string, action string) (*preparedRestore, error) {
 	manifest, ts, err := resolveSnapshotManifest(c, cfg.Datastore, "host", id, timestamp)
 	if err != nil {
 		return nil, err
 	}
+	return prepareAnyRestoreWithManifest(c, cfg, id, ts, manifest, keepLinks, paths, action)
+}
+
+func prepareAnyRestoreWithManifest(c *client, cfg Config, id, ts string, manifest *chunkfmt.Manifest, keepLinks bool, paths []string, action string) (*preparedRestore, error) {
 	hasKey := hasSealKeySource(cfg)
 
 	if manifest.PathFormat != chunkfmt.PathFormatSealed {
@@ -287,26 +301,31 @@ func openSealedBackup(c *client, cfg Config, typ, id, ts string, manifest *chunk
 		return nil, err
 	}
 
-	// Verify every piece id referenced by the archive is listed in seal\pieces.didx.
-	didxBytes, err := c.GetFileCapped(cfg.Datastore, typ, id, ts, chunkfmt.SealIndexFile, maxSealedDidxDownload)
+	// Verify every piece id referenced by the archive is listed in seal\pieces.didx,
+	// streaming the index without a whole-file size cap.
+	tempDir, err := os.MkdirTemp("", "ebs-seal-f3-didx-*")
 	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", chunkfmt.SealIndexFile, err)
-	}
-	if err := checkManifestCSum(didxBytes, indexFile); err != nil {
 		return nil, err
 	}
-	didxEntries, err := chunkfmt.ParseDynamicIndex(didxBytes)
+	defer os.RemoveAll(tempDir)
+	pieceSorter, err := newPieceDigestSorter(tempDir)
 	if err != nil {
-		return nil, fmt.Errorf("parse %s: %w", chunkfmt.SealIndexFile, err)
+		return nil, err
 	}
-	listedPieces := make(map[string]struct{}, len(didxEntries))
-	for _, e := range didxEntries {
-		listedPieces[hex.EncodeToString(e.Digest[:])] = struct{}{}
-	}
+	defer pieceSorter.Close()
 	for _, p := range archive.Pieces {
-		if _, ok := listedPieces[p.ID]; !ok {
-			return nil, fmt.Errorf("refusing to restore: sealed archive references piece %s not listed in %s", p.ID[:12], chunkfmt.SealIndexFile)
+		raw, derr := hex.DecodeString(p.ID)
+		if derr != nil || len(raw) != 32 {
+			return nil, fmt.Errorf("refusing to restore: invalid piece id %q", p.ID)
 		}
+		var dig [32]byte
+		copy(dig[:], raw)
+		if err := pieceSorter.Add(dig, 0); err != nil {
+			return nil, err
+		}
+	}
+	if err := verifyArchivePiecesInDidxParts(c, cfg.Datastore, typ, id, ts, []chunkfmt.ManifestFile{indexFile}, pieceSorter, tempDir); err != nil {
+		return nil, err
 	}
 
 	ranges, err := archive.fileRanges()

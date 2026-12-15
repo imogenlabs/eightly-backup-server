@@ -201,7 +201,7 @@ func (c *client) CreateSession(datastore, typ, id, backupTime string, pathFormat
 	}
 	if out.PathFormat != pathFormat {
 		_ = c.CancelSession(out.ID)
-		if pathFormat == chunkfmt.PathFormatSealed {
+		if chunkfmt.IsSealedPathFormat(pathFormat) {
 			return "", fmt.Errorf("this server does not support sealed backups; upgrade it before backing up")
 		}
 		return "", fmt.Errorf("this server is too old to keep file paths exactly; upgrade it before backing up")
@@ -320,6 +320,18 @@ func (c *client) GetFileCapped(datastore, typ, id, ts, filename string, maxBytes
 	}
 	defer resp.Body.Close()
 	return readAllCapped(resp.Body, maxBytes, filename)
+}
+
+// GetFileStream opens a streaming reader for a snapshot file without buffering
+// the entire response in memory. Callers must close the returned ReadCloser.
+func (c *client) GetFileStream(datastore, typ, id, ts, filename string) (io.ReadCloser, error) {
+	p := fmt.Sprintf("/api/reader/%s/%s/%s/%s/%s", url.PathEscape(datastore), url.PathEscape(typ), url.PathEscape(id), url.PathEscape(ts), url.PathEscape(filename))
+	req, _ := http.NewRequest(http.MethodGet, c.baseURL+p, nil)
+	resp, err := c.do(req)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
 }
 
 func (c *client) GetChunk(datastore, digest string) ([]byte, error) {

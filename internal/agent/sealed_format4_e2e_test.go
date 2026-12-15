@@ -5,10 +5,15 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -223,9 +228,66 @@ func TestSealedFormat4_EndToEndBackupListRestorePathCheck(t *testing.T) {
 
 	// 4. Check (recovery check with signed seal_proof and no leaked paths)
 	t.Run("Check", func(t *testing.T) {
-		rcfg, _ := fx.serve(t)
-		rcfg.SealPasswordFile = pwFile
-		cres, err := Check(rcfg, CheckOptions{Scratch: t.TempDir()}, nil)
+		rawIndex, err := json.MarshalIndent(manifest, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		filesWithIdx := map[string][]byte{"index.json": rawIndex}
+		for k, v := range sess.Files {
+			filesWithIdx[k] = v
+		}
+		var reports []CheckReport
+		checkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/checks/") {
+				var rep CheckReport
+				if err := json.NewDecoder(r.Body).Decode(&rep); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				reports = append(reports, rep)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"success":true,"data":{"recorded":true}}`))
+				return
+			}
+			rest := strings.TrimPrefix(r.URL.Path, "/api/reader/"+fx.datastore+"/")
+			if strings.HasPrefix(rest, "chunk/") {
+				_, _ = w.Write(fx.chunks[strings.TrimPrefix(rest, "chunk/")])
+				return
+			}
+			snapPrefix := fx.backupType + "/" + fx.backupID + "/" + fx.backupTime
+			if rest == snapPrefix {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": manifest})
+				return
+			}
+			if strings.HasPrefix(rest, snapPrefix+"/") {
+				name := strings.TrimPrefix(rest, snapPrefix+"/")
+				if data, ok := filesWithIdx[name]; ok {
+					_, _ = w.Write(data)
+					return
+				}
+			}
+			http.Error(w, "not found", http.StatusNotFound)
+		}))
+		defer checkSrv.Close()
+
+		saved := newRestoreClient
+		newRestoreClient = func(host string, port int, token, pinned string, allowPrivate bool) *client {
+			return &client{baseURL: checkSrv.URL, token: token, http: checkSrv.Client()}
+		}
+		defer func() { newRestoreClient = saved }()
+
+		u, _ := url.Parse(checkSrv.URL)
+		port, _ := strconv.Atoi(u.Port())
+		rcfg := Config{
+			Host:             u.Hostname(),
+			Port:             port,
+			Datastore:        fx.datastore,
+			BackupID:         fx.backupID,
+			AllowPrivate:     true,
+			SealPasswordFile: pwFile,
+		}
+		cres, err := Check(rcfg, CheckOptions{BackupTime: sess.BackupTime, Scratch: t.TempDir()}, nil)
 		if err != nil {
 			t.Fatalf("Check: %v", err)
 		}
@@ -235,8 +297,8 @@ func TestSealedFormat4_EndToEndBackupListRestorePathCheck(t *testing.T) {
 		if cres.ReportErr != nil {
 			t.Fatalf("ReportErr = %v", cres.ReportErr)
 		}
-		if len(fx.reports) != 1 || fx.reports[0].SealProof == "" || len(fx.reports[0].FailedPaths) != 0 {
-			t.Fatalf("reports = %+v", fx.reports)
+		if len(reports) != 1 || reports[0].SealProof == "" || len(reports[0].FailedPaths) != 0 {
+			t.Fatalf("reports = %+v", reports)
 		}
 	})
 }

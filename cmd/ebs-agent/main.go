@@ -217,29 +217,66 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 			}
 			cfg.MasterKey = key
 		}
-		entries, err := agent.List(cfg, *ts)
+		if *jsonOut {
+			first := true
+			started := false
+			err := agent.ListStream(cfg, *ts, func(e agent.SealedFileEntry) error {
+				if !started {
+					started = true
+					if _, werr := io.WriteString(stdout, "[\n"); werr != nil {
+						return werr
+					}
+				}
+				raw, merr := json.MarshalIndent(e, "  ", "  ")
+				if merr != nil {
+					return merr
+				}
+				if !first {
+					if _, werr := io.WriteString(stdout, ",\n"); werr != nil {
+						return werr
+					}
+				}
+				first = false
+				if _, werr := io.WriteString(stdout, "  "); werr != nil {
+					return werr
+				}
+				_, werr := stdout.Write(raw)
+				return werr
+			})
+			if err != nil {
+				fmt.Fprintf(stderr, "list failed: %v\n", err)
+				if errors.Is(err, agent.ErrSealKeyRequired) {
+					return 2
+				}
+				return exitFailed
+			}
+			if !started {
+				if _, werr := io.WriteString(stdout, "[]\n"); werr != nil {
+					fmt.Fprintf(stderr, "could not write the list: %v\n", werr)
+					return exitFailed
+				}
+				return 0
+			}
+			if _, werr := io.WriteString(stdout, "\n]\n"); werr != nil {
+				fmt.Fprintf(stderr, "could not write the list: %v\n", werr)
+				return exitFailed
+			}
+			return 0
+		}
+		err := agent.ListStream(cfg, *ts, func(e agent.SealedFileEntry) error {
+			p := e.Path
+			if p == "" && len(e.PathB) > 0 {
+				p = string(e.PathB)
+			}
+			_, werr := fmt.Fprintf(stdout, "%s\t%d\n", escapeListPath(p), e.Size)
+			return werr
+		})
 		if err != nil {
 			fmt.Fprintf(stderr, "list failed: %v\n", err)
 			if errors.Is(err, agent.ErrSealKeyRequired) {
 				return 2
 			}
 			return exitFailed
-		}
-		if *jsonOut {
-			enc := json.NewEncoder(stdout)
-			enc.SetIndent("", "  ")
-			if err := enc.Encode(entries); err != nil {
-				fmt.Fprintf(stderr, "could not write the list: %v\n", err)
-				return exitFailed
-			}
-			return 0
-		}
-		for _, e := range entries {
-			p := e.Path
-			if p == "" && len(e.PathB) > 0 {
-				p = string(e.PathB)
-			}
-			fmt.Fprintf(stdout, "%s\t%d\n", escapeListPath(p), e.Size)
 		}
 		return 0
 	case "check":

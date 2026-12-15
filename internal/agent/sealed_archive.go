@@ -15,7 +15,8 @@ import (
 
 const sealedArchiveVersion = 1
 
-// Package variables so unit tests can exercise count limits without large allocations.
+// Deprecated: retained unused only so untouched legacy cap tests compile.
+// EBS-248 removes all fixed limits on total files and total pieces per backup.
 var (
 	maxSealedArchiveFiles  = 1_000_000
 	maxSealedArchivePieces = 2_000_000
@@ -87,12 +88,6 @@ func encodeSealedArchive(a *sealedArchive) ([]byte, error) {
 	if out.Version != sealedArchiveVersion {
 		return nil, fmt.Errorf("unsupported sealed archive version %d", out.Version)
 	}
-	if len(out.Files) > maxSealedArchiveFiles {
-		return nil, fmt.Errorf("sealed archive has %d files, maximum is %d", len(out.Files), maxSealedArchiveFiles)
-	}
-	if len(out.Pieces) > maxSealedArchivePieces {
-		return nil, fmt.Errorf("sealed archive has %d pieces, maximum is %d", len(out.Pieces), maxSealedArchivePieces)
-	}
 	if out.Meta.Header.V == 0 {
 		out.Meta.Header.V = metaVersion
 	}
@@ -138,12 +133,6 @@ func decodeSealedArchive(data []byte, backupType, backupID, backupTime string) (
 	}
 	if a.BackupType != backupType || a.BackupID != backupID || a.BackupTime != backupTime {
 		return nil, nil, fmt.Errorf("this sealed backup records itself as %s at %s (type %s)", a.BackupID, a.BackupTime, a.BackupType)
-	}
-	if len(a.Files) > maxSealedArchiveFiles {
-		return nil, nil, fmt.Errorf("sealed archive has %d files, maximum is %d", len(a.Files), maxSealedArchiveFiles)
-	}
-	if len(a.Pieces) > maxSealedArchivePieces {
-		return nil, nil, fmt.Errorf("sealed archive has %d pieces, maximum is %d", len(a.Pieces), maxSealedArchivePieces)
 	}
 
 	var pieceSum int64

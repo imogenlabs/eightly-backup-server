@@ -96,7 +96,18 @@ func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error
 
 	client := newRestoreClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
 
-	prep, err := prepareAnyRestore(client, cfg, id, opts.BackupTime, runtime.GOOS != "windows", nil, "check")
+	manifest, resolvedTS, err := resolveSnapshotManifest(client, cfg.Datastore, "host", id, opts.BackupTime)
+	if err != nil {
+		return nil, err
+	}
+	if manifest.PathFormat == chunkfmt.PathFormatSealedStream {
+		if !hasSealKeySource(cfg) {
+			return nil, ErrSealKeyRequired
+		}
+		return checkSealedStream(client, restoreCfg, cfg, opts, id, resolvedTS, manifest, start, log)
+	}
+
+	prep, err := prepareAnyRestoreWithManifest(client, cfg, id, resolvedTS, manifest, runtime.GOOS != "windows", nil, "check")
 	if err != nil {
 		return nil, err
 	}
