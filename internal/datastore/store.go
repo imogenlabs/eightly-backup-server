@@ -88,6 +88,35 @@ func (c Config) EffectiveRecoveryCheck() string {
 	return c.RecoveryCheck
 }
 
+// ReadinessWindow is how recent a passing recovery check must be for this
+// datastore's machines to count as ready: the recovery-check schedule's gap
+// plus one day, never less than 7 days.
+func (c Config) ReadinessWindow() time.Duration {
+	const (
+		day       = 24 * time.Hour
+		minWindow = 7 * day
+	)
+	var gap time.Duration
+	switch c.EffectiveRecoveryCheck() {
+	case "hourly":
+		gap = time.Hour
+	case "daily":
+		gap = day
+	case "weekly":
+		gap = 7 * day
+	case "monthly":
+		gap = 30 * day
+	case RecoveryCheckOff:
+		return minWindow
+	default:
+		return minWindow
+	}
+	if w := gap + day; w > minWindow {
+		return w
+	}
+	return minWindow
+}
+
 type Manager struct {
 	mu         sync.RWMutex
 	stores     []Config

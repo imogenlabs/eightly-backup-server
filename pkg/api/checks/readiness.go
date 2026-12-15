@@ -29,7 +29,7 @@ func (h *Handler) handleReadinessRouter(w http.ResponseWriter, r *http.Request) 
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	report, err := bkp.Readiness(cfg.Path, nowFn().UTC())
+	report, err := bkp.ReadinessWithin(cfg.Path, nowFn().UTC(), cfg.ReadinessWindow())
 	if err != nil {
 		log.Printf("[readiness] compute readiness for %s failed: %v", cfg.Name, err)
 		writeErr(w, http.StatusInternalServerError, "could not compute readiness")

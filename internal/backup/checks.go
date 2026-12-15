@@ -176,7 +176,8 @@ func truncateUTF8(s string, maxBytes int) string {
 
 // RecordCheck validates rec against the backup snapshot in storeRoot and appends
 // it to the datastore's .ebs-checks.json file. ReceivedAt is always set from the
-// server clock. Keeps at most 10 newest records per backup and drops records for
+// server clock. Keeps at most 10 newest records per backup (plus the newest
+// standing recovery failure when trimming would drop it) and drops records for
 // backups that no longer exist on disk.
 func RecordCheck(storeRoot string, rec CheckRecord) error {
 	if err := prepareCheck(storeRoot, &rec); err != nil {
@@ -311,9 +312,7 @@ func applyChecks(storeRoot string, recs []CheckRecord) error {
 		key := rec.BackupType + "/" + rec.BackupID + "/" + rec.BackupTime
 		list := append([]CheckRecord{rec}, fd.Records[key]...)
 		sortChecksNewestFirst(list)
-		if len(list) > maxChecksPerBackup {
-			list = list[:maxChecksPerBackup]
-		}
+		list = trimBackupChecks(list)
 		fd.Records[key] = list
 	}
 
@@ -450,4 +449,39 @@ func sortChecksNewestFirst(list []CheckRecord) {
 	sort.SliceStable(list, func(i, j int) bool {
 		return list[i].ReceivedAt.After(list[j].ReceivedAt)
 	})
+}
+
+// trimBackupChecks keeps the newest maxChecksPerBackup records for one backup.
+// If the records being dropped include a recovery failure or left-off that is
+// still standing (no decisive full recovery pass of that backup is newer than
+// it in list), the newest such failure is kept at the end so readiness cannot
+// forget it.
+func trimBackupChecks(list []CheckRecord) []CheckRecord {
+	if len(list) <= maxChecksPerBackup {
+		return list
+	}
+	kept := list[:maxChecksPerBackup]
+	for i := range list {
+		rec := &list[i]
+		if rec.Kind != CheckKindRecovery || rec.Outcome == CheckOutcomeCouldNotCheck || unprovenAgentPass(rec) {
+			continue
+		}
+		if rec.Outcome == CheckOutcomeAllCameBack {
+			if !rec.Sample {
+				return kept
+			}
+			continue
+		}
+		if rec.Outcome != CheckOutcomeFailed && rec.Outcome != CheckOutcomeLeftOff {
+			continue
+		}
+		if i < maxChecksPerBackup {
+			return kept
+		}
+		out := make([]CheckRecord, maxChecksPerBackup+1)
+		copy(out, kept)
+		out[maxChecksPerBackup] = *rec
+		return out
+	}
+	return kept
 }

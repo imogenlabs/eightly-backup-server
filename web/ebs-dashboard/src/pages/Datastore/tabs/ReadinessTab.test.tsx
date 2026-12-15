@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { AuthProvider, useAuth } from '../../../contexts/AuthContext';
 import { formatDate } from '@/lib/utils';
 import type { ReadinessReport } from '../../../services/api';
@@ -131,7 +131,7 @@ describe('ReadinessTab', () => {
     expect(screen.getByText('Passed')).toBeTruthy();
     expect(screen.getByText(/reported by/i)).toBeTruthy();
     expect(screen.getByText('sample checked')).toBeTruthy();
-    expect(screen.getByText('about 2 minutes to restore everything (estimate)')).toBeTruthy();
+    expect(screen.getByText('about 2 minutes to read everything back (from the last test restore)')).toBeTruthy();
   });
 
   it('renders a no answer line and collapses failed path lists after 10 entries', async () => {
@@ -218,9 +218,62 @@ describe('ReadinessTab', () => {
     stubServer(report);
     const { container } = renderReadiness('office-vault');
 
-    const expectedSentence = `Storage checked ${formatDate(storageCheckedAt)}; recovery not yet checked: run a recovery check from an agent that has the key`;
+    const expectedSentence = `Storage checked ${formatDate(storageCheckedAt)}. Test restores for sealed backups are not available yet.`;
     expect(await screen.findByText(expectedSentence)).toBeTruthy();
-    expect(screen.getByText('ebs-agent check -datastore office-vault')).toBeTruthy();
+    expect(screen.queryByText(/ebs-agent check/)).toBeNull();
+    expect(container.textContent).not.toMatch(/verified/i);
+  });
+
+  it('keeps showing the sealed storage-only message after a server could_not_check recovery record', async () => {
+    const storageCheckedAt = '2026-04-14T13:00:00Z';
+    const report: ReadinessReport = {
+      datastore: 'office-vault',
+      answer: 'no',
+      line: 'office: storage checked; recovery not yet checked',
+      sample_checked_count: 0,
+      machines: [
+        {
+          backup_type: 'host',
+          backup_id: 'office',
+          newest_backup: {
+            backup_time: '2026-04-14T12:00:00Z',
+            time: '2026-04-14T12:00:00Z',
+            size_bytes: 2048000,
+          },
+          newest_storage_check: {
+            backup_time: '2026-04-14T12:00:00Z',
+            received_at: storageCheckedAt,
+            outcome: 'all_came_back',
+          },
+          newest_recovery_check: {
+            backup_time: '2026-04-14T12:00:00Z',
+            received_at: '2026-04-14T14:00:00Z',
+            outcome: 'could_not_check',
+            reporter: 'server',
+            sample: false,
+            files_checked: 0,
+            files_total: 0,
+            bytes_checked: 0,
+            duration_ms: 0,
+            failed_count: 0,
+            left_off_count: 0,
+            summary: 'this backup is sealed; only the machine with its passphrase can run a recovery check',
+          },
+          green: false,
+          sample_checked: false,
+          sealed: true,
+          state: 'storage_only',
+          reason: 'office: storage checked; recovery not yet checked',
+        },
+      ],
+    };
+
+    stubServer(report);
+    const { container } = renderReadiness('office-vault');
+
+    const expectedSentence = `Storage checked ${formatDate(storageCheckedAt)}. Test restores for sealed backups are not available yet.`;
+    expect(await screen.findByText(expectedSentence)).toBeTruthy();
+    expect(screen.queryByText(/ebs-agent check/)).toBeNull();
     expect(container.textContent).not.toMatch(/verified/i);
   });
 
@@ -259,5 +312,98 @@ describe('ReadinessTab', () => {
       expect(req.body).not.toContain('Eight.ly Backup Server recovery key');
       expect(req.url).not.toContain(SAMPLE_KEY_HEX);
     }
+  });
+
+  it('shows each machine reason in its row when not green despite a passing newest recovery check', async () => {
+    const alphaReason = 'alpha: the test restore of backup 2026-04-13T12:00:00Z failed';
+    const betaReason = 'beta: the test restore of backup 2026-04-12T12:00:00Z left files off';
+    const report: ReadinessReport = {
+      datastore: 'production',
+      answer: 'no',
+      line: alphaReason,
+      sample_checked_count: 0,
+      machines: [
+        {
+          backup_type: 'host',
+          backup_id: 'alpha',
+          newest_backup: {
+            backup_time: '2026-04-13T12:00:00Z',
+            time: '2026-04-13T12:00:00Z',
+            size_bytes: 500000,
+          },
+          newest_storage_check: {
+            backup_time: '2026-04-13T12:00:00Z',
+            received_at: '2026-04-13T13:00:00Z',
+            outcome: 'all_came_back',
+          },
+          newest_recovery_check: {
+            backup_time: '2026-04-13T12:00:00Z',
+            received_at: '2026-04-14T14:00:00Z',
+            outcome: 'all_came_back',
+            reporter: 'server',
+            sample: true,
+            files_checked: 2,
+            files_total: 10,
+            bytes_checked: 100000,
+            duration_ms: 500,
+            failed_count: 0,
+            left_off_count: 0,
+          },
+          green: false,
+          sample_checked: false,
+          sealed: false,
+          state: 'failed',
+          reason: alphaReason,
+        },
+        {
+          backup_type: 'host',
+          backup_id: 'beta',
+          newest_backup: {
+            backup_time: '2026-04-12T12:00:00Z',
+            time: '2026-04-12T12:00:00Z',
+            size_bytes: 600000,
+          },
+          newest_storage_check: {
+            backup_time: '2026-04-12T12:00:00Z',
+            received_at: '2026-04-12T13:00:00Z',
+            outcome: 'all_came_back',
+          },
+          newest_recovery_check: {
+            backup_time: '2026-04-12T12:00:00Z',
+            received_at: '2026-04-14T15:00:00Z',
+            outcome: 'all_came_back',
+            reporter: 'server',
+            sample: true,
+            files_checked: 2,
+            files_total: 10,
+            bytes_checked: 120000,
+            duration_ms: 600,
+            failed_count: 0,
+            left_off_count: 0,
+          },
+          green: false,
+          sample_checked: false,
+          sealed: false,
+          state: 'failed',
+          reason: betaReason,
+        },
+      ],
+    };
+
+    stubServer(report);
+    renderReadiness('production');
+
+    const alphaRow = (await screen.findByText('alpha')).closest('.bg-card') as HTMLElement;
+    const betaRow = screen.getByText('beta').closest('.bg-card') as HTMLElement;
+    expect(alphaRow).toBeTruthy();
+    expect(betaRow).toBeTruthy();
+
+    expect(within(alphaRow).getByText('Verified')).toBeTruthy();
+    expect(within(alphaRow).getByText(alphaReason)).toBeTruthy();
+    expect(within(alphaRow).queryByText(betaReason)).toBeNull();
+
+    expect(within(betaRow).getByText('Verified')).toBeTruthy();
+    expect(within(betaRow).getByText(betaReason)).toBeTruthy();
+    expect(within(betaRow).queryByText(alphaReason)).toBeNull();
   });
 });

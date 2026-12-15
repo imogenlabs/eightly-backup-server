@@ -1,0 +1,5 @@
+- The Readiness tab no longer shows a machine as ready when its newest backup failed a recovery check and an older backup passed one later. A failed recovery check now keeps the machine not ready until that backup, or a newer one, passes.
+- How recent a recovery check must be now follows how often you set it to run on the Options tab: the time between runs plus a day, never less than 7 days. A monthly check no longer reads out of date for most of the month, and a weekly one no longer flickers while the next run is going.
+- Large backups are checked by a sample of files that changes from run to run, still always including the largest file, so repeated checks cover more of the backup.
+- Sealed backups no longer show a command that cannot check them. Their row shows the storage check and says recovery checks for sealed backups are not available yet.
+- The time shown on each machine now says what it measures: how long reading everything back took in the last recovery check. A real restore also writes the files and takes longer.
