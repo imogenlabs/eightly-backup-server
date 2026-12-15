@@ -1,9 +1,12 @@
 package agent
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
@@ -82,4 +85,63 @@ func TestSealedRestore_RefusesEmptyCSumAndSizeMismatch(t *testing.T) {
 			t.Fatalf("RestoreWithOptions succeeded despite size mismatch on %s", chunkfmt.SealIndexFile)
 		}
 	})
+}
+
+func TestSealedRestore_PathFilterOmitsUnrelatedNoAttrs(t *testing.T) {
+	pw := "noattrs-filter-password-1"
+	var salt [32]byte
+	salt[0] = 17
+	k, err := chunkfmt.DeriveSealKey(pw, salt[:], 600_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1 := []byte("volume data")
+	f2 := []byte("unrelated report")
+	stream := append(append([]byte(nil), f1...), f2...)
+	pid, sealedBytes, err := chunkfmt.SealPiece(k, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1 := sha256.Sum256(f1)
+	h2 := sha256.Sum256(f2)
+	m755 := uint32(0o755)
+	m644 := uint32(0o644)
+	arch := &sealedArchive{
+		Version: 1, GOOS: "linux", BackupType: "host", BackupID: "vault", BackupTime: "2026-06-01T10:00:00Z",
+		Pieces: []sealedPiece{{ID: pid, Size: int64(len(stream))}},
+		Files: []sealedFile{
+			{Path: "volume/db/data.bin", Size: int64(len(f1)), SHA256: hex.EncodeToString(h1[:])},
+			{Path: "dirB/report.txt", Size: int64(len(f2)), SHA256: hex.EncodeToString(h2[:])},
+		},
+		Meta: sealedMeta{
+			Header: metaHeader{
+				V:       metaVersion,
+				OS:      "linux",
+				NoAttrs: []string{"volume/db"},
+			},
+			Entries: []metaEntry{
+				{Path: "volume", Kind: kindDir, Mode: &m755},
+				{Path: "volume/db", Kind: kindDir, Mode: &m755},
+				{Path: "volume/db/data.bin", Kind: kindFile, Mode: &m644},
+				{Path: "dirB", Kind: kindDir, Mode: &m755},
+				{Path: "dirB/report.txt", Kind: kindFile, Mode: &m644},
+			},
+		},
+	}
+	fix := finishSealedFixture(t, k, salt, pw, "vault", "2026-06-01T10:00:00Z", arch, map[string][]byte{pid: sealedBytes}, map[string]int64{pid: int64(len(sealedBytes))})
+	cfg, _ := fix.serve(t)
+	cfg.SealPasswordFile = writePasswordFile(t, fix.password)
+
+	var logs []string
+	dest := filepath.Join(t.TempDir(), "out")
+	if _, err := RestoreWithOptions(cfg, RestoreOptions{Dest: dest, Paths: []string{"dirB/report.txt"}}, func(s string) {
+		logs = append(logs, s)
+	}); err != nil {
+		t.Fatalf("RestoreWithOptions: %v", err)
+	}
+	for _, line := range logs {
+		if strings.Contains(line, "volume/db") {
+			t.Fatalf("filtered restore logged unrelated NoAttrs entry: %q", line)
+		}
+	}
 }
