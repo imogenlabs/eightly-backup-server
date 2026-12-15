@@ -35,7 +35,7 @@ jobs:
       TAG: ${{ inputs.tag || github.ref_name }}
       JIRA_PROJECT: ${{ vars.JIRA_PROJECT }}
       # keen at a reviewed commit that has `release sync`; move it deliberately.
-      KEEN_REF: 12202a7b4122c7e39c8e66800ca6794b87a134e9  # keen v1.9.0
+      KEEN_REF: b119eb7b63cf324b8d368ffe5b22f99a943502c3  # keen v1.9.1
     steps:
       - name: Check Jira configuration
         id: creds
