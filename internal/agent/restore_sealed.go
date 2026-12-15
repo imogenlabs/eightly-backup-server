@@ -318,7 +318,10 @@ func openSealedBackup(c *client, cfg Config, typ, id, ts string, manifest *chunk
 
 func checkManifestCSum(data []byte, mf chunkfmt.ManifestFile) error {
 	if mf.CSum == "" {
-		return nil
+		return fmt.Errorf("refusing to restore: %s is missing its checksum in the backup's list of files", mf.Filename)
+	}
+	if int64(len(data)) != mf.Size {
+		return fmt.Errorf("refusing to restore: %s size (%d) does not match the backup's list of files (%d)", mf.Filename, len(data), mf.Size)
 	}
 	sum := sha256.Sum256(data)
 	if !strings.EqualFold(hex.EncodeToString(sum[:]), mf.CSum) {
