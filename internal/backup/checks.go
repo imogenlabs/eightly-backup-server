@@ -174,9 +174,10 @@ func truncateUTF8(s string, maxBytes int) string {
 // RecordCheck validates rec against the backup snapshot in storeRoot and appends
 // it to the datastore's .ebs-checks.json file. ReceivedAt is always set from the
 // server clock. Keeps at most 10 newest records per backup (plus the newest
-// standing recovery failure, the newest standing storage failure and the
-// newest decisive recovery check when trimming would drop them) and drops records for backups that no longer exist
-// on disk.
+// standing recovery failure, the newest standing storage failure, the newest
+// decisive recovery check, and the newest passing storage check pushed past
+// the cap by non-decisive checks) and drops records for backups that no longer
+// exist on disk.
 func RecordCheck(storeRoot string, rec CheckRecord) error {
 	if err := prepareCheck(storeRoot, &rec); err != nil {
 		return err
@@ -463,8 +464,9 @@ func trimBackupChecks(list []CheckRecord) []CheckRecord {
 	// Records past the cap that readiness still needs, kept in list order
 	// (newest first): a standing recovery failure, a standing storage failure,
 	// the newest decisive recovery check, and the newest passing storage check
-	// when no newer decisive recovery check supersedes it (so a run of server
-	// could_not_check records on a sealed backup cannot evict it).
+	// pushed past the cap by non-decisive checks (so a run of server
+	// could_not_check records on a sealed backup cannot evict it even when a
+	// decisive recovery check also exists).
 	extra := map[int]bool{}
 	for _, i := range []int{
 		standingDroppedRecoveryIndex(list),
@@ -498,27 +500,25 @@ func droppedDecisiveRecoveryIndex(list []CheckRecord) int {
 }
 
 // droppedPassingStorageIndex returns the index of the newest decisive storage
-// check when it passed (all_came_back), sits past maxChecksPerBackup, and is
-// not superseded by a newer decisive recovery check on the same backup. This
-// prevents repeated server could_not_check records on a sealed backup from
-// evicting its passing storage check.
+// check when it passed (all_came_back), sits past maxChecksPerBackup, and
+// fewer than maxChecksPerBackup decisive records are newer than it. This
+// prevents repeated server could_not_check (or unproven) records on a sealed
+// backup from evicting its passing storage check, even when a decisive
+// recovery check also exists on that backup.
 func droppedPassingStorageIndex(list []CheckRecord) int {
+	decisiveBefore := 0
 	for i := range list {
 		rec := &list[i]
-		switch rec.Kind {
-		case CheckKindRecovery:
-			if rec.Outcome != CheckOutcomeCouldNotCheck && !unprovenAgentPass(rec) {
-				return -1
-			}
-		case CheckKindStorage:
-			if rec.Outcome == CheckOutcomeCouldNotCheck {
-				continue
-			}
-			if rec.Outcome == CheckOutcomeAllCameBack && i >= maxChecksPerBackup {
+		if rec.Outcome == CheckOutcomeCouldNotCheck || unprovenAgentPass(rec) {
+			continue
+		}
+		if rec.Kind == CheckKindStorage {
+			if rec.Outcome == CheckOutcomeAllCameBack && i >= maxChecksPerBackup && decisiveBefore < maxChecksPerBackup {
 				return i
 			}
 			return -1
 		}
+		decisiveBefore++
 	}
 	return -1
 }
