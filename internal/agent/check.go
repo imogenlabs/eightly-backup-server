@@ -96,16 +96,12 @@ func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error
 
 	client := newRestoreClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
 
-	prep, err := prepareRestore(client, prepareOptions{
-		Datastore:  cfg.Datastore,
-		BackupType: "host",
-		BackupID:   id,
-		BackupTime: opts.BackupTime,
-		MasterKey:  cfg.MasterKey,
-		KeepLinks:  runtime.GOOS != "windows",
-	})
+	prep, err := prepareAnyRestore(client, cfg, id, opts.BackupTime, runtime.GOOS != "windows", nil)
 	if err != nil {
 		return nil, err
+	}
+	if prep.sealed != nil {
+		return checkSealed(client, restoreCfg, cfg, opts, id, prep, start, log)
 	}
 	ts := prep.timestamp
 

@@ -1,11 +1,14 @@
 // Command ebs-agent is the cross-platform Eight.ly backup agent CLI.
 //
 //	ebs-agent backup  -server HOST -token TOK -datastore DS [-id NAME] [PATH...]
-//	ebs-agent restore -server HOST -token TOK -datastore DS [-id NAME] -dest DIR [-ts TIMESTAMP]
+//	ebs-agent restore -server HOST -token TOK -datastore DS [-id NAME] -dest DIR [-ts TIMESTAMP] [-path PATH]
+//	ebs-agent list    -server HOST -token TOK -datastore DS [-id NAME] [-ts TIMESTAMP] [-json]
 //	ebs-agent check   -server HOST -token TOK -datastore DS [-id NAME] [-time TIMESTAMP] [-scratch DIR] [-keep]
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -37,7 +40,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "ebs-agent %s\n", buildVersion)
 		return 0
 	}
-	if mode != "enroll" && mode != "backup" && mode != "restore" && mode != "check" {
+	if mode != "enroll" && mode != "backup" && mode != "restore" && mode != "list" && mode != "check" {
 		usage(stderr)
 		return 2
 	}
@@ -76,6 +79,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	sealConfig := fs.String("seal-config", "", "sealing settings file (default: seal.json in the agent config folder)")
 	var volumes stringList
 	fs.Var(&volumes, "volume", "docker volume to back up (repeatable)")
+	var restorePaths stringList
+	fs.Var(&restorePaths, "path", "restore: restore only this file or folder from a sealed backup (repeatable)")
 	reordered, err := interspersedArgs(fs, args[1:])
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
@@ -97,7 +102,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if mode != "enroll" && *datastore == "" {
-		fmt.Fprintln(stderr, "error: -datastore is required for backup, restore and check")
+		fmt.Fprintln(stderr, "error: -datastore is required for backup, restore, list and check")
 		return 2
 	}
 	if mode == "enroll" && (*token == "" || *out == "") {
@@ -161,13 +166,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 			}
 			cfg.MasterKey = key
 		}
-		res, err := agent.Restore(cfg, *ts, *dest, logln)
+		res, err := agent.RestoreWithOptions(cfg, agent.RestoreOptions{
+			Timestamp: *ts,
+			Dest:      *dest,
+			Paths:     restorePaths,
+		}, logln)
 		if err != nil {
+			code := exitFailed
+			if errors.Is(err, agent.ErrSealKeyRequired) {
+				code = 2
+			}
 			fmt.Fprintf(stderr, "restore failed: %v\n", err)
 			if *jsonOut {
-				return report(res, err, exitFailed)
+				return report(res, err, code)
 			}
-			return exitFailed
+			return code
 		}
 		code, line := restoreOutcome(res, *dest, *strict)
 		if *jsonOut {
@@ -176,6 +189,40 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintln(stdout, line)
 		return code
+	case "list":
+		if len(fs.Args()) > 0 {
+			fmt.Fprintln(stderr, "error: list takes no positional arguments")
+			return 2
+		}
+		if *keyfile != "" {
+			key, err := readKeyFile(*keyfile)
+			if err != nil {
+				fmt.Fprintf(stderr, "read keyfile: %v\n", err)
+				return exitFailed
+			}
+			cfg.MasterKey = key
+		}
+		entries, err := agent.List(cfg, *ts)
+		if err != nil {
+			fmt.Fprintf(stderr, "list failed: %v\n", err)
+			if errors.Is(err, agent.ErrSealKeyRequired) {
+				return 2
+			}
+			return exitFailed
+		}
+		if *jsonOut {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(entries); err != nil {
+				fmt.Fprintf(stderr, "could not write the list: %v\n", err)
+				return exitFailed
+			}
+			return 0
+		}
+		for _, e := range entries {
+			fmt.Fprintf(stdout, "%s\t%d\n", e.Path, e.Size)
+		}
+		return 0
 	case "check":
 		if len(fs.Args()) > 0 {
 			fmt.Fprintln(stderr, "error: check takes no positional arguments")
@@ -196,6 +243,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}, logln)
 		if err != nil {
 			fmt.Fprintf(stderr, "check failed: %v\n", err)
+			if errors.Is(err, agent.ErrSealKeyRequired) {
+				return 2
+			}
 			return exitFailed
 		}
 		code, line := checkOutcome(res)
@@ -303,6 +353,7 @@ func usage(w io.Writer) {
   ebs-agent enroll  -server HOST -port 8007 [-fingerprint SHA256] -token TOKEN -out /etc/ebs-agent.token
   ebs-agent backup  -server HOST -port 8007 -token TOKEN -datastore main /etc /home --volume myapp_db
   ebs-agent restore -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt -dest /restore
+  ebs-agent list    -server HOST -port 8007 -token TOKEN -datastore main -seal-password-file pw.txt [-ts TIMESTAMP] [-json]
   ebs-agent check   -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt [-time TIMESTAMP] [-scratch DIR] [-keep]
   ebs-agent version
 
