@@ -140,6 +140,7 @@ func checkSealed(client *client, restoreCfg, cfg Config, opts CheckOptions, id s
 	if err != nil {
 		return nil, fmt.Errorf("open scratch folder for verification: %w", err)
 	}
+	defer root.Close()
 
 	failedSet := map[string]bool{}
 	markFailed := func(p string) {
@@ -147,12 +148,25 @@ func checkSealed(client *client, restoreCfg, cfg Config, opts CheckOptions, id s
 	}
 
 	var bytesVerified int64
-	for _, f := range files {
+	for i, f := range files {
 		n, verr := verifySealedRestoredFile(root, f)
 		if verr != nil {
 			markFailed(f.Path)
 			logf("check failed for %s: %v", f.Path, verr)
 			continue
+		}
+		// Hard-link followers are linked to their leader on disk without
+		// reading their own piece ranges; fetch and verify their own pieces
+		// now so missing/corrupt follower-only pieces cannot pass unnoticed.
+		if prep.sealedSrc != nil && !prep.sealedSrc.verifiedFiles[i] && len(opened.ranges[i]) > 0 {
+			if rerr := prep.sealedSrc.verifyFileRanges(i); rerr != nil {
+				if !isSealedDataErr(rerr) {
+					return nil, rerr
+				}
+				markFailed(f.Path)
+				logf("check failed for %s: %v", f.Path, rerr)
+				continue
+			}
 		}
 		bytesVerified += n
 	}
@@ -314,7 +328,7 @@ func sealedAgentCheckSummary(outcome string, filesTotal, failedCount int64) stri
 }
 
 func reportSealedUnlessLeftBehind(c *client, cfg Config, id, ts, manifestSHA256 string, manifestErr error, opened *openedSealedBackup, res *CheckResult) error {
-	if res.CleanupErr != nil && res.Outcome == DryRunAllCameBack {
+	if res.CleanupErr != nil && res.Outcome != DryRunFailed {
 		return errors.New("not sent, because the scratch folder could not be removed")
 	}
 	if manifestErr != nil {

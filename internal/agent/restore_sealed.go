@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"net/http"
 	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
@@ -176,6 +178,17 @@ func prepareAnyRestore(c *client, cfg Config, id, timestamp string, keepLinks bo
 // seal.blob, opens and decodes the sealed archive, checks every piece id
 // against seal\pieces.didx, and computes fileRanges.
 func openSealedBackup(c *client, cfg Config, typ, id, ts string, manifest *chunkfmt.Manifest) (*openedSealedBackup, error) {
+	if manifest == nil {
+		return nil, errors.New("refusing to restore: missing backup manifest")
+	}
+	parsedTS, err := time.Parse(time.RFC3339, ts)
+	if err != nil {
+		return nil, fmt.Errorf("refusing to restore: invalid backup timestamp %q: %w", ts, err)
+	}
+	if manifest.BackupType != typ || manifest.BackupID != id || !manifest.BackupTime.Equal(parsedTS) {
+		return nil, fmt.Errorf("refusing to restore: manifest identity (%s/%s @ %s) does not match requested backup (%s/%s @ %s)",
+			manifest.BackupType, manifest.BackupID, manifest.BackupTime.UTC().Format(time.RFC3339), typ, id, parsedTS.UTC().Format(time.RFC3339))
+	}
 	if len(cfg.MasterKey) > 0 {
 		if len(cfg.MasterKey) != 32 {
 			return nil, fmt.Errorf("invalid master key: expected 32 bytes, got %d", len(cfg.MasterKey))
@@ -483,6 +496,19 @@ func newSealedPieceCache(c *client, datastore string, key chunkfmt.SealKey, capa
 	return &sealedPieceCache{c: c, datastore: datastore, key: key, cap: capacity}
 }
 
+// sealedDataError marks a genuine backup/data integrity error (missing 404
+// piece, bad ciphertext/size/hash/range) as distinct from transient transport
+// or 5xx server failures.
+type sealedDataError struct{ err error }
+
+func (e sealedDataError) Error() string { return e.err.Error() }
+func (e sealedDataError) Unwrap() error { return e.err }
+
+func isSealedDataErr(err error) bool {
+	var de sealedDataError
+	return errors.As(err, &de)
+}
+
 func (pc *sealedPieceCache) get(pieceID string, expectedSize int64) ([]byte, error) {
 	for i, e := range pc.entries {
 		if e.id == pieceID {
@@ -491,21 +517,25 @@ func (pc *sealedPieceCache) get(pieceID string, expectedSize int64) ([]byte, err
 				pc.entries[0] = e
 			}
 			if int64(len(e.data)) != expectedSize {
-				return nil, fmt.Errorf("piece %s opened to %d bytes, archive records %d", pieceID[:12], len(e.data), expectedSize)
+				return nil, sealedDataError{fmt.Errorf("piece %s opened to %d bytes, archive records %d", pieceID[:12], len(e.data), expectedSize)}
 			}
 			return e.data, nil
 		}
 	}
 	sealed, err := pc.c.GetChunkCapped(pc.datastore, pieceID, maxSealedPieceDownload)
 	if err != nil {
+		var statusErr *httpStatusError
+		if (errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound) || errors.Is(err, errResponseTooLarge) {
+			return nil, sealedDataError{err}
+		}
 		return nil, err
 	}
 	plain, err := chunkfmt.OpenPiece(pc.key, pieceID, sealed)
 	if err != nil {
-		return nil, err
+		return nil, sealedDataError{err}
 	}
 	if int64(len(plain)) != expectedSize {
-		return nil, fmt.Errorf("piece %s opened to %d bytes, archive records %d", pieceID[:12], len(plain), expectedSize)
+		return nil, sealedDataError{fmt.Errorf("piece %s opened to %d bytes, archive records %d", pieceID[:12], len(plain), expectedSize)}
 	}
 	if len(pc.entries) >= pc.cap {
 		pc.entries = pc.entries[:pc.cap-1]
@@ -514,31 +544,19 @@ func (pc *sealedPieceCache) get(pieceID string, expectedSize int64) ([]byte, err
 	return plain, nil
 }
 
-// sealedRangeOp describes one slice of one piece fed to writeChunks via a
-// synthetic DynamicEntry digest key.
-type sealedRangeOp struct {
-	fileIdx        int
-	rangeIdx       int
-	totalRanges    int
-	pieceID        string
-	pieceSize      int64
-	from, to       int64
-	expectedSHA256 string
-}
-
 // sealedRestoreSource bridges a sealed archive into restore.go's existing
-// writeChunks(w, entries, fetch) pipeline using one synthetic DynamicEntry per
-// pieceRange.
+// writeChunks(w, entries, fetch) pipeline using synthetic DynamicEntry digests
+// decoded lazily from (fileIdx, rangeIdx).
 type sealedRestoreSource struct {
-	cache       *sealedPieceCache
-	archive     *sealedArchive
-	fileIndex   map[string]int
-	fileEntries map[string][]chunkfmt.DynamicEntry
-	ops         map[string]sealedRangeOp
-	plan        *restorePlan
-	activeHash  map[int]hash.Hash
-	nextRange   map[int]int
-	backupErr   error
+	cache         *sealedPieceCache
+	archive       *sealedArchive
+	ranges        [][]pieceRange
+	fileIndex     map[string]int
+	plan          *restorePlan
+	activeHash    map[int]hash.Hash
+	nextRange     map[int]int
+	verifiedFiles map[int]bool
+	backupErr     error
 }
 
 func (s *sealedRestoreSource) recordBackupErr(err error) error {
@@ -550,41 +568,57 @@ func (s *sealedRestoreSource) recordBackupErr(err error) error {
 
 func newSealedRestoreSource(c *client, datastore string, opened *openedSealedBackup, plan *restorePlan) *sealedRestoreSource {
 	s := &sealedRestoreSource{
-		cache:       newSealedPieceCache(c, datastore, opened.key, sealedPieceCacheCap),
-		archive:     opened.archive,
-		fileIndex:   make(map[string]int, len(opened.archive.Files)),
-		fileEntries: make(map[string][]chunkfmt.DynamicEntry, len(opened.archive.Files)),
-		ops:         make(map[string]sealedRangeOp),
-		plan:        plan,
-		activeHash:  make(map[int]hash.Hash),
-		nextRange:   make(map[int]int),
+		cache:         newSealedPieceCache(c, datastore, opened.key, sealedPieceCacheCap),
+		archive:       opened.archive,
+		ranges:        opened.ranges,
+		fileIndex:     make(map[string]int, len(opened.archive.Files)),
+		plan:          plan,
+		activeHash:    make(map[int]hash.Hash),
+		nextRange:     make(map[int]int),
+		verifiedFiles: make(map[int]bool),
 	}
 	for i, f := range opened.archive.Files {
 		s.fileIndex[f.Path] = i
-		ranges := opened.ranges[i]
-		entries := make([]chunkfmt.DynamicEntry, len(ranges))
-		var off uint64
-		for rIdx, r := range ranges {
-			p := opened.archive.Pieces[r.Piece]
-			var dig [32]byte
-			binary.BigEndian.PutUint64(dig[0:8], uint64(i))
-			binary.BigEndian.PutUint64(dig[8:16], uint64(rIdx))
-			off += uint64(r.To - r.From)
-			entries[rIdx] = chunkfmt.DynamicEntry{EndOffset: off, Digest: dig}
-			s.ops[hex.EncodeToString(dig[:])] = sealedRangeOp{
-				fileIdx:        i,
-				rangeIdx:       rIdx,
-				totalRanges:    len(ranges),
-				pieceID:        p.ID,
-				pieceSize:      p.Size,
-				from:           r.From,
-				to:             r.To,
-				expectedSHA256: f.SHA256,
-			}
-		}
-		s.fileEntries[f.Path] = entries
 	}
 	return s
+}
+
+func (s *sealedRestoreSource) entriesForFile(idx int) []chunkfmt.DynamicEntry {
+	ranges := s.ranges[idx]
+	entries := make([]chunkfmt.DynamicEntry, len(ranges))
+	var off uint64
+	for rIdx, r := range ranges {
+		var dig [32]byte
+		binary.BigEndian.PutUint64(dig[0:8], uint64(idx))
+		binary.BigEndian.PutUint64(dig[8:16], uint64(rIdx))
+		off += uint64(r.To - r.From)
+		entries[rIdx] = chunkfmt.DynamicEntry{EndOffset: off, Digest: dig}
+	}
+	return entries
+}
+
+func (s *sealedRestoreSource) decodeRangeDigest(dig string) (fileIdx, rangeIdx int, err error) {
+	if len(dig) != 64 {
+		return 0, 0, fmt.Errorf("unknown sealed piece slice %s", dig)
+	}
+	raw, err := hex.DecodeString(dig)
+	if err != nil || len(raw) != 32 {
+		return 0, 0, fmt.Errorf("unknown sealed piece slice %s", dig)
+	}
+	for _, b := range raw[16:] {
+		if b != 0 {
+			return 0, 0, fmt.Errorf("unknown sealed piece slice %s", dig)
+		}
+	}
+	fi := binary.BigEndian.Uint64(raw[0:8])
+	ri := binary.BigEndian.Uint64(raw[8:16])
+	if fi >= uint64(len(s.archive.Files)) || fi >= uint64(len(s.ranges)) {
+		return 0, 0, fmt.Errorf("unknown sealed piece slice %s", dig)
+	}
+	if ri >= uint64(len(s.ranges[fi])) {
+		return 0, 0, fmt.Errorf("unknown sealed piece slice %s", dig)
+	}
+	return int(fi), int(ri), nil
 }
 
 func (s *sealedRestoreSource) getIndex(f restoreFile) ([]chunkfmt.DynamicEntry, error) {
@@ -604,48 +638,82 @@ func (s *sealedRestoreSource) getIndex(f restoreFile) ([]chunkfmt.DynamicEntry, 
 			if leadIdx, ok := s.fileIndex[lead]; ok {
 				lf := s.archive.Files[leadIdx]
 				if lf.Size == sf.Size && lf.SHA256 == sf.SHA256 {
-					return s.fileEntries[lead], nil
+					return s.entriesForFile(leadIdx), nil
 				}
 			}
 		}
 	}
-	return s.fileEntries[f.rel], nil
+	return s.entriesForFile(idx), nil
 }
 
 func (s *sealedRestoreSource) fetch(dig string) ([]byte, error) {
-	op, ok := s.ops[dig]
-	if !ok {
-		return nil, s.recordBackupErr(fmt.Errorf("unknown sealed piece slice %s", dig))
-	}
-	plain, err := s.cache.get(op.pieceID, op.pieceSize)
+	fileIdx, rangeIdx, err := s.decodeRangeDigest(dig)
 	if err != nil {
 		return nil, s.recordBackupErr(err)
 	}
-	if op.from < 0 || op.to < op.from || op.to > int64(len(plain)) {
-		return nil, s.recordBackupErr(fmt.Errorf("sealed piece range [%d:%d] out of bounds for length %d", op.from, op.to, len(plain)))
-	}
-	chunk := plain[op.from:op.to]
+	ranges := s.ranges[fileIdx]
+	r := ranges[rangeIdx]
+	p := s.archive.Pieces[r.Piece]
+	f := s.archive.Files[fileIdx]
 
-	if op.rangeIdx == 0 {
-		s.activeHash[op.fileIdx] = sha256.New()
-		s.nextRange[op.fileIdx] = 0
+	plain, err := s.cache.get(p.ID, p.Size)
+	if err != nil {
+		if isSealedDataErr(err) {
+			return nil, s.recordBackupErr(err)
+		}
+		return nil, err
 	}
-	h := s.activeHash[op.fileIdx]
-	if h == nil || s.nextRange[op.fileIdx] != op.rangeIdx {
+	if r.From < 0 || r.To < r.From || r.To > int64(len(plain)) {
+		return nil, s.recordBackupErr(fmt.Errorf("sealed piece range [%d:%d] out of bounds for length %d", r.From, r.To, len(plain)))
+	}
+	chunk := plain[r.From:r.To]
+
+	if rangeIdx == 0 {
+		s.activeHash[fileIdx] = sha256.New()
+		s.nextRange[fileIdx] = 0
+	}
+	h := s.activeHash[fileIdx]
+	if h == nil || s.nextRange[fileIdx] != rangeIdx {
 		return nil, s.recordBackupErr(errors.New("out-of-order sealed piece range read"))
 	}
 	h.Write(chunk)
-	s.nextRange[op.fileIdx]++
+	s.nextRange[fileIdx]++
 
-	if op.rangeIdx == op.totalRanges-1 {
+	if rangeIdx == len(ranges)-1 {
 		got := hex.EncodeToString(h.Sum(nil))
-		delete(s.activeHash, op.fileIdx)
-		delete(s.nextRange, op.fileIdx)
-		if got != op.expectedSHA256 {
+		delete(s.activeHash, fileIdx)
+		delete(s.nextRange, fileIdx)
+		if got != f.SHA256 {
 			return nil, s.recordBackupErr(errors.New("restored file contents do not match archive SHA-256"))
 		}
+		s.verifiedFiles[fileIdx] = true
 	}
 	return chunk, nil
+}
+
+// verifyFileRanges fetches and authenticates all pieces backing archive file
+// fileIdx directly, used by checkSealed for hard-link followers whose own
+// ranges were skipped when linking to their leader.
+func (s *sealedRestoreSource) verifyFileRanges(fileIdx int) error {
+	f := s.archive.Files[fileIdx]
+	ranges := s.ranges[fileIdx]
+	h := sha256.New()
+	for _, r := range ranges {
+		p := s.archive.Pieces[r.Piece]
+		plain, err := s.cache.get(p.ID, p.Size)
+		if err != nil {
+			return err
+		}
+		if r.From < 0 || r.To < r.From || r.To > int64(len(plain)) {
+			return sealedDataError{fmt.Errorf("sealed piece range [%d:%d] out of bounds for length %d", r.From, r.To, len(plain))}
+		}
+		h.Write(plain[r.From:r.To])
+	}
+	if hex.EncodeToString(h.Sum(nil)) != f.SHA256 {
+		return sealedDataError{errors.New("sealed file contents do not match archive SHA-256")}
+	}
+	s.verifiedFiles[fileIdx] = true
+	return nil
 }
 
 // sortedSealedFiles returns archive files sorted by path for deterministic output.
