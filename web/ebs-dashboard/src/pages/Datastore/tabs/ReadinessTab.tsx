@@ -144,7 +144,6 @@ export default function ReadinessTab({ name }: { name: string }) {
           {report.machines.map((machine) => (
             <ReadinessMachineRow
               key={`${machine.backup_type}/${machine.backup_id}`}
-              datastoreName={name}
               machine={machine}
             />
           ))}

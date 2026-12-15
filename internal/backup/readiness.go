@@ -109,9 +109,18 @@ type readinessGroup struct {
 
 // Readiness computes the datastore-wide readiness answer and per-machine rows
 // from the finished backups on disk and their recorded storage and recovery
-// checks. Freshness is always evaluated against received_at and now, never
-// against an agent's claimed_at.
+// checks using the default ReadinessWindow. Freshness is always evaluated
+// against received_at and now, never against an agent's claimed_at.
 func Readiness(storeRoot string, now time.Time) (*ReadinessReport, error) {
+	return ReadinessWithin(storeRoot, now, ReadinessWindow)
+}
+
+// ReadinessWithin computes the datastore-wide readiness answer and per-machine
+// rows using window as the maximum age of a passing recovery check.
+func ReadinessWithin(storeRoot string, now time.Time, window time.Duration) (*ReadinessReport, error) {
+	if window <= 0 {
+		window = ReadinessWindow
+	}
 	groups, err := scanReadinessGroups(storeRoot)
 	if err != nil {
 		return nil, err
@@ -141,7 +150,7 @@ func Readiness(storeRoot string, now time.Time) (*ReadinessReport, error) {
 	machines := make([]MachineReadiness, 0, len(groups))
 	for _, g := range groups {
 		gKey := g.backupType + "/" + g.backupID
-		m := evaluateMachineReadiness(g, groupRecords[gKey], snapStorageRecords, now)
+		m := evaluateMachineReadiness(g, groupRecords[gKey], snapStorageRecords, now, window)
 		machines = append(machines, m)
 	}
 
@@ -149,8 +158,16 @@ func Readiness(storeRoot string, now time.Time) (*ReadinessReport, error) {
 		RecoveryKeyConfirmedAt: confirmedAt,
 		Machines:               machines,
 	}
-	report.Answer, report.Line, report.SampleCheckedCount = buildReadinessAnswer(machines)
+	report.Answer, report.Line, report.SampleCheckedCount = buildReadinessAnswer(machines, readinessWindowDays(window))
 	return report, nil
+}
+
+func readinessWindowDays(window time.Duration) int {
+	days := int(window / (24 * time.Hour))
+	if days < 1 {
+		days = 1
+	}
+	return days
 }
 
 func scanReadinessGroups(storeRoot string) ([]readinessGroup, error) {
@@ -271,6 +288,7 @@ func evaluateMachineReadiness(
 	records []CheckRecord,
 	snapStorage map[string][]CheckRecord,
 	now time.Time,
+	window time.Duration,
 ) MachineReadiness {
 	newest := g.snapshots[0]
 	sealed := newest.pathFormat == pathFormatSealed
@@ -287,6 +305,7 @@ func evaluateMachineReadiness(
 	var decisiveRecovery *CheckRecord
 	var newestServerRecovery *CheckRecord
 	var newestUnproven *CheckRecord // newest keyless agent pass
+	snapDecisiveRecovery := make(map[string][]*CheckRecord)
 
 	// records are already sorted newest-first by ReceivedAt.
 	for i := range records {
@@ -312,8 +331,11 @@ func evaluateMachineReadiness(
 				if newestUnproven == nil {
 					newestUnproven = rec
 				}
-			} else if decisiveRecovery == nil && rec.Outcome != CheckOutcomeCouldNotCheck {
-				decisiveRecovery = rec
+			} else if rec.Outcome != CheckOutcomeCouldNotCheck {
+				if decisiveRecovery == nil {
+					decisiveRecovery = rec
+				}
+				snapDecisiveRecovery[rec.BackupTime] = append(snapDecisiveRecovery[rec.BackupTime], rec)
 			}
 			if newestServerRecovery == nil && rec.Reporter == "server" && rec.BytesChecked > 0 && rec.DurationMS > 0 {
 				newestServerRecovery = rec
@@ -370,7 +392,7 @@ func evaluateMachineReadiness(
 		}
 	}
 
-	evaluateMachineState(&row, g, snapTimeByName, snapStorage, newestStorage, newestRecovery, decisiveStorage, decisiveRecovery, newestUnproven, now)
+	evaluateMachineState(&row, g, snapTimeByName, snapStorage, snapDecisiveRecovery, newestStorage, newestRecovery, decisiveStorage, decisiveRecovery, newestUnproven, now, window)
 	return row
 }
 
@@ -394,11 +416,14 @@ func evaluateMachineState(
 	g readinessGroup,
 	snapTimeByName map[string]time.Time,
 	snapStorage map[string][]CheckRecord,
+	snapDecisiveRecovery map[string][]*CheckRecord,
 	newestStorage, newestRecovery, decisiveStorage, decisiveRecovery, newestUnproven *CheckRecord,
 	now time.Time,
+	window time.Duration,
 ) {
 	id := g.backupID
 	gKey := g.backupType + "/" + g.backupID
+	windowDays := readinessWindowDays(window)
 
 	// 0. A backup whose index.json no longer parses cannot be restored: if it
 	//    is the newest, the one the recovery check ran on, or newer than that
@@ -441,7 +466,7 @@ func evaluateMachineState(
 			row.Reason = fmt.Sprintf("%s: the last storage check failed", id)
 			return
 		}
-		if row.Sealed && newestRecovery == nil {
+		if row.Sealed && newestUnproven == nil {
 			row.State = MachineStateStorageOnly
 			if decisiveStorage != nil && decisiveStorage.Outcome == CheckOutcomeAllCameBack {
 				row.Reason = fmt.Sprintf("%s: storage checked; recovery not yet checked", id)
@@ -453,9 +478,9 @@ func evaluateMachineState(
 		if newestUnproven != nil {
 			// Only keyless agent passes: they say how recent the last check
 			// was, but cannot make the machine ready.
-			if now.Sub(newestUnproven.ReceivedAt) > ReadinessWindow {
+			if now.Sub(newestUnproven.ReceivedAt) > window {
 				row.State = MachineStateStale
-				row.Reason = fmt.Sprintf("%s: no test restore in the last 7 days", id)
+				row.Reason = fmt.Sprintf("%s: no test restore in the last %d days", id, windowDays)
 				return
 			}
 			row.State = MachineStateUnchecked
@@ -473,13 +498,52 @@ func evaluateMachineState(
 			return
 		}
 		row.State = MachineStateUnchecked
-		row.Reason = fmt.Sprintf("%s: no test restore in the last 7 days", id)
+		row.Reason = fmt.Sprintf("%s: no test restore in the last %d days", id, windowDays)
+		return
+	}
+
+	recBackupAt, ok := snapTimeByName[decisiveRecovery.BackupTime]
+	if !ok {
+		recBackupAt, _ = time.Parse(time.RFC3339, decisiveRecovery.BackupTime)
+	}
+
+	// 2b. An older passing recovery check must not hide a newer backup with a
+	//     standing failure or left-off, and a sample pass on a backup does not
+	//     clear an earlier failure or left-off on that same backup. A standing
+	//     failure on a backup does not block when a newer backup has a decisive
+	//     pass (full or sample, never a keyless agent pass) and no standing
+	//     failure of its own.
+	var newestCleanPassAt time.Time
+	hasCleanPass := false
+	for _, snap := range g.snapshots {
+		if snap.at.Before(recBackupAt) {
+			continue
+		}
+		recs := snapDecisiveRecovery[snap.backupTime]
+		rec := standingRecoveryFailure(recs)
+		if rec == nil {
+			if hasDecisiveRecoveryPass(recs) && (!hasCleanPass || snap.at.After(newestCleanPassAt)) {
+				newestCleanPassAt = snap.at
+				hasCleanPass = true
+			}
+			continue
+		}
+		if hasCleanPass && newestCleanPassAt.After(snap.at) {
+			continue
+		}
+		row.Green = false
+		row.State = MachineStateFailed
+		if rec.Outcome == CheckOutcomeLeftOff {
+			row.Reason = fmt.Sprintf("%s: the test restore of backup %s left files off", id, snap.backupTime)
+		} else {
+			row.Reason = fmt.Sprintf("%s: the test restore of backup %s failed", id, snap.backupTime)
+		}
 		return
 	}
 
 	// 3. We have a decisive passing recovery check. Verify freshness by received_at
 	//    (never claimed_at).
-	if now.Sub(decisiveRecovery.ReceivedAt) > ReadinessWindow {
+	if now.Sub(decisiveRecovery.ReceivedAt) > window {
 		row.Green = false
 		if decisiveStorage != nil && decisiveStorage.Outcome != CheckOutcomeAllCameBack {
 			row.State = MachineStateFailed
@@ -487,16 +551,12 @@ func evaluateMachineState(
 			return
 		}
 		row.State = MachineStateStale
-		row.Reason = fmt.Sprintf("%s: no test restore in the last 7 days", id)
+		row.Reason = fmt.Sprintf("%s: no test restore in the last %d days", id, windowDays)
 		return
 	}
 
 	// 4. Every backup made after the backup that recovery check ran against must
 	//    have a decisive passing storage check.
-	recBackupAt, ok := snapTimeByName[decisiveRecovery.BackupTime]
-	if !ok {
-		recBackupAt, _ = time.Parse(time.RFC3339, decisiveRecovery.BackupTime)
-	}
 
 	// A failed storage check of the recovery-checked backup itself means that
 	// backup is damaged.
@@ -552,6 +612,36 @@ func evaluateMachineState(
 	row.State = MachineStateReady
 }
 
+// standingRecoveryFailure walks a backup's decisive recovery records
+// newest-first and returns the newest failure or left-off that has not been
+// cleared by a later full pass (Sample == false) of that same backup.
+// A sample pass only reads part of the backup, so it never clears an earlier
+// failure on the same backup.
+func standingRecoveryFailure(recs []*CheckRecord) *CheckRecord {
+	for _, rec := range recs {
+		if rec.Outcome == CheckOutcomeAllCameBack {
+			if !rec.Sample {
+				return nil
+			}
+			continue
+		}
+		return rec
+	}
+	return nil
+}
+
+// hasDecisiveRecoveryPass reports whether a backup's decisive recovery records
+// include at least one passing check (full or sample; keyless agent passes and
+// could_not_check are excluded before calling).
+func hasDecisiveRecoveryPass(recs []*CheckRecord) bool {
+	for _, rec := range recs {
+		if rec.Outcome == CheckOutcomeAllCameBack {
+			return true
+		}
+	}
+	return false
+}
+
 // unprovenAgentPass reports an agent's passing recovery check made with no key.
 // Without a key the agent could not check the backup's signed record, so a
 // changed record could have passed. It counts for how recent the last check
@@ -560,7 +650,7 @@ func unprovenAgentPass(rec *CheckRecord) bool {
 	return rec.Reporter != "server" && rec.KeyUsed == "" && rec.Outcome == CheckOutcomeAllCameBack
 }
 
-func buildReadinessAnswer(machines []MachineReadiness) (ReadinessAnswer, string, int) {
+func buildReadinessAnswer(machines []MachineReadiness, windowDays int) (ReadinessAnswer, string, int) {
 	if len(machines) == 0 {
 		return ReadinessAnswerNo, "No backups in this datastore yet", 0
 	}
@@ -590,6 +680,9 @@ func buildReadinessAnswer(machines []MachineReadiness) (ReadinessAnswer, string,
 	}
 
 	line := "Yes: every machine's backups came back in a test this week"
+	if windowDays != 7 {
+		line = fmt.Sprintf("Yes: every machine's backups came back in a test in the last %d days", windowDays)
+	}
 	if sampleCount > 0 {
 		line = fmt.Sprintf("%s (%d checked by sample)", line, sampleCount)
 	}
