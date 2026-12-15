@@ -105,3 +105,60 @@ func TestReader_SealedBackupServesTransportFilesAndRefusesInnerFiles(t *testing.
 		}
 	}
 }
+
+func makeUnsealedReaderSnapshot(t *testing.T, dir, ts string, manifestEntries int) {
+	t.Helper()
+	snapDir := filepath.Join(dir, "host", "plain", ts)
+	if err := os.MkdirAll(snapDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapDir, "data.didx"), []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files := make([]chunkfmt.ManifestFile, 0, manifestEntries)
+	for i := 0; i < manifestEntries; i++ {
+		files = append(files, chunkfmt.ManifestFile{
+			Filename: "file-" + strings.Repeat("a", 20) + "-" + time.Duration(i).String() + ".didx",
+			Size:     1234,
+			CSum:     strings.Repeat("0", 64),
+		})
+	}
+	m := &chunkfmt.Manifest{
+		BackupType: "host",
+		BackupID:   "plain",
+		BackupTime: time.Unix(1700000000, 0).UTC(),
+		Files:      files,
+	}
+	if err := chunkfmt.WriteManifest(snapDir, m); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReader_UnsealedDownloadDoesNotDecodeManifest(t *testing.T) {
+	mux, dir := setup(t)
+	makeUnsealedReaderSnapshot(t, dir, "2026-12-06T10:00:00Z", 1)
+	makeUnsealedReaderSnapshot(t, dir, "2026-12-06T11:00:00Z", 2000)
+
+	smallURL := "/api/reader/mystore/host/plain/2026-12-06T10:00:00Z/data.didx"
+	largeURL := "/api/reader/mystore/host/plain/2026-12-06T11:00:00Z/data.didx"
+
+	download := func(u string) {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, u, nil))
+		if w.Code != http.StatusOK || w.Body.String() != "payload" {
+			t.Fatalf("GET %s: status=%d body=%q", u, w.Code, w.Body.String())
+		}
+	}
+
+	// Warm up once before measuring.
+	download(smallURL)
+	download(largeURL)
+
+	smallAllocs := testing.AllocsPerRun(5, func() { download(smallURL) })
+	largeAllocs := testing.AllocsPerRun(5, func() { download(largeURL) })
+
+	if diff := largeAllocs - smallAllocs; diff > 200 {
+		t.Fatalf("unsealed download allocations grew with manifest size (small=%.0f, large=%.0f, diff=%.0f): handleDownloadFile appears to decode index.json per file",
+			smallAllocs, largeAllocs, diff)
+	}
+}
