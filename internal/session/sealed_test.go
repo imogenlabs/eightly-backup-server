@@ -2,6 +2,7 @@ package session
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -41,7 +42,7 @@ func TestSealedNameValidation(t *testing.T) {
 		"seal-archive-0001.BLOB",
 		"../seal.blob",
 		"sub/seal.blob",
-		"__sealed|.didx",
+		chunkfmt.SealIndexFile,
 	}
 	for _, name := range invalidBlobs {
 		if ValidSealedBlobName(name) {
@@ -49,8 +50,8 @@ func TestSealedNameValidation(t *testing.T) {
 		}
 	}
 
-	if !ValidSealedIndexName("__sealed|.didx") {
-		t.Errorf("ValidSealedIndexName(__sealed|.didx) = false, want true")
+	if !ValidSealedIndexName(chunkfmt.SealIndexFile) {
+		t.Errorf("ValidSealedIndexName(%s) = false, want true", chunkfmt.SealIndexFile)
 	}
 	for _, name := range []string{"", "a.didx", "__sealed.didx", "__sealed|.DIDX", "__sealed|.fidx", "etc__passwd.didx"} {
 		if ValidSealedIndexName(name) {
@@ -70,7 +71,7 @@ func TestSession_FinishSealed_ValidatesRequiredFilesAndSequence(t *testing.T) {
 		}
 		s.PathFormat = PathFormatSealed
 
-		writeFile(t, filepath.Join(s.SnapDir, SealedHeaderFile), []byte(`{"format":"ebs-sealed-v1"}`))
+		writeFile(t, filepath.Join(s.SnapDir, SealedHeaderFile), makeValidSealHeaderJSON(t, 1))
 		writeFile(t, filepath.Join(s.SnapDir, "seal-archive-0001.blob"), []byte("archive-1"))
 		writeFile(t, filepath.Join(s.SnapDir, SealedIndexFile), []byte("didx"))
 
@@ -94,7 +95,7 @@ func TestSession_FinishSealed_ValidatesRequiredFilesAndSequence(t *testing.T) {
 		}
 		s.PathFormat = PathFormatSealed
 
-		writeFile(t, filepath.Join(s.SnapDir, SealedHeaderFile), []byte(`{"format":"ebs-sealed-v1"}`))
+		writeFile(t, filepath.Join(s.SnapDir, SealedHeaderFile), makeValidSealHeaderJSON(t, 3))
 		writeFile(t, filepath.Join(s.SnapDir, "seal-archive-0001.blob"), []byte("p1"))
 		writeFile(t, filepath.Join(s.SnapDir, "seal-archive-0002.blob"), []byte("p2"))
 		writeFile(t, filepath.Join(s.SnapDir, "seal-archive-0003.blob"), []byte("p3"))
@@ -210,6 +211,82 @@ func TestSession_FinishSealed_ValidatesRequiredFilesAndSequence(t *testing.T) {
 			}
 		}
 	})
+}
+
+func makeValidSealHeaderJSON(t *testing.T, archiveParts int) []byte {
+	t.Helper()
+	var k chunkfmt.SealKey
+	k[0] = 7
+	salt := bytes.Repeat([]byte{0x11}, 32)
+	archiveSalt := bytes.Repeat([]byte{0x22}, 32)
+	pub, _ := k.CheckKeyPair()
+	hdr := chunkfmt.SealHeader{
+		Format:         "ebs-sealed-v1",
+		KDF:            "pbkdf2-sha256",
+		Iterations:     600_000,
+		Salt:           salt,
+		ArchiveSalt:    archiveSalt,
+		CheckPublicKey: pub,
+		ArchiveParts:   archiveParts,
+	}
+	b, err := json.Marshal(hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestSession_FinishSealed_ValidatesHeaderAndArchiveParts(t *testing.T) {
+	bt := time.Date(2026, 6, 1, 11, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name  string
+		files map[string][]byte
+	}{
+		{
+			name: "invalid seal.blob json",
+			files: map[string][]byte{
+				SealedHeaderFile:         []byte(`{"format":"ebs-sealed-v1"}`),
+				"seal-archive-0001.blob": []byte("p1"),
+				SealedIndexFile:          []byte("didx"),
+			},
+		},
+		{
+			name: "header archive_parts higher than uploaded parts",
+			files: map[string][]byte{
+				SealedHeaderFile:         makeValidSealHeaderJSON(t, 2),
+				"seal-archive-0001.blob": []byte("p1"),
+				SealedIndexFile:          []byte("didx"),
+			},
+		},
+		{
+			name: "header archive_parts lower than uploaded parts",
+			files: map[string][]byte{
+				SealedHeaderFile:         makeValidSealHeaderJSON(t, 1),
+				"seal-archive-0001.blob": []byte("p1"),
+				"seal-archive-0002.blob": []byte("p2"),
+				SealedIndexFile:          []byte("didx"),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sm, _ := testSessionManager(t)
+			s, err := sm.Create("teststore", "host", "vault", bt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.PathFormat = PathFormatSealed
+			for name, data := range tc.files {
+				writeFile(t, filepath.Join(s.SnapDir, name), data)
+			}
+			_, err = sm.Finish(s.ID)
+			if !errors.Is(err, ErrIncompleteSealed) {
+				t.Fatalf("Finish err = %v, want ErrIncompleteSealed", err)
+			}
+		})
+	}
 }
 
 func writeFile(t *testing.T, path string, data []byte) {

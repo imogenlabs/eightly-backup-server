@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	sealedHeaderFile = "seal.blob"
-	sealedIndexFile  = "__sealed|.didx"
+	sealedHeaderFile = chunkfmt.SealHeaderFile
+	sealedIndexFile  = chunkfmt.SealIndexFile
 )
 
 func buildHandMadeSealedSnapshot(t *testing.T, root, backupID, ts string, encryptedStore bool, pieces [][]byte) (snapDir string, digests []string, totalSize int64) {
@@ -82,7 +82,7 @@ func buildHandMadeSealedSnapshot(t *testing.T, root, backupID, ts string, encryp
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.PathFormat = pathFormatSealed
+	m.PathFormat = chunkfmt.PathFormatSealed
 	m.Encrypted = encryptedStore
 	if encryptedStore {
 		if err := chunkfmt.SignManifestStruct(m, mk.HMACKey()); err != nil {

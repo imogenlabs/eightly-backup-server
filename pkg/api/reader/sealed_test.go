@@ -78,9 +78,10 @@ func TestReader_SealedBackupServesTransportFilesAndRefusesInnerFiles(t *testing.
 		t.Fatalf("manifest PathFormat = %d, want %d", env.Data.PathFormat, session.PathFormatSealed)
 	}
 
-	// Sealed transport files (including __sealed|.didx with URL-escaped |) are served
-	// so ebs-agent restore and syncengine pull can fetch them.
-	for _, name := range []string{session.SealedHeaderFile, "seal-archive-0001.blob", session.SealedIndexFile} {
+	// Sealed transport files (including seal\pieces.didx and raw index.json for
+	// recovery-check manifest hashing) are served so ebs-agent and syncengine
+	// can fetch them.
+	for _, name := range []string{session.SealedHeaderFile, "seal-archive-0001.blob", session.SealedIndexFile, "index.json"} {
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, base+"/"+url.PathEscape(name), nil))
 		if w.Code != http.StatusOK {
