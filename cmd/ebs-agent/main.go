@@ -6,6 +6,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -24,6 +25,10 @@ var buildVersion = "dev"
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	return runWithInput(args, os.Stdin, stdout, stderr)
+}
+
+func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		usage(stderr)
 		return 2
@@ -36,6 +41,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stdout, "ebs-agent %s\n", buildVersion)
 		return 0
+	}
+	if mode == "seal-setup" {
+		return runSealSetup(args[1:], stdin, stdout, stderr)
 	}
 	if mode != "enroll" && mode != "backup" && mode != "restore" && mode != "check" {
 		usage(stderr)
@@ -133,6 +141,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		res, err := agent.Backup(cfg, logln)
 		if err != nil {
 			fmt.Fprintf(stderr, "backup failed: %v\n", err)
+			if errors.Is(err, agent.ErrUsage) {
+				return 2
+			}
 			return 1
 		}
 		fmt.Fprintf(stdout, "OK: %d files, %d/%d chunks uploaded, %d bytes (%s @ %s)\n",
@@ -300,10 +311,11 @@ func interspersedArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 
 func usage(w io.Writer) {
 	fmt.Fprintln(w, `usage:
-  ebs-agent enroll  -server HOST -port 8007 [-fingerprint SHA256] -token TOKEN -out /etc/ebs-agent.token
-  ebs-agent backup  -server HOST -port 8007 -token TOKEN -datastore main /etc /home --volume myapp_db
-  ebs-agent restore -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt -dest /restore
-  ebs-agent check   -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt [-time TIMESTAMP] [-scratch DIR] [-keep]
+  ebs-agent enroll     -server HOST -port 8007 [-fingerprint SHA256] -token TOKEN -out /etc/ebs-agent.token
+  ebs-agent seal-setup -recovery-key-out recovery-key.txt [-replace]
+  ebs-agent backup     -server HOST -port 8007 -token TOKEN -datastore main [-seal] /etc /home --volume myapp_db
+  ebs-agent restore    -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt -dest /restore
+  ebs-agent check      -server HOST -port 8007 -token TOKEN -datastore main -keyfile recovery-key.txt [-time TIMESTAMP] [-scratch DIR] [-keep]
   ebs-agent version
 
 The default port is 443. Use -port 8007 when connecting directly to a backup server.
