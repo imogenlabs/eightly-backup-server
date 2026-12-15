@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -645,7 +644,7 @@ func backupStreamIndex(c *client, sessionID string, f io.Reader, rel string, res
 // runHooks executes operator-supplied pre/post backup commands.
 //
 // SECURITY (SA-031 / EBS-102): hook bodies are deliberately run through a shell
-// ("sh -c" / "cmd /C") because their entire purpose is shell-shaped work —
+// ("sh -c" / "cmd /S /C") because their entire purpose is shell-shaped work —
 // app-consistent dumps with pipes and redirects, e.g. `mysqldump db | gzip >
 // /tmp/db.sql`. That convenience is only safe because hook strings are LOCAL to
 // the host running the agent: they come exclusively from the operator's own
@@ -657,17 +656,7 @@ func backupStreamIndex(c *client, sessionID string, f io.Reader, rel string, res
 func runHooks(phase string, hooks []string, logf func(string, ...interface{})) error {
 	for _, h := range hooks {
 		logf("%s-hook: %s", phase, h)
-		var cmd *exec.Cmd
-		// `h` is an admin-configured pre/post backup hook command. Running the
-		// operator's own hook through a shell is the intended feature, so a hook
-		// can be a full command line; the admin already owns the host.
-		if runtime.GOOS == "windows" {
-			// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
-			cmd = exec.Command("cmd", "/C", h)
-		} else {
-			// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
-			cmd = exec.Command("sh", "-c", h)
-		}
+		cmd := hookCommand(h)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("%s-hook %q failed: %v: %s", phase, h, err, strings.TrimSpace(string(out)))
 		}
