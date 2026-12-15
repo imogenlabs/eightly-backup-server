@@ -45,6 +45,66 @@ func hasSealKeySource(cfg Config) bool {
 	return cfg.SealPasswordFile != "" || cfg.SealRecoveryKeyFile != "" || os.Getenv(sealPasswordEnv) != ""
 }
 
+// unsealedBackupWithKeyErr builds the refusal message when a caller supplies
+// one or more sealing key sources for a backup that is not sealed. It names
+// only the sources actually given and tells the owner plainly how to proceed.
+func unsealedBackupWithKeyErr(cfg Config, action string) error {
+	hasEnv := os.Getenv(sealPasswordEnv) != ""
+	hasPwFile := cfg.SealPasswordFile != ""
+	hasRK := cfg.SealRecoveryKeyFile != ""
+
+	var given []string
+	if hasEnv {
+		given = append(given, sealPasswordEnv)
+	}
+	if hasPwFile {
+		given = append(given, "-seal-password-file")
+	}
+	if hasRK {
+		given = append(given, "-seal-recovery-key")
+	}
+
+	what := "a sealing key was given"
+	switch {
+	case (hasEnv || hasPwFile) && !hasRK:
+		what = "a sealing password was given"
+	case hasRK && !hasEnv && !hasPwFile:
+		what = "a sealing recovery key was given"
+	}
+
+	var flags []string
+	if hasPwFile {
+		flags = append(flags, "-seal-password-file")
+	}
+	if hasRK {
+		flags = append(flags, "-seal-recovery-key")
+	}
+
+	var undo string
+	switch {
+	case hasEnv && len(flags) > 0:
+		undo = fmt.Sprintf("unset %s and leave out %s", sealPasswordEnv, strings.Join(flags, " and "))
+	case hasEnv:
+		undo = fmt.Sprintf("unset %s", sealPasswordEnv)
+	case len(flags) > 0:
+		undo = fmt.Sprintf("leave out %s", strings.Join(flags, " and "))
+	}
+
+	if action == "list" {
+		if undo == "" {
+			return errors.New("this backup is not sealed; use the dashboard's file list")
+		}
+		return fmt.Errorf("this backup is not sealed, and %s (%s); a sealing key only opens sealed backups. Use the dashboard's file list to browse it, or %s to restore it.",
+			what, strings.Join(given, ", "), undo)
+	}
+	if undo == "" {
+		return fmt.Errorf("this backup is not sealed; a sealing key only opens sealed backups")
+	}
+	capUndo := strings.ToUpper(undo[:1]) + undo[1:]
+	return fmt.Errorf("this backup is not sealed, and %s (%s); a sealing key only opens sealed backups. %s to %s it.",
+		what, strings.Join(given, ", "), capUndo, action)
+}
+
 // sealKeyFor obtains the sealing key for a backup whose seal.blob parsed to hdr.
 // A recovery key file wins over password sources; otherwise the password is
 // derived with the header's salt and iterations.

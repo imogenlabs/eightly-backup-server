@@ -96,7 +96,7 @@ func Check(cfg Config, opts CheckOptions, log func(string)) (*CheckResult, error
 
 	client := newRestoreClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
 
-	prep, err := prepareAnyRestore(client, cfg, id, opts.BackupTime, runtime.GOOS != "windows", nil)
+	prep, err := prepareAnyRestore(client, cfg, id, opts.BackupTime, runtime.GOOS != "windows", nil, "check")
 	if err != nil {
 		return nil, err
 	}
