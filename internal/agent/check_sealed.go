@@ -95,6 +95,10 @@ func checkSealed(client *client, restoreCfg, cfg Config, opts CheckOptions, id s
 
 	restoreRes, rerr := restorePrepared(restoreCfg, client, id, prep, scratchDir, log)
 	if rerr != nil {
+		if prep.sealedSrc == nil || prep.sealedSrc.backupErr == nil {
+			logf("sealed check could not use scratch folder: %v", rerr)
+			return nil, rerr
+		}
 		logf("sealed check restore failed: %v", rerr)
 		var checkedFiles, bytesWritten, leftOff int64
 		if restoreRes != nil {

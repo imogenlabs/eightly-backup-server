@@ -165,6 +165,7 @@ func prepareAnyRestore(c *client, cfg Config, id, timestamp string, keepLinks bo
 		plan:         plan,
 		metaProblems: matchMetaAndFiles(files, meta),
 		sealed:       opened,
+		sealedSrc:    src,
 		fetch:        src.fetch,
 		getIndex:     src.getIndex,
 	}, nil
@@ -505,6 +506,14 @@ type sealedRestoreSource struct {
 	plan        *restorePlan
 	activeHash  map[int]hash.Hash
 	nextRange   map[int]int
+	backupErr   error
+}
+
+func (s *sealedRestoreSource) recordBackupErr(err error) error {
+	if err != nil && s.backupErr == nil {
+		s.backupErr = err
+	}
+	return err
 }
 
 func newSealedRestoreSource(c *client, datastore string, opened *openedSealedBackup, plan *restorePlan) *sealedRestoreSource {
@@ -549,11 +558,11 @@ func newSealedRestoreSource(c *client, datastore string, opened *openedSealedBac
 func (s *sealedRestoreSource) getIndex(f restoreFile) ([]chunkfmt.DynamicEntry, error) {
 	idx, ok := s.fileIndex[f.rel]
 	if !ok {
-		return nil, fmt.Errorf("file %q not found in sealed archive", f.rel)
+		return nil, s.recordBackupErr(fmt.Errorf("file %q not found in sealed archive", f.rel))
 	}
 	sf := s.archive.Files[idx]
 	if sf.Size == 0 && sf.SHA256 != emptyFileSHA256 {
-		return nil, fmt.Errorf("%s: empty file SHA-256 mismatch", f.rel)
+		return nil, s.recordBackupErr(fmt.Errorf("%s: empty file SHA-256 mismatch", f.rel))
 	}
 	// If f is a hard-link follower whose recorded size and SHA-256 match its
 	// leader, return the leader's synthetic entries so restoreFollower's
@@ -574,14 +583,14 @@ func (s *sealedRestoreSource) getIndex(f restoreFile) ([]chunkfmt.DynamicEntry, 
 func (s *sealedRestoreSource) fetch(dig string) ([]byte, error) {
 	op, ok := s.ops[dig]
 	if !ok {
-		return nil, fmt.Errorf("unknown sealed piece slice %s", dig)
+		return nil, s.recordBackupErr(fmt.Errorf("unknown sealed piece slice %s", dig))
 	}
 	plain, err := s.cache.get(op.pieceID, op.pieceSize)
 	if err != nil {
-		return nil, err
+		return nil, s.recordBackupErr(err)
 	}
 	if op.from < 0 || op.to < op.from || op.to > int64(len(plain)) {
-		return nil, fmt.Errorf("sealed piece range [%d:%d] out of bounds for length %d", op.from, op.to, len(plain))
+		return nil, s.recordBackupErr(fmt.Errorf("sealed piece range [%d:%d] out of bounds for length %d", op.from, op.to, len(plain)))
 	}
 	chunk := plain[op.from:op.to]
 
@@ -591,7 +600,7 @@ func (s *sealedRestoreSource) fetch(dig string) ([]byte, error) {
 	}
 	h := s.activeHash[op.fileIdx]
 	if h == nil || s.nextRange[op.fileIdx] != op.rangeIdx {
-		return nil, errors.New("out-of-order sealed piece range read")
+		return nil, s.recordBackupErr(errors.New("out-of-order sealed piece range read"))
 	}
 	h.Write(chunk)
 	s.nextRange[op.fileIdx]++
@@ -601,7 +610,7 @@ func (s *sealedRestoreSource) fetch(dig string) ([]byte, error) {
 		delete(s.activeHash, op.fileIdx)
 		delete(s.nextRange, op.fileIdx)
 		if got != op.expectedSHA256 {
-			return nil, errors.New("restored file contents do not match archive SHA-256")
+			return nil, s.recordBackupErr(errors.New("restored file contents do not match archive SHA-256"))
 		}
 	}
 	return chunk, nil
