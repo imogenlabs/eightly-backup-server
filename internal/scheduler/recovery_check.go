@@ -25,7 +25,6 @@ const (
 	recoveryCheckSampleOverBytes = 50 << 30 // 50 GiB threshold before sampling
 	recoveryCheckSampleFiles     = 200      // files checked when sampling
 	recoveryCheckAlertMaxPaths   = 10       // max failed paths included in an alert
-	pathFormatSealed             = 3        // sealed backup (server cannot open)
 	// After a run that found nothing to check, try again after this gap rather
 	// than a full schedule interval, and rather than on every one-minute tick.
 	recoveryCheckEmptyRetry = 15 * time.Minute
@@ -282,7 +281,7 @@ func checkOneBackup(store ds.Config, tgt recoveryTarget, src *bkp.DryRunSource, 
 		return rec, true
 	}
 
-	if m.PathFormat == pathFormatSealed {
+	if m.PathFormat == chunkfmt.PathFormatSealed {
 		rec.Outcome = bkp.CheckOutcomeCouldNotCheck
 		rec.Summary = "this backup is sealed; only the machine with its passphrase can run a recovery check"
 		return rec, true

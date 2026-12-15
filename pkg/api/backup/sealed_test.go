@@ -174,7 +174,7 @@ func TestSealedSession_FinishEnforcesCompletenessAndEndToEndUpload(t *testing.T)
 
 	// Upload seal.blob and seal-archive-0001.blob, still missing __sealed|.didx -> 400.
 	for name, body := range map[string][]byte{
-		session.SealedHeaderFile: []byte(`{"format":"ebs-sealed-v1"}`),
+		session.SealedHeaderFile: makeValidSealHeaderForAPI(t, 3),
 		"seal-archive-0001.blob": []byte("sealed-archive-part-1"),
 	} {
 		rw := httptest.NewRecorder()
@@ -255,5 +255,71 @@ func TestSealedSession_FinishEnforcesCompletenessAndEndToEndUpload(t *testing.T)
 	}
 	if len(kresp.Data) != 2 {
 		t.Fatalf("known-chunks count = %d, want 2: %v", len(kresp.Data), kresp.Data)
+	}
+}
+
+func makeValidSealHeaderForAPI(t *testing.T, archiveParts int) []byte {
+	t.Helper()
+	var k chunkfmt.SealKey
+	k[0] = 9
+	pub, _ := k.CheckKeyPair()
+	b, err := json.Marshal(chunkfmt.SealHeader{
+		Format:         "ebs-sealed-v1",
+		KDF:            "pbkdf2-sha256",
+		Iterations:     600_000,
+		Salt:           bytes.Repeat([]byte{0x33}, 32),
+		ArchiveSalt:    bytes.Repeat([]byte{0x44}, 32),
+		CheckPublicKey: pub,
+		ArchiveParts:   archiveParts,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestSealedSession_RejectsUnparseableBackupTime(t *testing.T) {
+	_, mux := setup(t)
+	for _, badTime := range []string{"", "not-a-time", "2026-06-01", "2026/06/01 10:00:00"} {
+		body, _ := json.Marshal(map[string]any{
+			"store":       "test-store",
+			"backup_type": "host",
+			"backup_id":   "vault",
+			"backup_time": badTime,
+			"path_format": chunkfmt.PathFormatSealed,
+		})
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/backup", bytes.NewReader(body)))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("backup_time=%q: want 400, got %d: %s", badTime, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestSealedSession_FinishRejectsHeaderArchivePartsMismatch(t *testing.T) {
+	_, mux := setup(t)
+	sid := createSealedSession(t, mux, "vault", "2026-06-01T12:00:00Z")
+	didx, _ := makeSealedDidx(t, [][]byte{[]byte("sealed-piece")})
+
+	for name, body := range map[string][]byte{
+		chunkfmt.SealHeaderFile:  makeValidSealHeaderForAPI(t, 2),
+		"seal-archive-0001.blob": []byte("part-1"),
+	} {
+		rw := httptest.NewRecorder()
+		mux.ServeHTTP(rw, httptest.NewRequest(http.MethodPost, "/api/backup/"+sid+"/blob?filename="+url.QueryEscape(name), bytes.NewReader(body)))
+		if rw.Code != http.StatusOK {
+			t.Fatalf("upload %s: want 200, got %d: %s", name, rw.Code, rw.Body.String())
+		}
+	}
+	rw := httptest.NewRecorder()
+	mux.ServeHTTP(rw, httptest.NewRequest(http.MethodPost, "/api/backup/"+sid+"/dynamic-index?filename="+url.QueryEscape(session.SealedIndexFile), bytes.NewReader(didx)))
+	if rw.Code != http.StatusOK {
+		t.Fatalf("upload didx: want 200, got %d: %s", rw.Code, rw.Body.String())
+	}
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/backup/"+sid+"/finish", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("finish with mismatched archive_parts: want 400, got %d: %s", w.Code, w.Body.String())
 	}
 }

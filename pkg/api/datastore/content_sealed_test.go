@@ -27,7 +27,7 @@ func TestDatastores_Content_SealedBackupReportsSealedAndNoFiles(t *testing.T) {
 	if err := chunkfmt.WriteDynamicIndex(&didxBuf, []chunkfmt.DynamicEntry{{EndOffset: 8192}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(snapDir, "__sealed|.didx"), didxBuf.Bytes(), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(snapDir, chunkfmt.SealIndexFile), didxBuf.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(snapDir, "seal.blob"), []byte(`{"format":"ebs-sealed-v1"}`), 0o600); err != nil {
@@ -55,7 +55,7 @@ func TestDatastores_Content_SealedBackupReportsSealedAndNoFiles(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("want 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	if strings.Contains(rec.Body.String(), "__sealed|.didx") || strings.Contains(rec.Body.String(), "seal.blob") || strings.Contains(rec.Body.String(), "seal-archive-") {
+	if strings.Contains(rec.Body.String(), chunkfmt.SealIndexFile) || strings.Contains(rec.Body.String(), chunkfmt.SealHeaderFile) || strings.Contains(rec.Body.String(), "seal-archive-") {
 		t.Fatalf("content response leaked sealed internal files: %s", rec.Body.String())
 	}
 	resp := decode(t, rec)

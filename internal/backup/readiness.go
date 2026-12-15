@@ -291,7 +291,7 @@ func evaluateMachineReadiness(
 	window time.Duration,
 ) MachineReadiness {
 	newest := g.snapshots[0]
-	sealed := newest.pathFormat == pathFormatSealed
+	sealed := newest.pathFormat == chunkfmt.PathFormatSealed
 	realSize := SnapshotDataSize(newest.dir)
 
 	snapTimeByName := make(map[string]time.Time, len(g.snapshots))

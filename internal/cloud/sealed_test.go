@@ -15,9 +15,9 @@ import (
 )
 
 const (
-	sealedPathFormat = 3
-	sealedHeaderName = "seal.blob"
-	sealedIndexName  = "__sealed|.didx"
+	sealedPathFormat = chunkfmt.PathFormatSealed
+	sealedHeaderName = chunkfmt.SealHeaderFile
+	sealedIndexName  = chunkfmt.SealIndexFile
 )
 
 func TestCloudPushAndRestorePreservesSealedBackup(t *testing.T) {

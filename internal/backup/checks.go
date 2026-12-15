@@ -70,9 +70,6 @@ const (
 	MaxFailedPaths   = 200
 	maxFailedPathLen = 512
 	maxSummaryLen    = 512
-	// pathFormatSealed is the manifest path_format for sealed backups whose
-	// filenames must never be stored in plaintext check records.
-	pathFormatSealed = 3
 )
 
 var (
@@ -265,7 +262,7 @@ func prepareCheck(storeRoot string, rec *CheckRecord) error {
 			return fmt.Errorf("%w: backup manifest cannot be parsed", ErrInvalidCheck)
 		}
 	}
-	if m.PathFormat == pathFormatSealed && len(rec.FailedPaths) > 0 {
+	if m.PathFormat == chunkfmt.PathFormatSealed && len(rec.FailedPaths) > 0 {
 		return fmt.Errorf("%w: failed_paths not allowed on sealed backups", ErrInvalidCheck)
 	}
 

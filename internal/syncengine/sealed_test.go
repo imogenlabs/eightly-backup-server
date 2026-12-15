@@ -57,8 +57,23 @@ func buildLocalSealedSnapshot(t *testing.T, root, id, ts string) (pieces [][]byt
 	if err := os.MkdirAll(snapDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	var sk chunkfmt.SealKey
+	sk[0] = 5
+	pub, _ := sk.CheckKeyPair()
+	hdrBytes, err := json.Marshal(chunkfmt.SealHeader{
+		Format:         "ebs-sealed-v1",
+		KDF:            "pbkdf2-sha256",
+		Iterations:     600_000,
+		Salt:           bytes.Repeat([]byte{0x11}, 32),
+		ArchiveSalt:    bytes.Repeat([]byte{0x22}, 32),
+		CheckPublicKey: pub,
+		ArchiveParts:   2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	files := map[string][]byte{
-		session.SealedHeaderFile: []byte(`{"format":"ebs-sealed-v1","kdf":"pbkdf2-sha256","iterations":600000}`),
+		session.SealedHeaderFile: hdrBytes,
 		"seal-archive-0001.blob": []byte("sealed-archive-part-1-bytes"),
 		"seal-archive-0002.blob": []byte("sealed-archive-part-2-bytes"),
 		session.SealedIndexFile:  didxBuf.Bytes(),

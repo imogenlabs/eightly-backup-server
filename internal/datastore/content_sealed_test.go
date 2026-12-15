@@ -21,7 +21,7 @@ func TestListContentMarksSealedBackupAndReportsSize(t *testing.T) {
 	if err := os.MkdirAll(sealedSnap, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeDidx(t, filepath.Join(sealedSnap, "__sealed|.didx"), 1024, 4096)
+	writeDidx(t, filepath.Join(sealedSnap, chunkfmt.SealIndexFile), 1024, 4096)
 	if err := os.WriteFile(filepath.Join(sealedSnap, "seal.blob"), []byte(`{"format":"ebs-sealed-v1"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestListContentMarksSealedBackupAndReportsSize(t *testing.T) {
 	if !strings.Contains(string(raw), `"sealed":true`) {
 		t.Errorf("sealed group JSON missing sealed:true: %s", raw)
 	}
-	if strings.Contains(string(raw), "__sealed|.didx") || strings.Contains(string(raw), "seal.blob") {
+	if strings.Contains(string(raw), chunkfmt.SealIndexFile) || strings.Contains(string(raw), chunkfmt.SealHeaderFile) {
 		t.Errorf("sealed group JSON leaked internal filenames: %s", raw)
 	}
 

@@ -93,6 +93,10 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 
 	bt, err := time.Parse(time.RFC3339, req.BackupTime)
 	if err != nil {
+		if req.PathFormat == chunkfmt.PathFormatSealed {
+			writeErr(w, http.StatusBadRequest, "sealed backup requires a valid RFC 3339 backup_time")
+			return
+		}
 		bt = time.Now().UTC()
 	}
 

@@ -10,8 +10,6 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
-const pathFormatSealed = 3
-
 type BackupGroup struct {
 	BackupType string `json:"backup_type"`
 	BackupID   string `json:"backup_id"`
@@ -132,7 +130,7 @@ func scanGroupDir(groupPath string) (size int64, count int, last time.Time, seal
 	})
 	if newest != "" {
 		size = bkp.SnapshotDataSize(newest)
-		if m, merr := chunkfmt.ReadManifest(newest); merr == nil && m.PathFormat == pathFormatSealed {
+		if m, merr := chunkfmt.ReadManifest(newest); merr == nil && m.PathFormat == chunkfmt.PathFormatSealed {
 			sealed = true
 		}
 	}
