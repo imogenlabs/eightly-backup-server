@@ -1,0 +1,220 @@
+package session
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
+)
+
+func TestSealedNameValidation(t *testing.T) {
+	validBlobs := []string{
+		"seal.blob",
+		"seal-archive-0001.blob",
+		"seal-archive-0002.blob",
+		"seal-archive-0999.blob",
+		"seal-archive-1000.blob",
+	}
+	for _, name := range validBlobs {
+		if !ValidSealedBlobName(name) {
+			t.Errorf("ValidSealedBlobName(%q) = false, want true", name)
+		}
+	}
+
+	invalidBlobs := []string{
+		"",
+		"SEAL.BLOB",
+		"seal.BLOB",
+		"ebs-meta-0001.blob",
+		"secret.blob",
+		"seal-archive-0000.blob",
+		"seal-archive-1001.blob",
+		"seal-archive-1.blob",
+		"seal-archive-01.blob",
+		"seal-archive-001.blob",
+		"seal-archive-00001.blob",
+		"seal-archive-+001.blob",
+		"seal-archive-0001.BLOB",
+		"../seal.blob",
+		"sub/seal.blob",
+		"__sealed|.didx",
+	}
+	for _, name := range invalidBlobs {
+		if ValidSealedBlobName(name) {
+			t.Errorf("ValidSealedBlobName(%q) = true, want false", name)
+		}
+	}
+
+	if !ValidSealedIndexName("__sealed|.didx") {
+		t.Errorf("ValidSealedIndexName(__sealed|.didx) = false, want true")
+	}
+	for _, name := range []string{"", "a.didx", "__sealed.didx", "__sealed|.DIDX", "__sealed|.fidx", "etc__passwd.didx"} {
+		if ValidSealedIndexName(name) {
+			t.Errorf("ValidSealedIndexName(%q) = true, want false", name)
+		}
+	}
+}
+
+func TestSession_FinishSealed_ValidatesRequiredFilesAndSequence(t *testing.T) {
+	bt := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("complete single archive part succeeds", func(t *testing.T) {
+		sm, _ := testSessionManager(t)
+		s, err := sm.Create("teststore", "host", "vault", bt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.PathFormat = PathFormatSealed
+
+		writeFile(t, filepath.Join(s.SnapDir, SealedHeaderFile), []byte(`{"format":"ebs-sealed-v1"}`))
+		writeFile(t, filepath.Join(s.SnapDir, "seal-archive-0001.blob"), []byte("archive-1"))
+		writeFile(t, filepath.Join(s.SnapDir, SealedIndexFile), []byte("didx"))
+
+		m, err := sm.Finish(s.ID)
+		if err != nil {
+			t.Fatalf("Finish: %v", err)
+		}
+		if m.PathFormat != PathFormatSealed {
+			t.Fatalf("manifest PathFormat = %d, want %d", m.PathFormat, PathFormatSealed)
+		}
+		if len(m.Files) != 3 {
+			t.Fatalf("manifest files = %d, want 3", len(m.Files))
+		}
+	})
+
+	t.Run("complete contiguous archive parts succeed", func(t *testing.T) {
+		sm, _ := testSessionManager(t)
+		s, err := sm.Create("teststore", "host", "vault", bt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.PathFormat = PathFormatSealed
+
+		writeFile(t, filepath.Join(s.SnapDir, SealedHeaderFile), []byte(`{"format":"ebs-sealed-v1"}`))
+		writeFile(t, filepath.Join(s.SnapDir, "seal-archive-0001.blob"), []byte("p1"))
+		writeFile(t, filepath.Join(s.SnapDir, "seal-archive-0002.blob"), []byte("p2"))
+		writeFile(t, filepath.Join(s.SnapDir, "seal-archive-0003.blob"), []byte("p3"))
+		writeFile(t, filepath.Join(s.SnapDir, SealedIndexFile), []byte("didx"))
+
+		m, err := sm.Finish(s.ID)
+		if err != nil {
+			t.Fatalf("Finish: %v", err)
+		}
+		if m.PathFormat != PathFormatSealed || len(m.Files) != 5 {
+			t.Fatalf("got PathFormat=%d files=%d, want 3 and 5", m.PathFormat, len(m.Files))
+		}
+	})
+
+	cases := []struct {
+		name  string
+		files map[string][]byte
+	}{
+		{
+			name: "missing seal.blob",
+			files: map[string][]byte{
+				"seal-archive-0001.blob": []byte("p1"),
+				SealedIndexFile:          []byte("didx"),
+			},
+		},
+		{
+			name: "missing seal-archive-0001.blob",
+			files: map[string][]byte{
+				SealedHeaderFile: []byte("hdr"),
+				SealedIndexFile:  []byte("didx"),
+			},
+		},
+		{
+			name: "missing piece list",
+			files: map[string][]byte{
+				SealedHeaderFile:         []byte("hdr"),
+				"seal-archive-0001.blob": []byte("p1"),
+			},
+		},
+		{
+			name: "archive part gap 0001 and 0003",
+			files: map[string][]byte{
+				SealedHeaderFile:         []byte("hdr"),
+				"seal-archive-0001.blob": []byte("p1"),
+				"seal-archive-0003.blob": []byte("p3"),
+				SealedIndexFile:          []byte("didx"),
+			},
+		},
+		{
+			name: "archive parts start at 0002",
+			files: map[string][]byte{
+				SealedHeaderFile:         []byte("hdr"),
+				"seal-archive-0002.blob": []byte("p2"),
+				SealedIndexFile:          []byte("didx"),
+			},
+		},
+		{
+			name: "unexpected extra file",
+			files: map[string][]byte{
+				SealedHeaderFile:         []byte("hdr"),
+				"seal-archive-0001.blob": []byte("p1"),
+				SealedIndexFile:          []byte("didx"),
+				"leaked-secret.didx":     []byte("nope"),
+			},
+		},
+		{
+			name: "oversize seal.blob",
+			files: map[string][]byte{
+				SealedHeaderFile:         bytes.Repeat([]byte("a"), MaxSealedHeaderBytes+1),
+				"seal-archive-0001.blob": []byte("p1"),
+				SealedIndexFile:          []byte("didx"),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sm, _ := testSessionManager(t)
+			s, err := sm.Create("teststore", "host", "vault", bt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.PathFormat = PathFormatSealed
+			for name, data := range tc.files {
+				writeFile(t, filepath.Join(s.SnapDir, name), data)
+			}
+
+			_, err = sm.Finish(s.ID)
+			if !errors.Is(err, ErrIncompleteSealed) {
+				t.Fatalf("Finish err = %v, want ErrIncompleteSealed", err)
+			}
+			if _, statErr := os.Stat(filepath.Join(s.SnapDir, "index.json")); statErr == nil {
+				t.Fatal("index.json was written for an incomplete sealed session")
+			}
+		})
+	}
+
+	t.Run("format 0 and 2 sessions are unaffected", func(t *testing.T) {
+		for _, pf := range []int{0, chunkfmt.PathFormatEscaped} {
+			sm, _ := testSessionManager(t)
+			s, err := sm.Create("teststore", "host", "plain", bt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.PathFormat = pf
+			writeFile(t, filepath.Join(s.SnapDir, "doc.txt.didx"), []byte("idx"))
+			m, err := sm.Finish(s.ID)
+			if err != nil {
+				t.Fatalf("Finish(path_format=%d): %v", pf, err)
+			}
+			if m.PathFormat != pf {
+				t.Fatalf("PathFormat = %d, want %d", m.PathFormat, pf)
+			}
+		}
+	})
+}
+
+func writeFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
