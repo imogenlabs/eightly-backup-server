@@ -230,7 +230,11 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 			return 0
 		}
 		for _, e := range entries {
-			fmt.Fprintf(stdout, "%s\t%d\n", e.Path, e.Size)
+			p := e.Path
+			if p == "" && len(e.PathB) > 0 {
+				p = string(e.PathB)
+			}
+			fmt.Fprintf(stdout, "%s\t%d\n", escapeListPath(p), e.Size)
 		}
 		return 0
 	case "check":
@@ -394,4 +398,17 @@ func readKeyFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	return mk[:], nil
+}
+
+var listPathReplacer = strings.NewReplacer(
+	`\`, `\\`,
+	"\n", `\n`,
+	"\r", `\r`,
+	"\t", `\t`,
+)
+
+// escapeListPath reversibly escapes control separators and backslashes in a
+// plain `ebs-agent list` path so each file stays on one tab-delimited line.
+func escapeListPath(p string) string {
+	return listPathReplacer.Replace(p)
 }

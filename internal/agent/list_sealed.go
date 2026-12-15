@@ -1,17 +1,33 @@
 package agent
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
+	"unicode/utf8"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
 // SealedFileEntry is one file entry returned by List for a sealed backup.
+// Path holds the raw path bytes in Go. When marshaled to JSON, a path that is
+// not valid UTF-8 is written as base64 in PathB beside an empty Path, matching
+// the sealed archive format.
 type SealedFileEntry struct {
-	Path string `json:"path"`
-	Size int64  `json:"size"`
+	Path  string `json:"path"`
+	PathB []byte `json:"path_b,omitempty"`
+	Size  int64  `json:"size"`
+}
+
+func (e SealedFileEntry) MarshalJSON() ([]byte, error) {
+	type wire SealedFileEntry
+	w := wire(e)
+	if w.Path != "" && !utf8.ValidString(w.Path) {
+		w.PathB = []byte(w.Path)
+		w.Path = ""
+	}
+	return json.Marshal(w)
 }
 
 // List opens a sealed backup (path_format 3) with the caller's sealing password

@@ -336,7 +336,7 @@ EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent list -server your-server
   -datastore main -id "$(hostname)" -seal-password-file /etc/ebs-seal.password
 ```
 
-It prints each path and its size in bytes, one file per line. Pass `-ts` for an older snapshot, `-json` for a JSON array, or `-seal-recovery-key` instead of `-seal-password-file`.
+It prints each path and its size in bytes separated by a tab, one file per line; a newline, carriage return, tab, or backslash inside a path is escaped as `\n`, `\r`, `\t`, or `\\` (ordinary paths print unchanged). Pass `-ts` for an older snapshot, `-json` for a JSON array (paths that are not valid UTF-8 appear as base64 in `path_b` beside an empty `path`), or `-seal-recovery-key` instead of `-seal-password-file`.
 
 Restore a sealed backup with your password:
 
