@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"runtime"
+	"unicode/utf8"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
@@ -26,9 +27,30 @@ type sealedPiece struct {
 }
 
 type sealedFile struct {
-	Path   string `json:"path"`
+	Path   string `json:"path,omitempty"`
+	PathB  []byte `json:"path_b,omitempty"`
 	Size   int64  `json:"size"`
 	SHA256 string `json:"sha256"`
+}
+
+func (f sealedFile) toWire() sealedFile {
+	if !utf8.ValidString(f.Path) {
+		f.PathB, f.Path = []byte(f.Path), ""
+	}
+	return f
+}
+
+func (f sealedFile) fromWire() (sealedFile, error) {
+	if f.Path != "" && f.PathB != nil {
+		return sealedFile{}, errors.New("has both path and path_b set")
+	}
+	if f.Path == "" && len(f.PathB) == 0 {
+		return sealedFile{}, errors.New("has neither path nor path_b set")
+	}
+	if f.PathB != nil {
+		f.Path, f.PathB = string(f.PathB), nil
+	}
+	return f, nil
 }
 
 type sealedMeta struct {
@@ -86,6 +108,11 @@ func encodeSealedArchive(a *sealedArchive) ([]byte, error) {
 	if out.Files == nil {
 		out.Files = []sealedFile{}
 	}
+	wireFiles := make([]sealedFile, len(out.Files))
+	for i, f := range out.Files {
+		wireFiles[i] = f.toWire()
+	}
+	out.Files = wireFiles
 	wireEntries := make([]metaEntry, len(out.Meta.Entries))
 	for i, e := range out.Meta.Entries {
 		wireEntries[i] = e.toWire()
@@ -143,6 +170,12 @@ func decodeSealedArchive(data []byte, backupType, backupID, backupTime string) (
 	var fileSum int64
 	seenFiles := make(map[string]struct{}, len(a.Files))
 	for i, f := range a.Files {
+		var err error
+		f, err = f.fromWire()
+		if err != nil {
+			return nil, nil, fmt.Errorf("sealed archive file %d %w", i, err)
+		}
+		a.Files[i] = f
 		if !validRestorePath(f.Path) {
 			return nil, nil, fmt.Errorf("sealed archive file %d has unsafe path %q", i, f.Path)
 		}
