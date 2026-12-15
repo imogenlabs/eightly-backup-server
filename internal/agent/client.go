@@ -288,12 +288,16 @@ func (c *client) ListSnapshots(datastore, typ, id string) ([]string, error) {
 }
 
 func (c *client) GetManifest(datastore, typ, id, ts string) (*chunkfmt.Manifest, error) {
-	var m chunkfmt.Manifest
-	p := fmt.Sprintf("/api/reader/%s/%s/%s/%s", url.PathEscape(datastore), url.PathEscape(typ), url.PathEscape(id), url.PathEscape(ts))
-	if err := c.getJSON(p, &m); err != nil {
+	var files []chunkfmt.ManifestFile
+	m, err := c.StreamManifest(datastore, typ, id, ts, func(mf chunkfmt.ManifestFile) error {
+		files = append(files, mf)
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	return &m, nil
+	m.Files = files
+	return m, nil
 }
 
 func (c *client) GetFile(datastore, typ, id, ts, filename string) ([]byte, error) {

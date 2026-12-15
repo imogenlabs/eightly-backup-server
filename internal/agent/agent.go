@@ -260,14 +260,23 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 		return nil, rec.conflict
 	}
 	rec.settleHardLinks()
-	parts, err := encodeMetaWith(metaHeader{OS: runtime.GOOS, NoAttrs: rec.noAttrs, Machine: machineID()}, rec.entries)
+	mw, err := newMetaStreamWriter(metaHeader{OS: runtime.GOOS, NoAttrs: rec.noAttrs, Machine: machineID()}, func(partIdx int, partData []byte) error {
+		if uerr := client.UploadFile(sessionID, "blob", metaPartName(partIdx), partData); uerr != nil {
+			return fmt.Errorf("store the list of folders, links and permissions: %w", uerr)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	for i, part := range parts {
-		if err := client.UploadFile(sessionID, "blob", metaPartName(i), part); err != nil {
-			return nil, fmt.Errorf("store the list of folders, links and permissions: %w", err)
+	for _, e := range rec.entries {
+		if err := mw.WriteEntry(e); err != nil {
+			_ = mw.Close()
+			return nil, err
 		}
+	}
+	if err := mw.Close(); err != nil {
+		return nil, err
 	}
 	result.Links, result.Folders = rec.links, rec.dirs
 	if rec.droppedAttrs > 0 {

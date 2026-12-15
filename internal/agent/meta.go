@@ -1,9 +1,6 @@
 package agent
 
 import (
-	"bufio"
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,8 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/klauspost/compress/zstd"
 )
 
 // A backup keeps, beside each file's contents, what a restore needs to rebuild
@@ -27,20 +22,23 @@ import (
 // which restore only .didx files, ignore them.
 
 const (
-	metaVersion  = 1
-	metaPrefix   = "ebs-meta-"
-	metaSuffix   = ".blob"
-	metaPartSize = 64 << 20 // each part well under the server's 128 MiB blob limit
+	metaVersion = 1
+	metaPrefix  = "ebs-meta-"
+	metaSuffix  = ".blob"
 
-	// Limits on what a restore will read from a server it may not trust.
-	maxMetaBytes     = 2 << 30 // decompressed
+	// Per-record limits on what a restore will read from a server it may not
+	// trust. Total entry count, total part count, and total stream bytes are
+	// unbounded because metadata is streamed.
 	maxMetaLine      = 8 << 20 // one entry, extended attributes included
-	maxMetaEntries   = 20_000_000
-	maxMetaParts     = 9999
 	maxLinkTarget    = 4096
 	maxXattrsPerItem = 1 << 20
 	maxMacACL        = 64 << 10 // one macOS access list, as text
 )
+
+// metaPartSize is the compressed byte target per ebs-meta-NNNN.blob part,
+// well under the server's 128 MiB per-blob limit. Package var so tests can
+// lower it to exercise multi-part streaming.
+var metaPartSize = 64 << 20
 
 // metaHeader is the first line of the metadata. OS is where the backup was
 // made: extended attribute names only mean something on the same system.
@@ -270,12 +268,26 @@ func infoEntry(p, kind string, fi os.FileInfo) metaEntry {
 func metaPartName(i int) string { return fmt.Sprintf("%s%04d%s", metaPrefix, i+1, metaSuffix) }
 
 // metaPartIndex reports which part a manifest file is, counting from 0.
+// Canonical names are ebs-meta-0001.blob..ebs-meta-9999.blob and
+// ebs-meta-10000.blob+ (no leading zero past 4 digits), with no upper cap.
 func metaPartIndex(name string) (int, bool) {
 	if !strings.HasPrefix(name, metaPrefix) || !strings.HasSuffix(name, metaSuffix) {
 		return 0, false
 	}
-	n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, metaPrefix), metaSuffix))
-	if err != nil || n < 1 || n > maxMetaParts {
+	mid := name[len(metaPrefix) : len(name)-len(metaSuffix)]
+	if len(mid) < 4 {
+		return 0, false
+	}
+	if len(mid) > 4 && mid[0] == '0' {
+		return 0, false
+	}
+	for i := 0; i < len(mid); i++ {
+		if mid[i] < '0' || mid[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(mid)
+	if err != nil || n < 1 {
 		return 0, false
 	}
 	return n - 1, true
@@ -305,93 +317,38 @@ func encodeMeta(goos string, entries []metaEntry) ([][]byte, error) {
 }
 
 func encodeMetaWith(h metaHeader, entries []metaEntry) ([][]byte, error) {
-	h.V = metaVersion
-	if len(entries) > maxMetaEntries {
-		return nil, errMetaTooLarge
-	}
-	var buf bytes.Buffer
-	zw, err := zstd.NewWriter(&buf, zstd.WithEncoderLevel(zstd.SpeedDefault))
+	var parts [][]byte
+	w, err := newMetaStreamWriter(h, func(_ int, partData []byte) error {
+		parts = append(parts, append([]byte(nil), partData...))
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	cw := &countingWriter{w: zw}
-	enc := json.NewEncoder(cw)
-	if err := enc.Encode(h); err != nil {
-		return nil, err
-	}
 	for _, e := range entries {
-		before := cw.n
-		if err := enc.Encode(e.toWire()); err != nil {
+		if err := w.WriteEntry(e); err != nil {
+			_ = w.Close()
 			return nil, err
 		}
-		if cw.n-before > maxMetaLine || cw.n > maxMetaBytes {
-			return nil, errMetaTooLarge
-		}
 	}
-	if err := zw.Close(); err != nil {
+	if err := w.Close(); err != nil {
 		return nil, err
-	}
-	all := buf.Bytes()
-	var parts [][]byte
-	for len(all) > 0 {
-		n := min(len(all), metaPartSize)
-		parts = append(parts, all[:n])
-		all = all[n:]
-	}
-	if len(parts) > maxMetaParts {
-		return nil, fmt.Errorf("the list of folders, links and permissions is too large to store (%d parts)", len(parts))
 	}
 	return parts, nil
 }
 
-// decodeMeta reads compressed JSON lines, refusing anything over the limits or
-// any entry whose path or target is unsafe.
+// decodeMeta reads compressed JSON lines, refusing any entry over per-record
+// limits or whose path or target is unsafe.
 func decodeMeta(r io.Reader) (metaHeader, map[string]metaEntry, error) {
-	var h metaHeader
-	zr, err := zstd.NewReader(r, zstd.WithDecoderMaxMemory(64<<20))
-	if err != nil {
-		return h, nil, err
-	}
-	defer zr.Close()
-	sc := bufio.NewScanner(&capReader{r: zr, left: maxMetaBytes})
-	sc.Buffer(make([]byte, 64<<10), maxMetaLine)
-	if !sc.Scan() {
-		if err := sc.Err(); err != nil {
-			return h, nil, err
-		}
-		return h, nil, errors.New("empty")
-	}
-	if err := json.Unmarshal(sc.Bytes(), &h); err != nil {
-		return h, nil, fmt.Errorf("header: %w", err)
-	}
-	if h.V != metaVersion {
-		return h, nil, fmt.Errorf("version %d is newer than this agent understands", h.V)
-	}
 	out := map[string]metaEntry{}
-	for sc.Scan() {
-		if len(out) >= maxMetaEntries {
-			return h, nil, errors.New("too many entries")
-		}
-		var e metaEntry
-		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
-			return h, nil, err
-		}
-		e = e.fromWire()
-		e.filterWinFields()
-		if err := checkMetaEntry(e); err != nil {
-			if e.Kind == kindLink && runtime.GOOS == "windows" {
-				h.SkippedLinks++
-				h.SkippedLinkPaths = append(h.SkippedLinkPaths, e.Path)
-				continue
-			}
-			return h, nil, err
-		}
+	h, err := decodeMetaStream(r, func(e metaEntry) error {
 		if _, dup := out[e.Path]; dup {
-			return h, nil, fmt.Errorf("%q is listed twice", e.Path)
+			return fmt.Errorf("%q is listed twice", e.Path)
 		}
 		out[e.Path] = e
-	}
-	if err := sc.Err(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return h, nil, err
 	}
 	return h, out, nil

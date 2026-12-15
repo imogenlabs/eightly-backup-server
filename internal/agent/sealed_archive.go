@@ -93,9 +93,6 @@ func encodeSealedArchive(a *sealedArchive) ([]byte, error) {
 	if len(out.Pieces) > maxSealedArchivePieces {
 		return nil, fmt.Errorf("sealed archive has %d pieces, maximum is %d", len(out.Pieces), maxSealedArchivePieces)
 	}
-	if len(out.Meta.Entries) > maxMetaEntries {
-		return nil, errMetaTooLarge
-	}
 	if out.Meta.Header.V == 0 {
 		out.Meta.Header.V = metaVersion
 	}
@@ -147,9 +144,6 @@ func decodeSealedArchive(data []byte, backupType, backupID, backupTime string) (
 	}
 	if len(a.Pieces) > maxSealedArchivePieces {
 		return nil, nil, fmt.Errorf("sealed archive has %d pieces, maximum is %d", len(a.Pieces), maxSealedArchivePieces)
-	}
-	if len(a.Meta.Entries) > maxMetaEntries {
-		return nil, nil, errors.New("sealed archive has too many metadata entries")
 	}
 
 	var pieceSum int64
