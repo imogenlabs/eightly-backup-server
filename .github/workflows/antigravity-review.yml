@@ -124,7 +124,7 @@ jobs:
           Output: a single Markdown review and nothing else. For each finding: severity (Critical / Major / Minor / Nit), file and line as plain repository-relative paths (no links), what is wrong, a concrete scenario that triggers it, and the fix. End with a short list of what you checked and found correct. Do not pad; do not invent findings.
           EOF
           # Antigravity can refuse a run for a moment (the plan is busy, the service hiccups).
-          # Try up to four times, 15 minutes each at most, waiting longer each time, and say why
+          # Try up to four times, 13 minutes each at most, waiting longer each time, and say why
           # each try stopped.
           # The reason is printed with every value of the sign-in taken out of it first.
           say_why() {
@@ -134,14 +134,14 @@ jobs:
             cp "$PRIV/values.all" "$PRIV/values.before"
             while read -r v; do echo "::add-mask::$v"; done < "$PRIV/values.before"
             if [ -s "$PRIV/values.before" ]; then
-              { grep -vFf "$PRIV/values.before" "$OUT/agy.err" || true; } | tail -n 12 | cut -c1-300 | sed -e 's/::/: :/g' -e 's/^/    | /'
+              { grep -vFf "$PRIV/values.before" "$OUT/agy.err" || true; } | tail -n 12 | cut -c1-300 | sed -e 's/::/: :/g' -e 's/##\[/# #[/g' -e 's/^/    | /'
             fi
             : > "$PRIV/values.all"
           }
           DONE=0
           for TRY in 1 2 3 4; do
             RC=0
-            timeout 900 "$AGY" --model "$AGY_MODEL" --mode plan --sandbox --dangerously-skip-permissions \
+            timeout -k 30 780 "$AGY" --model "$AGY_MODEL" --mode plan --sandbox --dangerously-skip-permissions \
               --add-dir "$OUT" \
               -p "Read $OUT/brief.md and do exactly what it says. Print the full review as your final answer." \
               > "$OUT/review.md" 2> "$OUT/agy.err" || RC=$?
