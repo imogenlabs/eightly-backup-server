@@ -54,6 +54,15 @@ type fixtureTreeSpec struct {
 	links map[string]string
 }
 
+// unixModeOnly records a Unix mode the way a real backup does: a backup made on
+// Windows (the fixture claims runtime.GOOS) carries no Unix permissions.
+func unixModeOnly(m uint32) *uint32 {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	return &m
+}
+
 func buildSealedFixture(t *testing.T, backupID, backupTime, password string, spec fixtureTreeSpec, pieceSize int) *sealedFixture {
 	t.Helper()
 	var salt [32]byte
@@ -83,7 +92,7 @@ func buildSealedFixture(t *testing.T, backupID, backupTime, password string, spe
 		metaEntries = append(metaEntries, metaEntry{
 			Path:  d,
 			Kind:  kindDir,
-			Mode:  &m,
+			Mode:  unixModeOnly(m),
 			MTime: time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC).UnixNano(),
 		})
 	}
@@ -103,7 +112,7 @@ func buildSealedFixture(t *testing.T, backupID, backupTime, password string, spe
 		metaEntries = append(metaEntries, metaEntry{
 			Path:  f.path,
 			Kind:  kindFile,
-			Mode:  &m,
+			Mode:  unixModeOnly(m),
 			MTime: time.Date(2026, 5, 1, 11, 0, 0, 0, time.UTC).UnixNano(),
 			Hard:  f.hardOf,
 		})
