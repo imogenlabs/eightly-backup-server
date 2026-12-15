@@ -2,12 +2,14 @@
 
 `ebs-agent` runs on the machine you want to back up. It cuts files into chunks, asks the server which chunks it is missing, sends only those, and later brings files back. It works on Linux, macOS and Windows. [Install it](installation.md#the-agent) first.
 
-Four commands do the work:
+These commands do the work:
 
 | Command | What it does |
 |:--|:--|
 | `ebs-agent enroll` | Trades a one-time enrollment token for a long-lived token for this machine |
+| `ebs-agent seal-setup` | Sets up client-side sealing on this machine and writes a proven sealing recovery key |
 | `ebs-agent backup` | Backs up files and Docker volumes |
+| `ebs-agent list` | Lists the files inside a sealed backup |
 | `ebs-agent restore` | Brings a backup back |
 | `ebs-agent check` | Runs a real test restore into a temporary folder, verifies every file, and reports the result to the server |
 | `ebs-agent version` | Prints the version |
@@ -270,6 +272,134 @@ $trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At 4am
 Register-ScheduledTask -TaskName "EightlyBackupCheck" -Action $action -Trigger $trigger -User "SYSTEM" -RunLevel Highest
 ```
 
+## Sealed backups
+
+Sealing is opt-in and off by default. Turn it on when you back up to a server you do not fully control.
+
+**What sealing protects.** Before anything leaves your machine, the agent seals your file contents, file names, folders, the size of each file, owners, and permissions with a key made from your password. The server stores and checks sealed pieces without being able to read them.
+
+**What the server can still see.** The server still sees the total size of each backup, when it runs and how long it takes, how many pieces it has and how big each piece is, which pieces repeat between backups made with the same password, the backup's name (`-id`), the account that sent it, and the file counts in a test-restore report.
+
+**What it costs.**
+
+- The dashboard cannot list a sealed backup's files. Use `ebs-agent list` on a machine that holds the password or sealing recovery key.
+- The server cannot run test restores on a sealed backup. Run `ebs-agent check` on a machine that holds the password or sealing recovery key.
+- Agents older than this release refuse sealed backups and write nothing.
+- If you lose both your password and your sealing recovery key, nobody can read the backups.
+- A sealed backup holds at most 1,000,000 entries. Split larger sources into separate runs with their own `-id`.
+
+### Set up sealing
+
+Run `seal-setup` once on the machine before your first sealed backup:
+
+```bash
+ebs-agent seal-setup -recovery-key-out /root/seal-recovery-key.txt
+```
+
+1. The agent asks for a password twice (at least 12 characters). To read the password without a prompt, pass `-seal-password-file` or set `EBS_SEAL_PASSWORD`.
+2. It writes a sealing recovery key to the path in `-recovery-key-out` as a new file readable only by its owner. The path must not already exist.
+3. It reads that file back and proves the recovery key can open data sealed with your password.
+4. Only after that proof passes does it save the machine's sealing settings (`seal.json` in the agent configuration folder, or `-seal-config`). That file holds the key setup and a local fingerprint so the agent can catch a mistyped password. It never stores the password or key.
+
+`ebs-agent backup -seal` refuses to start until this proven setup is in place, so you cannot make a sealed backup without a working recovery key.
+
+Move or copy the recovery key file somewhere safe: not on the backup server, and not only on this machine. A password manager, an offline drive, or a printed copy in a safe all work. Keep it private: anyone with the recovery key and your backups can read them.
+
+To set up a new password on the machine later, run `seal-setup` again with `-replace` and a new `-recovery-key-out` path. Older sealed backups still need the old password or old recovery key.
+
+### Back up sealed
+
+Add `-seal` to `ebs-agent backup`, and supply the password with `-seal-password-file` or `EBS_SEAL_PASSWORD`:
+
+```bash
+EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent backup -server your-server -port 8007 \
+  -datastore main -id "$(hostname)" -seal -seal-password-file /etc/ebs-seal.password /etc /home
+```
+
+`-seal-password-file` reads the first line of the file and trims only a trailing newline. `backup -seal` uses your password (not `-seal-recovery-key`) and checks it against the local fingerprint before running hooks or contacting the server, so a mistyped password stops right away.
+
+For a scheduled run, keep the password out of the command line and process list. Put the password on the first line of a file readable only by the backup user (`chmod 600 /etc/ebs-seal.password`), then point cron at that file:
+
+```cron
+0 2 * * * EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" /usr/local/bin/ebs-agent backup -server your-server -port 8007 -datastore main -id "$(hostname)" -seal -seal-password-file /etc/ebs-seal.password /etc /home >> /var/log/ebs-backup.log 2>&1
+```
+
+If your scheduler injects secrets as environment variables, you can set `EBS_SEAL_PASSWORD` instead of `-seal-password-file`.
+
+### List and restore
+
+List the files inside a sealed backup with `ebs-agent list`:
+
+```bash
+EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent list -server your-server -port 8007 \
+  -datastore main -id "$(hostname)" -seal-password-file /etc/ebs-seal.password
+```
+
+It prints each path and its size in bytes, one file per line. Pass `-ts` for an older snapshot, `-json` for a JSON array, or `-seal-recovery-key` instead of `-seal-password-file`.
+
+Restore a sealed backup with your password:
+
+```bash
+EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent restore -server your-server -port 8007 \
+  -datastore main -id "$(hostname)" -seal-password-file /etc/ebs-seal.password -dest /restore
+```
+
+Or restore without the password using the sealing recovery key:
+
+```bash
+EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent restore -server your-server -port 8007 \
+  -datastore main -id "$(hostname)" -seal-recovery-key /path/to/seal-recovery-key.txt -dest /restore
+```
+
+To restore only specific files or folders from a sealed backup, repeat `-path` with paths from `ebs-agent list`:
+
+```bash
+EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent restore -server your-server -port 8007 \
+  -datastore main -id "$(hostname)" -seal-password-file /etc/ebs-seal.password \
+  -path etc/hosts -path home/me/docs -dest /restore
+```
+
+If you give the wrong password or the wrong recovery key, the agent refuses before writing anything to `-dest` and exits 1.
+
+Your sealing password or sealing recovery key authenticates the backup on its own, so owners, permissions, and access lists can come back without the datastore's `-keyfile`. The sealing recovery key is separate from the datastore's recovery key and cannot be used as one. Whenever you pass `-seal-password-file`, `-seal-recovery-key`, or `EBS_SEAL_PASSWORD`, `list`, `restore`, and `check` accept sealed backups only and refuse an unsealed backup.
+
+### Test a sealed restore
+
+Run `ebs-agent check` on a machine that holds the sealing password or sealing recovery key:
+
+```bash
+EBS_AGENT_TOKEN="$(cat /etc/ebs-agent.token)" ebs-agent check -server your-server -port 8007 \
+  -datastore main -id "$(hostname)" -seal-password-file /etc/ebs-seal.password
+```
+
+You can also use `EBS_SEAL_PASSWORD` or `-seal-recovery-key`, along with `-time`, `-scratch`, and `-keep`. The agent restores into a temporary folder, checks every file's contents and every folder and link, removes the temporary folder (unless `-keep`), and sends a signed recovery check report to the server. That report includes counts only and never names a file.
+
+The server's own storage check confirms only that the sealed pieces are present and unchanged. The server marks a sealed backup as recovery-verified only after `ebs-agent check` passes and reports back, never on its own storage check.
+
+### Sealing flags
+
+| Flag | Meaning |
+|:--|:--|
+| `-seal` | `backup`: seal files, names, and metadata on this machine before sending them |
+| `-seal-password-file` | File whose first line holds the sealing password (or set `EBS_SEAL_PASSWORD`) |
+| `-seal-recovery-key` | Sealing recovery key file (for `list`, `restore`, or `check` without the password) |
+| `-seal-config` | Path to the sealing settings file (default: `seal.json` in the agent configuration folder) |
+| `-recovery-key-out` | `seal-setup`: path to write the new sealing recovery key file (required; must not exist) |
+| `-replace` | `seal-setup`: replace existing sealing settings on this machine |
+| `-path` | `restore`: restore only this file or folder from a sealed backup (repeatable) |
+
+### Sealed refusals and exit codes
+
+The exit codes keep the same meanings as [Did everything come back?](#did-everything-come-back) and [Exit codes](#exit-codes): `0` complete, `3` partial, `1` failed, and `2` when the command line or setup could not be used.
+
+These sealed refusals exit `2` without sending or writing data:
+
+- `seal-setup`: missing `-recovery-key-out`, sealing already set up without `-replace`, a password under 12 characters, mismatched passwords at the prompt, or a missing or empty password file or `EBS_SEAL_PASSWORD`.
+- `backup -seal`: sealing not set up on this machine (or invalid or unproven settings), no password provided, a password that does not match this machine's sealing setup, or a source with more than 1,000,000 entries.
+- `list`, `restore`, and `check`: opening a sealed backup without `-seal-password-file`, `-seal-recovery-key`, or `EBS_SEAL_PASSWORD`.
+
+A wrong password or wrong recovery key on `list`, `restore`, or `check` refuses before writing anything and exits `1`.
+
 ## How the agent trusts the server
 
 The agent always connects over HTTPS and checks the server's certificate against a fingerprint it remembers.
@@ -287,6 +417,7 @@ Because the pin is kept per user, run enrolling, backing up and restoring as the
 | Variable | Meaning |
 |:--|:--|
 | `EBS_AGENT_TOKEN` | The machine's token. Used when `-token` is not given |
-| `EBS_AGENT_CONFIG_DIR` | Where the agent keeps saved certificate pins |
+| `EBS_SEAL_PASSWORD` | The sealing password. Used when `-seal-password-file` is not given |
+| `EBS_AGENT_CONFIG_DIR` | Where the agent keeps saved certificate pins and, by default, the `seal.json` sealing settings file |
 
 Schedule backups with whatever you already use, such as cron, a systemd timer or Windows Task Scheduler. The server watches for machines that stop backing up and can send an alert.
