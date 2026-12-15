@@ -4,10 +4,14 @@
 // proves possession of the recovery key without ever sending it to the server.
 
 const RECOVERY_KEY_LINE = /^[ \t]*([0-9a-fA-F]{64})[ \t]*$/m;
+const SEAL_RECOVERY_KEY_HEADER = 'Eight.ly Backup sealing recovery key';
 const CONFIRM_DOMAIN = 'ebs-recovery-key-confirm-v1';
 
 export function parseRecoveryKey(text: string): Uint8Array {
-  const normalized = text.replace(/\r\n?/g, '\n');
+  const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  if (normalized.split('\n').some((line) => line === SEAL_RECOVERY_KEY_HEADER)) {
+    throw new Error('This is a sealing recovery key, not a datastore recovery key.');
+  }
   const match = RECOVERY_KEY_LINE.exec(normalized);
   if (!match) {
     throw new Error('No recovery key found: expected 64 hexadecimal characters on a line of their own.');
