@@ -135,7 +135,7 @@ func fullTestServer(t *testing.T, storeName, storeDir string) (*httptest.Server,
 	return srv, client
 }
 
-// A sealed backup (path_format 3, with __sealed|.didx, seal.blob, and archive
+// A sealed backup (path_format 3, with seal\pieces.didx, seal.blob, and archive
 // parts) must survive both a push and a pull over real HTTP unchanged.
 func TestSealedBackupSurvivesPushAndPullOverHTTP(t *testing.T) {
 	const ts = "2026-12-01T12:00:00Z"
@@ -161,8 +161,8 @@ func TestSealedBackupSurvivesPushAndPullOverHTTP(t *testing.T) {
 	if midManifest.PathFormat != session.PathFormatSealed {
 		t.Fatalf("pushed manifest PathFormat = %d, want %d", midManifest.PathFormat, session.PathFormatSealed)
 	}
-	if _, err := os.Stat(filepath.Join(midSnap, session.SealedIndexFile)); err != nil {
-		t.Fatalf("pushed __sealed|.didx missing: %v", err)
+	if _, err := os.Stat(filepath.Join(midSnap, chunkfmt.SealIndexFile)); err != nil {
+		t.Fatalf("pushed %s missing: %v", chunkfmt.SealIndexFile, err)
 	}
 
 	// 2. Pull from middle server -> dest datastore over real HTTP.

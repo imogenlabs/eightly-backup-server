@@ -92,7 +92,7 @@ func TestCloudPushAndRestorePreservesSealedBackup(t *testing.T) {
 	if pushRes.ChunksPushed != 2 {
 		t.Fatalf("ChunksPushed = %d, want 2", pushRes.ChunksPushed)
 	}
-	// Verify __sealed|.didx survived into the bucket object key and index.json went up last.
+	// Verify seal\pieces.didx survived into the bucket object key and index.json went up last.
 	idxKey := tgt.key("host", "vault", ts, sealedIndexName)
 	if _, ok := bucket.objects[idxKey]; !ok {
 		t.Fatalf("bucket missing key %q", idxKey)

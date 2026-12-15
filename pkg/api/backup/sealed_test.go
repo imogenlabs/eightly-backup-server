@@ -104,9 +104,12 @@ func TestSealedSession_UploadAllowlistAndCaps(t *testing.T) {
 		{"blob", "seal-archive-1001.blob"},
 		{"blob", "SEAL.BLOB"},
 		{"dynamic-index", "taxes__2026.txt.didx"},
-		{"dynamic-index", "__sealed.didx"},
+		{"dynamic-index", `seal\pieces.DIDX`},
+		{"dynamic-index", `SEAL\pieces.didx`},
+		{"dynamic-index", `seal\pieces.fidx`},
+		{"dynamic-index", "seal/pieces.didx"},
 		{"fixed-index", "disk0.fidx"},
-		{"fixed-index", "__sealed|.fidx"},
+		{"fixed-index", `seal\pieces.fidx`},
 	}
 	for _, tc := range rejected {
 		u := "/api/backup/" + sid + "/" + tc.action + "?filename=" + url.QueryEscape(tc.name)
@@ -136,18 +139,18 @@ func TestSealedSession_UploadAllowlistAndCaps(t *testing.T) {
 		t.Fatalf("64 KiB seal.blob: want 200, got %d: %s", wOK.Code, wOK.Body.String())
 	}
 
-	// __sealed|.didx succeeds once and is refused on a second upload.
+	// seal\pieces.didx succeeds once and is refused on a second upload.
 	didx, _ := makeSealedDidx(t, [][]byte{[]byte("sealed-piece-1")})
-	didxURL := "/api/backup/" + sid + "/dynamic-index?filename=" + url.QueryEscape(session.SealedIndexFile)
+	didxURL := "/api/backup/" + sid + "/dynamic-index?filename=" + url.QueryEscape(chunkfmt.SealIndexFile)
 	wIdx1 := httptest.NewRecorder()
 	mux.ServeHTTP(wIdx1, httptest.NewRequest(http.MethodPost, didxURL, bytes.NewReader(didx)))
 	if wIdx1.Code != http.StatusOK {
-		t.Fatalf("first __sealed|.didx: want 200, got %d: %s", wIdx1.Code, wIdx1.Body.String())
+		t.Fatalf("first %s: want 200, got %d: %s", chunkfmt.SealIndexFile, wIdx1.Code, wIdx1.Body.String())
 	}
 	wIdx2 := httptest.NewRecorder()
 	mux.ServeHTTP(wIdx2, httptest.NewRequest(http.MethodPost, didxURL, bytes.NewReader(didx)))
 	if wIdx2.Code != http.StatusConflict {
-		t.Fatalf("second __sealed|.didx: want 409, got %d: %s", wIdx2.Code, wIdx2.Body.String())
+		t.Fatalf("second %s: want 409, got %d: %s", chunkfmt.SealIndexFile, wIdx2.Code, wIdx2.Body.String())
 	}
 }
 
@@ -172,7 +175,7 @@ func TestSealedSession_FinishEnforcesCompletenessAndEndToEndUpload(t *testing.T)
 		}
 	}
 
-	// Upload seal.blob and seal-archive-0001.blob, still missing __sealed|.didx -> 400.
+	// Upload seal.blob and seal-archive-0001.blob, still missing seal\pieces.didx -> 400.
 	for name, body := range map[string][]byte{
 		session.SealedHeaderFile: makeValidSealHeaderForAPI(t, 3),
 		"seal-archive-0001.blob": []byte("sealed-archive-part-1"),
@@ -186,19 +189,19 @@ func TestSealedSession_FinishEnforcesCompletenessAndEndToEndUpload(t *testing.T)
 	w = httptest.NewRecorder()
 	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/backup/"+sid+"/finish", nil))
 	if w.Code != http.StatusBadRequest {
-		t.Fatalf("finish without __sealed|.didx: want 400, got %d: %s", w.Code, w.Body.String())
+		t.Fatalf("finish without %s: want 400, got %d: %s", chunkfmt.SealIndexFile, w.Code, w.Body.String())
 	}
 
-	// Upload part 0003 (leaving gap at 0002) and __sealed|.didx -> Finish must still fail 400.
+	// Upload part 0003 (leaving gap at 0002) and seal\pieces.didx -> Finish must still fail 400.
 	rw := httptest.NewRecorder()
 	mux.ServeHTTP(rw, httptest.NewRequest(http.MethodPost, "/api/backup/"+sid+"/blob?filename=seal-archive-0003.blob", bytes.NewReader([]byte("part-3"))))
 	if rw.Code != http.StatusOK {
 		t.Fatalf("upload part 3: want 200, got %d", rw.Code)
 	}
 	rw = httptest.NewRecorder()
-	mux.ServeHTTP(rw, httptest.NewRequest(http.MethodPost, "/api/backup/"+sid+"/dynamic-index?filename="+url.QueryEscape(session.SealedIndexFile), bytes.NewReader(didx)))
+	mux.ServeHTTP(rw, httptest.NewRequest(http.MethodPost, "/api/backup/"+sid+"/dynamic-index?filename="+url.QueryEscape(chunkfmt.SealIndexFile), bytes.NewReader(didx)))
 	if rw.Code != http.StatusOK {
-		t.Fatalf("upload __sealed|.didx: want 200, got %d: %s", rw.Code, rw.Body.String())
+		t.Fatalf("upload %s: want 200, got %d: %s", chunkfmt.SealIndexFile, rw.Code, rw.Body.String())
 	}
 	w = httptest.NewRecorder()
 	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/backup/"+sid+"/finish", nil))
@@ -206,7 +209,7 @@ func TestSealedSession_FinishEnforcesCompletenessAndEndToEndUpload(t *testing.T)
 		t.Fatalf("finish with archive gap: want 400, got %d: %s", w.Code, w.Body.String())
 	}
 
-	// Fill the gap (0002) and Finish -> 200, manifest carries path_format=3 and __sealed|.didx.
+	// Fill the gap (0002) and Finish -> 200, manifest carries path_format=3 and seal\pieces.didx.
 	rw = httptest.NewRecorder()
 	mux.ServeHTTP(rw, httptest.NewRequest(http.MethodPost, "/api/backup/"+sid+"/blob?filename=seal-archive-0002.blob", bytes.NewReader([]byte("part-2"))))
 	if rw.Code != http.StatusOK {
@@ -220,8 +223,8 @@ func TestSealedSession_FinishEnforcesCompletenessAndEndToEndUpload(t *testing.T)
 
 	cfg := h.stores.Get("test-store")
 	snapDir := filepath.Join(cfg.Path, "host", "vault", "2026-06-01T11:00:00Z")
-	if _, err := os.Stat(filepath.Join(snapDir, session.SealedIndexFile)); err != nil {
-		t.Fatalf("__sealed|.didx missing on disk: %v", err)
+	if _, err := os.Stat(filepath.Join(snapDir, chunkfmt.SealIndexFile)); err != nil {
+		t.Fatalf("%s missing on disk: %v", chunkfmt.SealIndexFile, err)
 	}
 	m, err := chunkfmt.ReadManifest(snapDir)
 	if err != nil {
@@ -232,15 +235,15 @@ func TestSealedSession_FinishEnforcesCompletenessAndEndToEndUpload(t *testing.T)
 	}
 	foundIndex := false
 	for _, f := range m.Files {
-		if f.Filename == session.SealedIndexFile {
+		if f.Filename == chunkfmt.SealIndexFile {
 			foundIndex = true
 		}
 	}
 	if !foundIndex {
-		t.Fatalf("manifest missing %s: %+v", session.SealedIndexFile, m.Files)
+		t.Fatalf("manifest missing %s: %+v", chunkfmt.SealIndexFile, m.Files)
 	}
 
-	// known-chunks reads __sealed|.didx cleanly and returns both sealed piece digests.
+	// known-chunks reads seal\pieces.didx cleanly and returns both sealed piece digests.
 	kw := httptest.NewRecorder()
 	mux.ServeHTTP(kw, httptest.NewRequest(http.MethodGet, "/api/backup/known-chunks/test-store/host/vault", nil))
 	if kw.Code != http.StatusOK {

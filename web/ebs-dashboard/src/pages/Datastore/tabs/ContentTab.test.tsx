@@ -57,7 +57,7 @@ describe('ContentTab', () => {
     expect(within(sealedRow).getByText('Sealed: files are listed by the agent')).toBeTruthy();
     expect(within(sealedRow).getByText(formatBytes(sealedSize))).toBeTruthy();
     expect(within(sealedRow).getByText(formatDate(sealedTime))).toBeTruthy();
-    expect(sealedRow.textContent).not.toContain('__sealed|.didx');
+    expect(sealedRow.textContent).not.toContain('seal\\pieces.didx');
     expect(sealedRow.textContent).not.toContain('seal.blob');
 
     const plainCell = screen.getByText('host/laptop');

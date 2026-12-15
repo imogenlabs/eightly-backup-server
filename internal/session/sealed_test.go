@@ -53,7 +53,7 @@ func TestSealedNameValidation(t *testing.T) {
 	if !ValidSealedIndexName(chunkfmt.SealIndexFile) {
 		t.Errorf("ValidSealedIndexName(%s) = false, want true", chunkfmt.SealIndexFile)
 	}
-	for _, name := range []string{"", "a.didx", "__sealed.didx", "__sealed|.DIDX", "__sealed|.fidx", "etc__passwd.didx"} {
+	for _, name := range []string{"", "a.didx", `seal\pieces.DIDX`, `SEAL\pieces.didx`, `seal\pieces.fidx`, "seal/pieces.didx", "etc__passwd.didx"} {
 		if ValidSealedIndexName(name) {
 			t.Errorf("ValidSealedIndexName(%q) = true, want false", name)
 		}
