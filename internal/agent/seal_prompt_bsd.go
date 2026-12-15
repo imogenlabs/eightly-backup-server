@@ -21,7 +21,7 @@ func readPasswordFromTerminal(f *os.File) (string, bool, error) {
 	if err := unix.IoctlSetTermios(fd, unix.TIOCSETA, &noEcho); err != nil {
 		return "", true, err
 	}
-	defer func() { _ = unix.IoctlSetTermios(fd, unix.TIOCSETA, state) }()
+	defer withTerminalSignalRestore(func() { _ = unix.IoctlSetTermios(fd, unix.TIOCSETA, state) }, os.Interrupt, unix.SIGTERM)()
 	pw, err := readLineExact(f)
 	return pw, true, err
 }

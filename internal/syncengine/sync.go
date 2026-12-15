@@ -14,6 +14,7 @@ import (
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
+	"github.com/imogenlabs/eightly-backup-server/internal/session"
 )
 
 // RemotePuller is the read surface the engine needs from a remote EBS. The
@@ -226,6 +227,12 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 		}
 		if err := os.WriteFile(filepath.Join(tmpDir, filepath.Base(f.Filename)), data, 0o644); err != nil {
 			return err
+		}
+	}
+
+	if manifest.PathFormat == chunkfmt.PathFormatSealed {
+		if err := session.ValidateSealedDir(tmpDir); err != nil {
+			return fmt.Errorf("invalid sealed snapshot layout: %w", err)
 		}
 	}
 

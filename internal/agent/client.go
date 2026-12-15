@@ -74,6 +74,19 @@ func newClient(host string, port int, token, pinned string, allowPrivate bool) *
 	return c
 }
 
+type httpStatusError struct {
+	StatusCode int
+	Path       string
+	Status     string
+	Body       string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("%s returned %s: %s", e.Path, e.Status, e.Body)
+}
+
+var errResponseTooLarge = errors.New("response exceeds maximum allowed size")
+
 func (c *client) do(req *http.Request) (*http.Response, error) {
 	if c.initErr != nil {
 		return nil, c.initErr
@@ -98,7 +111,12 @@ func (c *client) do(req *http.Request) (*http.Response, error) {
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		resp.Body.Close()
-		return nil, fmt.Errorf("%s returned %s: %s", req.URL.Path, resp.Status, strings.TrimSpace(string(b)))
+		return nil, &httpStatusError{
+			StatusCode: resp.StatusCode,
+			Path:       req.URL.Path,
+			Status:     resp.Status,
+			Body:       strings.TrimSpace(string(b)),
+		}
 	}
 	return resp, nil
 }
@@ -110,12 +128,16 @@ func (c *client) getJSON(path string, out interface{}) error {
 		return err
 	}
 	defer resp.Body.Close()
+	raw, err := readAllCapped(resp.Body, maxManifestDownloadBytes, path)
+	if err != nil {
+		return err
+	}
 	var env struct {
 		Success bool            `json:"success"`
 		Data    json.RawMessage `json:"data"`
 		Error   string          `json:"error"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+	if err := json.Unmarshal(raw, &env); err != nil {
 		return err
 	}
 	if !env.Success {
@@ -316,7 +338,7 @@ func readAllCapped(r io.Reader, maxBytes int64, what string) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("%s exceeds maximum allowed size of %d bytes", what, maxBytes)
+		return nil, fmt.Errorf("%w: %s exceeds maximum allowed size of %d bytes", errResponseTooLarge, what, maxBytes)
 	}
 	return data, nil
 }

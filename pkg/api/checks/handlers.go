@@ -3,7 +3,9 @@ package checks
 import (
 	"crypto/ed25519"
 	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -189,13 +191,37 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName
 	}
 
 	snapDir := filepath.Join(cfg.Path, backupType, backupID, backupTime)
-	sealed := isSealedSnapshot(snapDir)
+	manifestData, err := os.ReadFile(filepath.Join(snapDir, "index.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			auth.LogSecurityEvent(r, "checks.report_refused", uid, "backup not found")
+			writeErr(w, http.StatusNotFound, "backup not found")
+			return
+		}
+		log.Printf("[checks] read manifest for %s/%s/%s/%s failed: %v", storeName, backupType, backupID, backupTime, err)
+		writeErr(w, http.StatusInternalServerError, "could not record check")
+		return
+	}
+	sum := sha256.Sum256(manifestData)
+	actualHash := hex.EncodeToString(sum[:])
+	if strings.ToLower(strings.TrimSpace(req.ManifestSHA256)) != actualHash {
+		auth.LogSecurityEvent(r, "checks.report_refused", uid, "manifest hash mismatch")
+		writeErr(w, http.StatusConflict, "manifest hash does not match the backup on disk")
+		return
+	}
+	manifest, err := chunkfmt.ParseManifest(manifestData)
+	if err != nil {
+		auth.LogSecurityEvent(r, "checks.report_refused", uid, "backup manifest cannot be parsed")
+		writeErr(w, http.StatusBadRequest, "invalid check report: backup manifest cannot be parsed")
+		return
+	}
+	sealed := manifest.PathFormat == chunkfmt.PathFormatSealed
 
 	summary := req.Summary
 	var keyUsed string
 	if sealed {
-		summary = sealedCheckSummary(req.Outcome, req.FilesChecked, req.FilesTotal, req.FailedCount)
-		keyUsed = h.provenSealedKeyUsed(snapDir, storeName, backupType, backupID, backupTime, req)
+		summary = sealedCheckSummary(req.Outcome, req.Sample, req.FilesChecked, req.FilesTotal, req.FailedCount)
+		keyUsed = h.provenSealedKeyUsed(snapDir, manifest, storeName, backupType, backupID, backupTime, req)
 	} else {
 		keyUsed = h.provenKeyUsed(cfg.Path, storeName, backupType, backupID, backupTime, req)
 	}
@@ -359,15 +385,10 @@ func (h *Handler) provenKeyUsed(storePath, storeName, backupType, backupID, back
 
 const maxSealHeaderRead = 64 << 10
 
-func isSealedSnapshot(snapDir string) bool {
-	m, err := chunkfmt.ReadManifest(snapDir)
-	return err == nil && m.PathFormat == chunkfmt.PathFormatSealed
-}
-
 // provenSealedKeyUsed verifies a sealed backup check report's Ed25519
 // seal_proof against the backup's seal.blob check_public_key within the
 // 15-minute window. Only "password" or "recovery_key" is accepted.
-func (h *Handler) provenSealedKeyUsed(snapDir, storeName, backupType, backupID, backupTime string, req reportRequest) string {
+func (h *Handler) provenSealedKeyUsed(snapDir string, manifest *chunkfmt.Manifest, storeName, backupType, backupID, backupTime string, req reportRequest) string {
 	if (req.KeyUsed != "password" && req.KeyUsed != "recovery_key") || req.SealProof == "" || req.ClaimedAt == nil {
 		return ""
 	}
@@ -384,8 +405,24 @@ func (h *Handler) provenSealedKeyUsed(snapDir, storeName, backupType, backupID, 
 	}
 	defer f.Close()
 	hdrBytes, err := io.ReadAll(io.LimitReader(f, maxSealHeaderRead+1))
-	if err != nil {
+	if err != nil || len(hdrBytes) > maxSealHeaderRead {
 		return ""
+	}
+	if manifest != nil && len(manifest.Files) > 0 {
+		var hdrEntry *chunkfmt.ManifestFile
+		for i := range manifest.Files {
+			if manifest.Files[i].Filename == chunkfmt.SealHeaderFile {
+				hdrEntry = &manifest.Files[i]
+				break
+			}
+		}
+		if hdrEntry == nil || hdrEntry.CSum == "" || int64(len(hdrBytes)) != hdrEntry.Size {
+			return ""
+		}
+		hdrSum := sha256.Sum256(hdrBytes)
+		if !strings.EqualFold(hex.EncodeToString(hdrSum[:]), hdrEntry.CSum) {
+			return ""
+		}
 	}
 	hdr, err := chunkfmt.ParseSealHeader(hdrBytes)
 	if err != nil {
@@ -412,8 +449,8 @@ func (h *Handler) provenSealedKeyUsed(snapDir, storeName, backupType, backupID, 
 
 // sealedCheckSummary builds a server-authored summary for a sealed backup
 // check purely from outcome and counts, never storing agent-supplied text.
-func sealedCheckSummary(outcome bkp.CheckOutcome, filesChecked, filesTotal, failedCount int64) string {
-	sampled := filesTotal > 0 && filesChecked < filesTotal
+func sealedCheckSummary(outcome bkp.CheckOutcome, sample bool, filesChecked, filesTotal, failedCount int64) string {
+	sampled := sample || (filesTotal > 0 && filesChecked < filesTotal)
 	switch outcome {
 	case bkp.CheckOutcomeAllCameBack:
 		if sampled {

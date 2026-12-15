@@ -200,6 +200,7 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 				names[encodeIndexName(f.rel)] = displayPath(f)
 			}
 			for _, vol := range streamed {
+				seenVolFiles := map[string]bool{}
 				n, vskipped, verr := streamVolumeWithLinkReaderFn(vol, rec, func(rel string, r io.Reader, linkTo string, openLink func(string) (io.ReadCloser, error)) error {
 					name := encodeIndexName(rel)
 					if prev, dup := names[name]; dup {
@@ -215,6 +216,9 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 					srcReader := r
 					var closer io.Closer
 					if linkTo != "" {
+						if linkTo == rel || !seenVolFiles[linkTo] {
+							return fmt.Errorf("back up %s: it is a hard link to %s, which was not in the stream before it", rel, linkTo)
+						}
 						rc, lerr := openLink(linkTo)
 						if lerr != nil {
 							return fmt.Errorf("back up %s: %w", rel, lerr)
@@ -234,6 +238,9 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 							return serr
 						}
 						return fmt.Errorf("back up %s: %w", rel, serr)
+					}
+					if linkTo == "" {
+						seenVolFiles[rel] = true
 					}
 					archiveFiles = append(archiveFiles, sf)
 					result.BytesRead += sf.Size
@@ -272,6 +279,9 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 			kinds = "symbolic links, sockets and devices are not backed up on Windows"
 		}
 		logf("skipped %d %s (%s)", result.Skipped, what, kinds)
+	}
+	if result.Files == 0 && rec.links == 0 && rec.dirs == 0 {
+		return nil, fmt.Errorf("nothing was backed up: every item found was skipped")
 	}
 	if rec.conflict != nil {
 		return nil, rec.conflict

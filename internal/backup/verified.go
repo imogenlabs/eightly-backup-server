@@ -389,16 +389,15 @@ func indexFilesProblem(snapPath string, manifestData []byte) (problem string, ok
 		return "", false
 	}
 	for _, mf := range m.Files {
-		name := strings.ToLower(mf.Filename)
-		if !strings.HasSuffix(name, ".fidx") && !strings.HasSuffix(name, ".didx") {
+		if strings.EqualFold(mf.Filename, "index.json") {
 			continue
 		}
 		fi, err := os.Stat(filepath.Join(snapPath, mf.Filename))
 		if err != nil {
-			return fmt.Sprintf("index file %s of %s is no longer there: %v", mf.Filename, snapPath, err), true
+			return fmt.Sprintf("backup file %s of %s is no longer there: %v", mf.Filename, snapPath, err), true
 		}
 		if fi.Size() != mf.Size {
-			return fmt.Sprintf("index file %s of %s is %d bytes, the manifest says %d", mf.Filename, snapPath, fi.Size(), mf.Size), true
+			return fmt.Sprintf("backup file %s of %s is %d bytes, the manifest says %d", mf.Filename, snapPath, fi.Size(), mf.Size), true
 		}
 	}
 	return "", true

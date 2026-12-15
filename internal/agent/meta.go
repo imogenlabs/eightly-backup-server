@@ -425,7 +425,11 @@ func (c *capReader) Read(p []byte) (int, error) {
 }
 
 func checkMetaEntry(e metaEntry) error {
-	if !validRestorePath(e.Path) {
+	return checkMetaEntryForOS(e, runtime.GOOS)
+}
+
+func checkMetaEntryForOS(e metaEntry, goos string) error {
+	if !validRestorePathForOS(e.Path, goos) {
 		return fmt.Errorf("unsafe path %q", e.Path)
 	}
 	switch e.Kind {
@@ -444,7 +448,7 @@ func checkMetaEntry(e metaEntry) error {
 		if e.Kind != kindFile {
 			return fmt.Errorf("%q: only a file can be a hard link", e.Path)
 		}
-		if !validRestorePath(e.Hard) || e.Hard == e.Path {
+		if !validRestorePathForOS(e.Hard, goos) || e.Hard == e.Path {
 			return fmt.Errorf("%q: bad hard link to %q", e.Path, e.Hard)
 		}
 	}
@@ -479,13 +483,17 @@ func checkMetaEntry(e metaEntry) error {
 // stays inside the restore folder. On Windows, where a backslash separates
 // folders and a colon names a drive or stream, neither may appear in a name.
 func validRestorePath(p string) bool {
+	return validRestorePathForOS(p, runtime.GOOS)
+}
+
+func validRestorePathForOS(p, goos string) bool {
 	if p == "" || p == "." || strings.ContainsRune(p, 0) {
 		return false
 	}
 	if path.IsAbs(p) || path.Clean(p) != p || p == ".." || strings.HasPrefix(p, "../") {
 		return false
 	}
-	return runtime.GOOS != "windows" || !strings.ContainsAny(p, `\:`)
+	return goos != "windows" || !strings.ContainsAny(p, `\:`)
 }
 
 // sortedByDepth returns the paths parents first.

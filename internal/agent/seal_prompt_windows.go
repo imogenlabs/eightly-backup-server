@@ -18,7 +18,7 @@ func readPasswordFromTerminal(f *os.File) (string, bool, error) {
 	if err := windows.SetConsoleMode(h, noEcho); err != nil {
 		return "", true, err
 	}
-	defer func() { _ = windows.SetConsoleMode(h, mode) }()
+	defer withTerminalSignalRestore(func() { _ = windows.SetConsoleMode(h, mode) }, os.Interrupt)()
 	pw, err := readLineExact(f)
 	return pw, true, err
 }
