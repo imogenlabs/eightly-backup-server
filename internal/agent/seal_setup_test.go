@@ -287,3 +287,81 @@ func TestSealSetup_RemovesRecoveryKeyWhenSavingSettingsFails(t *testing.T) {
 		}
 	})
 }
+
+func TestSealSetup_RejectsSamePathAndExistingRecoveryKeyBeforePrompt(t *testing.T) {
+	dir := t.TempDir()
+	pwFile := filepath.Join(dir, "pw.txt")
+	if err := os.WriteFile(pwFile, []byte("distinct-paths-password-123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("same file with -replace", func(t *testing.T) {
+		same := filepath.Join(dir, "seal.json")
+		sameDirty := filepath.Join(dir, ".", "sub", "..", "seal.json")
+		_, err := SealSetup(Config{
+			SealPasswordFile: pwFile,
+			SealConfigFile:   same,
+		}, SealSetupOptions{
+			RecoveryKeyOut: sameDirty,
+			Replace:        true,
+		})
+		if err == nil || !errors.Is(err, ErrUsage) {
+			t.Fatalf("same path: want ErrUsage, got %v", err)
+		}
+		if _, statErr := os.Stat(same); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("same path should not create file %s (stat err = %v)", same, statErr)
+		}
+	})
+
+	t.Run("default settings path collides with recovery-key-out", func(t *testing.T) {
+		cfgDir := filepath.Join(dir, "default-cfg")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("EBS_AGENT_CONFIG_DIR", cfgDir)
+		defaultSettings, err := sealSettingsPath(Config{})
+		if err != nil {
+			t.Fatalf("sealSettingsPath: %v", err)
+		}
+		_, err = SealSetup(Config{
+			SealPasswordFile: pwFile,
+		}, SealSetupOptions{
+			RecoveryKeyOut: defaultSettings,
+			Replace:        true,
+		})
+		if err == nil || !errors.Is(err, ErrUsage) {
+			t.Fatalf("default settings collision: want ErrUsage, got %v", err)
+		}
+		if _, statErr := os.Stat(defaultSettings); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("default settings collision should not create %s (stat err = %v)", defaultSettings, statErr)
+		}
+	})
+
+	t.Run("existing recovery key refused as ErrUsage before password prompt", func(t *testing.T) {
+		t.Setenv(sealPasswordEnv, "")
+		_ = os.Unsetenv(sealPasswordEnv)
+
+		existingRK := filepath.Join(dir, "already-exists.txt")
+		if err := os.WriteFile(existingRK, []byte("keep-original"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var promptBuf strings.Builder
+		_, err := SealSetup(Config{
+			SealConfigFile: filepath.Join(dir, "new-seal.json"),
+		}, SealSetupOptions{
+			RecoveryKeyOut: existingRK,
+			Stdin:          strings.NewReader(""),
+			PromptOut:      &promptBuf,
+		})
+		if err == nil || !errors.Is(err, ErrUsage) {
+			t.Fatalf("existing recovery key: want ErrUsage, got %v", err)
+		}
+		if promptBuf.Len() != 0 {
+			t.Fatalf("prompted for password despite existing recovery key: %q", promptBuf.String())
+		}
+		got, _ := os.ReadFile(existingRK)
+		if string(got) != "keep-original" {
+			t.Fatalf("existing recovery key modified: %q", string(got))
+		}
+	})
+}
