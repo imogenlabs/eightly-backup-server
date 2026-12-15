@@ -283,7 +283,7 @@ func checkOneBackup(store ds.Config, tgt recoveryTarget, src *bkp.DryRunSource, 
 
 	if m.PathFormat == chunkfmt.PathFormatSealed {
 		rec.Outcome = bkp.CheckOutcomeCouldNotCheck
-		rec.Summary = "this backup is sealed; only the machine with its passphrase can run a recovery check"
+		rec.Summary = "this backup is sealed; only the machine with its sealing password or sealing recovery key can run a recovery check"
 		return rec, true
 	}
 	if m.PathFormat != 0 && m.PathFormat != chunkfmt.PathFormatEscaped {

@@ -294,6 +294,10 @@ func (h *Handler) handleUploadBlob(w http.ResponseWriter, r *http.Request, sess 
 		}
 		return
 	}
+	if session.ValidSealedBlobName(filename) {
+		writeErr(w, http.StatusBadRequest, "invalid blob filename")
+		return
+	}
 	h.saveFile(w, r, sess, filename, maxSize)
 }
 
@@ -308,7 +312,7 @@ func (h *Handler) handleUploadFile(w http.ResponseWriter, r *http.Request, sess 
 			writeErr(w, http.StatusBadRequest, "invalid index filename for sealed backup")
 			return
 		}
-	} else if !validFilename(filename, ext) {
+	} else if !validFilename(filename, ext) || session.ValidSealedIndexName(filename) {
 		writeErr(w, http.StatusBadRequest, "invalid filename (must end with "+ext+")")
 		return
 	}

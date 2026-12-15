@@ -3,6 +3,7 @@ package session
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -65,13 +66,19 @@ func ValidateSealedDir(snapDir string) error {
 		if e.IsDir() {
 			return errors.New("unexpected directory in sealed backup")
 		}
+		if e.Type()&os.ModeSymlink != 0 {
+			return errors.New("unexpected symlink in sealed backup")
+		}
+		info, ierr := e.Info()
+		if ierr != nil {
+			return fmt.Errorf("stat sealed backup entry: %w", ierr)
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("unexpected non-regular file in sealed backup")
+		}
 		name := e.Name()
 		switch {
 		case name == SealedHeaderFile:
-			info, ierr := e.Info()
-			if ierr != nil {
-				return fmt.Errorf("stat %s: %w", SealedHeaderFile, ierr)
-			}
 			if info.Size() > MaxSealedHeaderBytes {
 				return fmt.Errorf("%s exceeds %d bytes", SealedHeaderFile, MaxSealedHeaderBytes)
 			}
@@ -108,9 +115,23 @@ func ValidateSealedDir(snapDir string) error {
 		}
 		return errors.New("archive parts are not contiguous from 0001")
 	}
-	headerBytes, err := os.ReadFile(filepath.Join(snapDir, SealedHeaderFile))
+	headerPath := filepath.Join(snapDir, SealedHeaderFile)
+	hf, err := os.Open(headerPath)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", SealedHeaderFile, err)
+	}
+	defer hf.Close()
+	if hfi, err := hf.Stat(); err != nil {
+		return fmt.Errorf("stat %s: %w", SealedHeaderFile, err)
+	} else if !hfi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", SealedHeaderFile)
+	}
+	headerBytes, err := io.ReadAll(io.LimitReader(hf, MaxSealedHeaderBytes+1))
+	if err != nil {
+		return fmt.Errorf("read %s: %w", SealedHeaderFile, err)
+	}
+	if len(headerBytes) > MaxSealedHeaderBytes {
+		return fmt.Errorf("%s exceeds %d bytes", SealedHeaderFile, MaxSealedHeaderBytes)
 	}
 	hdr, err := chunkfmt.ParseSealHeader(headerBytes)
 	if err != nil {
