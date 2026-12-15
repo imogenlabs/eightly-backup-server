@@ -371,6 +371,12 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 	// Settle hard-linked files (only nlink > 1 files were deferred) and spill them.
 	if len(hardLinkPending) > 0 {
 		rec.entries = hardLinkPending
+		if rec.seen == nil {
+			rec.seen = make(map[string]string, len(hardLinkPending))
+		}
+		for _, e := range hardLinkPending {
+			rec.seen[e.Path] = e.Kind
+		}
 		rec.settleHardLinks()
 		for _, e := range rec.entries {
 			if err := spillMeta(e); err != nil {
@@ -378,6 +384,7 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 			}
 		}
 		rec.entries = nil
+		rec.seen = nil
 		hardLinkPending = nil
 	}
 

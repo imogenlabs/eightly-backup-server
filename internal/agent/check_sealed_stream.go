@@ -292,6 +292,11 @@ func executeSpilledFormat4Restore(c *client, cfg Config, id, ts string, spilled 
 		return result, false, err
 	}
 
+	hardLeader, leaderSet, err := resolveStreamHardLinks(spilled.hardFollow)
+	if err != nil {
+		return result, false, err
+	}
+
 	// Step 2: Stream files in piece-stream order, verifying SHA-256 of every file.
 	cache := newSealedPieceCache(c, cfg.Datastore, spilled.layout.key, sealedPieceCacheCap)
 	filesF, err := os.Open(spilled.filesPath)
@@ -300,6 +305,20 @@ func executeSpilledFormat4Restore(c *client, cfg Config, id, ts string, spilled 
 	}
 	defer filesF.Close()
 	fbr := bufio.NewReaderSize(filesF, 64<<10)
+
+	type streamLeaderMeta struct {
+		size    int64
+		wantSum string
+	}
+	type deferredHardLink struct {
+		rel      string
+		lead     string
+		size     int64
+		startOff int64
+		wantSum  string
+	}
+	leaderInfo := make(map[string]streamLeaderMeta, len(leaderSet))
+	var deferredLinks []deferredHardLink
 
 	var (
 		lenBuf  [4]byte
@@ -328,6 +347,16 @@ func executeSpilledFormat4Restore(c *client, cfg Config, id, ts string, spilled 
 		if size == 0 && wantSum != emptyFileSHA256 {
 			return result, true, fmt.Errorf("%s: empty file SHA-256 mismatch", rel)
 		}
+		if lead, isFollower := hardLeader[rel]; isFollower {
+			deferredLinks = append(deferredLinks, deferredHardLink{
+				rel:      rel,
+				lead:     lead,
+				size:     size,
+				startOff: startOff,
+				wantSum:  wantSum,
+			})
+			continue
+		}
 
 		name := filepath.FromSlash(rel)
 		if !cfg.Overwrite {
@@ -344,9 +373,57 @@ func executeSpilledFormat4Restore(c *client, cfg Config, id, ts string, spilled 
 		if err := writeStreamedSealedFile(root, name, rel, size, wantSum, slices, cache, cfg.Overwrite); err != nil {
 			return result, isSealedDataErr(err), fmt.Errorf("%s: %w", rel, err)
 		}
+		if leaderSet[rel] {
+			leaderInfo[rel] = streamLeaderMeta{size: size, wantSum: wantSum}
+			result.note(root, name)
+		}
 		result.BytesWritten += size
 		result.Files++
 		logf("restored %s", rel)
+	}
+
+	// Step 2b: Restore hard-link followers by linking to their published leader.
+	linkedFollowers := make(map[string]bool, len(deferredLinks))
+	for _, df := range deferredLinks {
+		li, ok := leaderInfo[df.lead]
+		if !ok {
+			return result, false, fmt.Errorf("refusing to restore: %q is a hard link to %q, which is not a file in the backup", df.rel, df.lead)
+		}
+		name := filepath.FromSlash(df.rel)
+		before, lerr := root.Lstat(name)
+		if lerr == nil {
+			if !cfg.Overwrite {
+				return result, false, fmt.Errorf("refusing to restore: %s already exists (pass -overwrite to replace)", df.rel)
+			}
+		} else {
+			before = nil
+		}
+		if li.size == df.size && li.wantSum == df.wantSum {
+			err := linkToLeader(root, df.rel, df.lead, before, cfg.Overwrite, result)
+			if err == nil {
+				result.HardLinks++
+				result.Files++
+				linkedFollowers[df.rel] = true
+				logf("restored %s", df.rel)
+				continue
+			}
+			if errors.Is(err, errNoHardLink) {
+				result.Unlinked++
+				result.leftOff(LeftHardLinks, df.rel)
+			} else {
+				return result, false, fmt.Errorf("%s: %w", df.rel, err)
+			}
+		}
+		slices, err := spilled.pieceDisk.LookupRange(df.startOff, df.size)
+		if err != nil {
+			return result, true, fmt.Errorf("%s: %w", df.rel, err)
+		}
+		if err := writeStreamedSealedFile(root, name, df.rel, df.size, df.wantSum, slices, cache, cfg.Overwrite); err != nil {
+			return result, isSealedDataErr(err), fmt.Errorf("%s: %w", df.rel, err)
+		}
+		result.BytesWritten += df.size
+		result.Files++
+		logf("restored %s", df.rel)
 	}
 
 	// Step 3: Restore symbolic links (on Unix).
@@ -390,7 +467,7 @@ func executeSpilledFormat4Restore(c *client, cfg Config, id, ts string, spilled 
 	}
 
 	// Step 4: Apply file and folder metadata streaming from meta.bin.
-	if err := applySpilledMetadata(root, spilled.metaPath, pol, result); err != nil {
+	if err := applySpilledMetadata(root, spilled.metaPath, pol, linkedFollowers, result); err != nil {
 		return result, false, err
 	}
 
@@ -459,7 +536,33 @@ type dirMetaOffset struct {
 	off   int64
 }
 
-func applySpilledMetadata(root *os.Root, metaPath string, pol metaPolicy, res *RestoreResult) error {
+func resolveStreamHardLinks(hardFollow map[string]string) (map[string]string, map[string]bool, error) {
+	if len(hardFollow) == 0 {
+		return nil, nil, nil
+	}
+	leaderOf := make(map[string]string, len(hardFollow))
+	leaders := make(map[string]bool)
+	for p := range hardFollow {
+		seen := map[string]bool{p: true}
+		cur := hardFollow[p]
+		for cur != "" {
+			if seen[cur] {
+				return nil, nil, fmt.Errorf("refusing to restore: hard link cycle involving %q", p)
+			}
+			seen[cur] = true
+			next, hasNext := hardFollow[cur]
+			if !hasNext || next == "" {
+				break
+			}
+			cur = next
+		}
+		leaderOf[p] = cur
+		leaders[cur] = true
+	}
+	return leaderOf, leaders, nil
+}
+
+func applySpilledMetadata(root *os.Root, metaPath string, pol metaPolicy, linkedFollowers map[string]bool, res *RestoreResult) error {
 	f, err := os.Open(metaPath)
 	if err != nil {
 		return err
@@ -497,6 +600,9 @@ func applySpilledMetadata(root *os.Root, metaPath string, pol metaPolicy, res *R
 		e = e.fromWire()
 		switch e.Kind {
 		case kindFile:
+			if linkedFollowers[e.Path] {
+				continue
+			}
 			applyOneStreamMeta(root, e, pol, res)
 		case kindDir:
 			dirOffsets = append(dirOffsets, dirMetaOffset{depth: strings.Count(e.Path, "/"), off: recOff})
