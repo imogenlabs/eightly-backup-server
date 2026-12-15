@@ -146,29 +146,16 @@ func encodeDynamicIndex(entries []chunkfmt.DynamicEntry) ([]byte, error) {
 // planted in dest included, can make it write or change anything outside dest.
 // Nothing already in dest is written over unless cfg.Overwrite is set.
 func Restore(cfg Config, timestamp, dest string, log func(string)) (res *RestoreResult, err error) {
+	return RestoreWithOptions(cfg, RestoreOptions{Timestamp: timestamp, Dest: dest}, log)
+}
+
+func restorePrepared(cfg Config, client *client, id string, prep *preparedRestore, dest string, log func(string)) (res *RestoreResult, err error) {
 	logf := func(f string, a ...interface{}) {
 		if log != nil {
 			log(fmt.Sprintf(f, a...))
 		}
 	}
-	id := cfg.BackupID
-	if id == "" {
-		id = hostname()
-	}
-	client := newRestoreClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
-
-	prep, err := prepareRestore(client, prepareOptions{
-		Datastore:  cfg.Datastore,
-		BackupType: "host",
-		BackupID:   id,
-		BackupTime: timestamp,
-		MasterKey:  cfg.MasterKey,
-		KeepLinks:  runtime.GOOS != "windows",
-	})
-	if err != nil {
-		return nil, err
-	}
-	timestamp = prep.timestamp
+	timestamp := prep.timestamp
 	verified, files, hdr, meta, plan := prep.verified, prep.files, prep.hdr, prep.meta, prep.plan
 
 	result := &RestoreResult{HasMetadata: meta != nil, Verified: verified, BackupID: id, BackupTime: timestamp}
@@ -278,14 +265,20 @@ func Restore(cfg Config, timestamp, dest string, log func(string)) (res *Restore
 		return nil, err
 	}
 
-	fetch := func(dig string) ([]byte, error) {
-		return fetchVerifiedChunk(client, cfg.Datastore, dig)
+	fetch := prep.fetch
+	if fetch == nil {
+		fetch = func(dig string) ([]byte, error) {
+			return fetchVerifiedChunk(client, cfg.Datastore, dig)
+		}
 	}
 	result.groups, result.followerOf, result.before = plan.groups, plan.leaderOf, plan.before
 	// Each file's own index is read once. Names that are hard links of another
 	// are restored after their first name, once it is in place.
-	getIndex := func(f restoreFile) ([]chunkfmt.DynamicEntry, error) {
-		return getValidatedIndex(client, cfg.Datastore, "host", id, timestamp, f)
+	getIndex := prep.getIndex
+	if getIndex == nil {
+		getIndex = func(f restoreFile) ([]chunkfmt.DynamicEntry, error) {
+			return getValidatedIndex(client, cfg.Datastore, "host", id, timestamp, f)
+		}
 	}
 	// Before a leader is written into an existing file with several names,
 	// every follower's index must be known to match (see inPlaceUnsafe).

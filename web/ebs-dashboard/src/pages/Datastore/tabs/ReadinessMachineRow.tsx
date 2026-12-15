@@ -77,10 +77,16 @@ export default function ReadinessMachineRow({
 
   const storage = machine.newest_storage_check;
   const recovery = machine.newest_recovery_check;
-  const isSealedStorageOnly =
-    machine.sealed && (!recovery || recovery.outcome === 'could_not_check');
+  const isSealedStorageOnly = machine.sealed && machine.state === 'storage_only';
+  const isUnprovenPass =
+    machine.state === 'unchecked' && recovery?.outcome === 'all_came_back';
+  const recoveryExplainsFailure =
+    recovery?.outcome === 'failed' || recovery?.outcome === 'left_off';
   const showReason =
-    !machine.green && recovery?.outcome === 'all_came_back' && Boolean(machine.reason);
+    !machine.green &&
+    !isSealedStorageOnly &&
+    !recoveryExplainsFailure &&
+    Boolean(machine.reason);
 
   const failedPaths = !machine.sealed && recovery?.failed_paths ? recovery.failed_paths : [];
   const visiblePaths = showAllFailed ? failedPaths : failedPaths.slice(0, COLLAPSE_AFTER);
@@ -150,8 +156,12 @@ export default function ReadinessMachineRow({
             <div className="flex items-center justify-between gap-2">
               <span className="font-medium text-foreground">Recovery check</span>
               {recovery ? (
-                <Badge variant="outline" className="text-[11px]" style={outcomeBadgeStyle(recovery.outcome)}>
-                  {recoveryOutcomeLabel(recovery.outcome)}
+                <Badge
+                  variant="outline"
+                  className="text-[11px]"
+                  style={outcomeBadgeStyle(isUnprovenPass ? 'could_not_check' : recovery.outcome)}
+                >
+                  {isUnprovenPass ? 'Key not proved' : recoveryOutcomeLabel(recovery.outcome)}
                 </Badge>
               ) : (
                 <span className="text-muted-foreground">Not checked yet</span>
@@ -160,7 +170,7 @@ export default function ReadinessMachineRow({
 
             {isSealedStorageOnly ? (
               <p className="text-foreground">
-                {`Storage checked ${storage ? formatDate(storage.received_at) : 'never'}. Test restores for sealed backups are not available yet.`}
+                {`Storage checked ${storage ? formatDate(storage.received_at) : 'never'}. A test restore of a sealed backup runs on the machine that holds its password.`}
               </p>
             ) : recovery ? (
               <div className="space-y-1 text-muted-foreground">
@@ -168,12 +178,20 @@ export default function ReadinessMachineRow({
                   Checked {formatDate(recovery.received_at)}
                   {' · '}
                   reported by <span className="text-foreground">{recovery.reporter}</span>
-                  {' · '}
-                  <span className="text-foreground">{recovery.sample ? 'sample checked' : 'full'}</span>
+                  {recovery.outcome !== 'could_not_check' && (
+                    <>
+                      {' · '}
+                      <span className="text-foreground">{recovery.sample ? 'sample checked' : 'full'}</span>
+                    </>
+                  )}
                 </p>
-                <p>
-                  Backup tested: <span className="text-foreground">{formatDate(recovery.backup_time)}</span>
-                </p>
+                {recovery.outcome === 'could_not_check' ? (
+                  recovery.summary && <p className="text-foreground">{recovery.summary}</p>
+                ) : (
+                  <p>
+                    Backup tested: <span className="text-foreground">{formatDate(recovery.backup_time)}</span>
+                  </p>
+                )}
                 {failedPaths.length > 0 && (
                   <div className="pt-1 space-y-1">
                     <p className="font-medium" style={{ color: 'var(--destructive)' }}>

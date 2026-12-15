@@ -70,9 +70,6 @@ const (
 	MaxFailedPaths   = 200
 	maxFailedPathLen = 512
 	maxSummaryLen    = 512
-	// pathFormatSealed is the manifest path_format for sealed backups whose
-	// filenames must never be stored in plaintext check records.
-	pathFormatSealed = 3
 )
 
 var (
@@ -177,8 +174,10 @@ func truncateUTF8(s string, maxBytes int) string {
 // RecordCheck validates rec against the backup snapshot in storeRoot and appends
 // it to the datastore's .ebs-checks.json file. ReceivedAt is always set from the
 // server clock. Keeps at most 10 newest records per backup (plus the newest
-// standing recovery failure when trimming would drop it) and drops records for
-// backups that no longer exist on disk.
+// standing recovery failure, the newest standing storage failure, the newest
+// decisive recovery check, and the newest passing storage check pushed past
+// the cap by non-decisive checks) and drops records for backups that no longer
+// exist on disk.
 func RecordCheck(storeRoot string, rec CheckRecord) error {
 	if err := prepareCheck(storeRoot, &rec); err != nil {
 		return err
@@ -265,7 +264,7 @@ func prepareCheck(storeRoot string, rec *CheckRecord) error {
 			return fmt.Errorf("%w: backup manifest cannot be parsed", ErrInvalidCheck)
 		}
 	}
-	if m.PathFormat == pathFormatSealed && len(rec.FailedPaths) > 0 {
+	if m.PathFormat == chunkfmt.PathFormatSealed && len(rec.FailedPaths) > 0 {
 		return fmt.Errorf("%w: failed_paths not allowed on sealed backups", ErrInvalidCheck)
 	}
 
@@ -454,13 +453,77 @@ func sortChecksNewestFirst(list []CheckRecord) {
 // trimBackupChecks keeps the newest maxChecksPerBackup records for one backup.
 // If the records being dropped include a recovery failure or left-off that is
 // still standing (no decisive full recovery pass of that backup is newer than
-// it in list), the newest such failure is kept at the end so readiness cannot
-// forget it.
+// it in list), or a storage failure that is still standing (no passing storage
+// check and no decisive full recovery pass of that backup is newer than it),
+// the newest of each is kept at the end so readiness cannot forget it.
 func trimBackupChecks(list []CheckRecord) []CheckRecord {
 	if len(list) <= maxChecksPerBackup {
 		return list
 	}
-	kept := list[:maxChecksPerBackup]
+	out := append([]CheckRecord(nil), list[:maxChecksPerBackup]...)
+	// Records past the cap that readiness still needs, kept in list order
+	// (newest first): a standing recovery failure, a standing storage failure,
+	// the newest decisive recovery check, and the newest passing storage check
+	// pushed past the cap by non-decisive checks (so a run of server
+	// could_not_check records on a sealed backup cannot evict it even when a
+	// decisive recovery check also exists).
+	extra := map[int]bool{}
+	for _, i := range []int{
+		standingDroppedRecoveryIndex(list),
+		standingDroppedStorageIndex(list),
+		droppedDecisiveRecoveryIndex(list),
+		droppedPassingStorageIndex(list),
+	} {
+		if i >= maxChecksPerBackup {
+			extra[i] = true
+		}
+	}
+	for i := maxChecksPerBackup; i < len(list); i++ {
+		if extra[i] {
+			out = append(out, list[i])
+		}
+	}
+	return out
+}
+
+// droppedDecisiveRecoveryIndex returns the index of the newest recovery check
+// that readiness treats as decisive (not could_not_check, not a keyless agent
+// pass), or -1 if there is none.
+func droppedDecisiveRecoveryIndex(list []CheckRecord) int {
+	for i := range list {
+		rec := &list[i]
+		if rec.Kind == CheckKindRecovery && rec.Outcome != CheckOutcomeCouldNotCheck && !unprovenAgentPass(rec) {
+			return i
+		}
+	}
+	return -1
+}
+
+// droppedPassingStorageIndex returns the index of the newest decisive storage
+// check when it passed (all_came_back), sits past maxChecksPerBackup, and
+// fewer than maxChecksPerBackup decisive records are newer than it. This
+// prevents repeated server could_not_check (or unproven) records on a sealed
+// backup from evicting its passing storage check, even when a decisive
+// recovery check also exists on that backup.
+func droppedPassingStorageIndex(list []CheckRecord) int {
+	decisiveBefore := 0
+	for i := range list {
+		rec := &list[i]
+		if rec.Outcome == CheckOutcomeCouldNotCheck || unprovenAgentPass(rec) {
+			continue
+		}
+		if rec.Kind == CheckKindStorage {
+			if rec.Outcome == CheckOutcomeAllCameBack && i >= maxChecksPerBackup && decisiveBefore < maxChecksPerBackup {
+				return i
+			}
+			return -1
+		}
+		decisiveBefore++
+	}
+	return -1
+}
+
+func standingDroppedRecoveryIndex(list []CheckRecord) int {
 	for i := range list {
 		rec := &list[i]
 		if rec.Kind != CheckKindRecovery || rec.Outcome == CheckOutcomeCouldNotCheck || unprovenAgentPass(rec) {
@@ -468,7 +531,7 @@ func trimBackupChecks(list []CheckRecord) []CheckRecord {
 		}
 		if rec.Outcome == CheckOutcomeAllCameBack {
 			if !rec.Sample {
-				return kept
+				return -1
 			}
 			continue
 		}
@@ -476,12 +539,43 @@ func trimBackupChecks(list []CheckRecord) []CheckRecord {
 			continue
 		}
 		if i < maxChecksPerBackup {
-			return kept
+			return -1
 		}
-		out := make([]CheckRecord, maxChecksPerBackup+1)
-		copy(out, kept)
-		out[maxChecksPerBackup] = *rec
-		return out
+		return i
 	}
-	return kept
+	return -1
+}
+
+func standingDroppedStorageIndex(list []CheckRecord) int {
+	for i := range list {
+		rec := &list[i]
+		switch rec.Kind {
+		case CheckKindStorage:
+			if rec.Outcome == CheckOutcomeCouldNotCheck {
+				continue
+			}
+			if rec.Outcome == CheckOutcomeAllCameBack {
+				return -1
+			}
+			if rec.Outcome != CheckOutcomeFailed {
+				continue
+			}
+			if i < maxChecksPerBackup {
+				return -1
+			}
+			return i
+		case CheckKindRecovery:
+			if isDecisiveFullRecoveryPass(rec) {
+				return -1
+			}
+		}
+	}
+	return -1
+}
+
+func isDecisiveFullRecoveryPass(rec *CheckRecord) bool {
+	return rec.Kind == CheckKindRecovery &&
+		rec.Outcome == CheckOutcomeAllCameBack &&
+		!rec.Sample &&
+		!unprovenAgentPass(rec)
 }

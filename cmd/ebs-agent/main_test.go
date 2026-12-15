@@ -127,3 +127,15 @@ func TestEnrollRequiredFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestSealFlagsAccepted(t *testing.T) {
+	// Supplying the new sealing flags must parse cleanly without "flag provided but not defined".
+	var out, errout bytes.Buffer
+	code := run([]string{
+		"backup", "-server", "host", "-datastore", "main",
+		"-seal", "-seal-password-file", "/tmp/pw", "-seal-recovery-key", "/tmp/rk", "-seal-config", "/tmp/seal.json",
+	}, &out, &errout)
+	if code != 2 || !strings.Contains(errout.String(), "backup needs at least one PATH or -volume") {
+		t.Fatalf("seal flags rejected: code=%d stderr=%q", code, errout.String())
+	}
+}

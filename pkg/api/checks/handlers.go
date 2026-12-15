@@ -1,12 +1,19 @@
 package checks
 
 import (
+	"crypto/ed25519"
 	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -107,6 +114,9 @@ type reportRequest struct {
 	// KeyProof is chunkfmt.CheckReportProof made with the recovery key. Only a
 	// report whose proof checks out is recorded as made with the key.
 	KeyProof string `json:"key_proof,omitempty"`
+	// SealProof is base64(chunkfmt.SignSealedCheckReport) for a sealed backup
+	// (path_format 3), verified against check_public_key in seal.blob.
+	SealProof string `json:"seal_proof,omitempty"`
 }
 
 func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName, backupType, backupID, backupTime string) {
@@ -180,6 +190,42 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName
 		failedPaths = failedPaths[:bkp.MaxFailedPaths]
 	}
 
+	snapDir := filepath.Join(cfg.Path, backupType, backupID, backupTime)
+	manifestData, err := os.ReadFile(filepath.Join(snapDir, "index.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			auth.LogSecurityEvent(r, "checks.report_refused", uid, "backup not found")
+			writeErr(w, http.StatusNotFound, "backup not found")
+			return
+		}
+		log.Printf("[checks] read manifest for %s/%s/%s/%s failed: %v", storeName, backupType, backupID, backupTime, err)
+		writeErr(w, http.StatusInternalServerError, "could not record check")
+		return
+	}
+	sum := sha256.Sum256(manifestData)
+	actualHash := hex.EncodeToString(sum[:])
+	if strings.ToLower(strings.TrimSpace(req.ManifestSHA256)) != actualHash {
+		auth.LogSecurityEvent(r, "checks.report_refused", uid, "manifest hash mismatch")
+		writeErr(w, http.StatusConflict, "manifest hash does not match the backup on disk")
+		return
+	}
+	manifest, err := chunkfmt.ParseManifest(manifestData)
+	if err != nil {
+		auth.LogSecurityEvent(r, "checks.report_refused", uid, "backup manifest cannot be parsed")
+		writeErr(w, http.StatusBadRequest, "invalid check report: backup manifest cannot be parsed")
+		return
+	}
+	sealed := manifest.PathFormat == chunkfmt.PathFormatSealed
+
+	summary := req.Summary
+	var keyUsed string
+	if sealed {
+		summary = sealedCheckSummary(req.Outcome, req.Sample, req.FilesChecked, req.FilesTotal, req.FailedCount)
+		keyUsed = h.provenSealedKeyUsed(snapDir, manifest, storeName, backupType, backupID, backupTime, req)
+	} else {
+		keyUsed = h.provenKeyUsed(cfg.Path, storeName, backupType, backupID, backupTime, req)
+	}
+
 	rec := bkp.CheckRecord{
 		Datastore:      storeName,
 		BackupType:     backupType,
@@ -198,8 +244,8 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName
 		FailedPaths:    failedPaths,
 		FailedCount:    req.FailedCount,
 		LeftOffCount:   req.LeftOffCount,
-		Summary:        req.Summary,
-		KeyUsed:        provenKeyUsed(cfg.Path, storeName, backupType, backupID, backupTime, req),
+		Summary:        summary,
+		KeyUsed:        keyUsed,
 	}
 	if req.KeyUsed != "" && rec.KeyUsed == "" {
 		auth.LogSecurityEvent(r, "checks.key_claim_unproven", uid, "agent "+agentName+" claimed key_used "+req.KeyUsed+" without a valid proof; recorded as made without a key")
@@ -310,11 +356,11 @@ const keyProofClockSkew = 15 * time.Minute
 // provenKeyUsed returns "recovery_key" only when the report carries a fresh
 // proof made with this datastore's recovery key for exactly this report, and ""
 // otherwise. The agent's own key_used field is never taken on its word.
-func provenKeyUsed(storePath, storeName, backupType, backupID, backupTime string, req reportRequest) string {
+func (h *Handler) provenKeyUsed(storePath, storeName, backupType, backupID, backupTime string, req reportRequest) string {
 	if req.KeyProof == "" || req.ClaimedAt == nil {
 		return ""
 	}
-	if d := time.Since(*req.ClaimedAt); d > keyProofClockSkew || d < -keyProofClockSkew {
+	if d := h.now().Sub(*req.ClaimedAt); d > keyProofClockSkew || d < -keyProofClockSkew {
 		return ""
 	}
 	got, err := base64.StdEncoding.DecodeString(req.KeyProof)
@@ -335,6 +381,107 @@ func provenKeyUsed(storePath, storeName, backupType, backupID, backupTime string
 		return ""
 	}
 	return "recovery_key"
+}
+
+const maxSealHeaderRead = 64 << 10
+
+// provenSealedKeyUsed verifies a sealed backup check report's Ed25519
+// seal_proof against the backup's seal.blob check_public_key within the
+// 15-minute window. Only "password" or "recovery_key" is accepted.
+func (h *Handler) provenSealedKeyUsed(snapDir string, manifest *chunkfmt.Manifest, storeName, backupType, backupID, backupTime string, req reportRequest) string {
+	if (req.KeyUsed != "password" && req.KeyUsed != "recovery_key") || req.SealProof == "" || req.ClaimedAt == nil {
+		return ""
+	}
+	if d := h.now().Sub(*req.ClaimedAt); d > keyProofClockSkew || d < -keyProofClockSkew {
+		return ""
+	}
+	sig, err := base64.StdEncoding.DecodeString(req.SealProof)
+	if err != nil {
+		return ""
+	}
+	if manifest == nil {
+		return ""
+	}
+	var hdrEntry *chunkfmt.ManifestFile
+	for i := range manifest.Files {
+		if manifest.Files[i].Filename == chunkfmt.SealHeaderFile {
+			hdrEntry = &manifest.Files[i]
+			break
+		}
+	}
+	if hdrEntry == nil || hdrEntry.CSum == "" {
+		return ""
+	}
+	hdrPath := filepath.Join(snapDir, chunkfmt.SealHeaderFile)
+	lfi, err := os.Lstat(hdrPath)
+	if err != nil || lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+		return ""
+	}
+	f, err := os.Open(hdrPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || !os.SameFile(lfi, fi) {
+		return ""
+	}
+	hdrBytes, err := io.ReadAll(io.LimitReader(f, maxSealHeaderRead+1))
+	if err != nil || len(hdrBytes) > maxSealHeaderRead || int64(len(hdrBytes)) != hdrEntry.Size {
+		return ""
+	}
+	hdrSum := sha256.Sum256(hdrBytes)
+	if !strings.EqualFold(hex.EncodeToString(hdrSum[:]), hdrEntry.CSum) {
+		return ""
+	}
+	hdr, err := chunkfmt.ParseSealHeader(hdrBytes)
+	if err != nil {
+		return ""
+	}
+	ok := chunkfmt.VerifySealedCheckReport(ed25519.PublicKey(hdr.CheckPublicKey), chunkfmt.SealedCheckReportInput{
+		Datastore:      storeName,
+		BackupType:     backupType,
+		BackupID:       backupID,
+		BackupTime:     backupTime,
+		ManifestSHA256: req.ManifestSHA256,
+		Outcome:        string(req.Outcome),
+		Sample:         req.Sample,
+		FilesChecked:   req.FilesChecked,
+		FilesTotal:     req.FilesTotal,
+		ClaimedAt:      req.ClaimedAt.UTC().Format(time.RFC3339),
+		KeyUsed:        req.KeyUsed,
+	}, sig)
+	if !ok {
+		return ""
+	}
+	return req.KeyUsed
+}
+
+// sealedCheckSummary builds a server-authored summary for a sealed backup
+// check purely from outcome and counts, never storing agent-supplied text.
+func sealedCheckSummary(outcome bkp.CheckOutcome, sample bool, filesChecked, filesTotal, failedCount int64) string {
+	sampled := sample || (filesTotal > 0 && filesChecked < filesTotal)
+	switch outcome {
+	case bkp.CheckOutcomeAllCameBack:
+		if sampled {
+			return fmt.Sprintf("%d of %d file(s) restored and matched (sample)", filesChecked, filesTotal)
+		}
+		return fmt.Sprintf("all %d file(s) restored and matched", filesChecked)
+	case bkp.CheckOutcomeLeftOff:
+		if sampled {
+			return fmt.Sprintf("%d of %d file(s) restored and matched (sample); some permissions or details were left off", filesChecked, filesTotal)
+		}
+		return fmt.Sprintf("all %d file(s) restored and matched; some permissions or details were left off", filesChecked)
+	case bkp.CheckOutcomeFailed:
+		if failedCount > 0 && filesTotal > 0 {
+			return fmt.Sprintf("%d of %d file(s) did not match", failedCount, filesTotal)
+		}
+		return "recovery check failed"
+	case bkp.CheckOutcomeCouldNotCheck:
+		return "could not check this sealed backup"
+	default:
+		return ""
+	}
 }
 
 // agentReporter is the reporter name stored for an agent's check. "server"

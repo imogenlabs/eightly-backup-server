@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Download, KeyRound, Loader2, CloudDownload } from 'lucide-react';
+import { parseRecoveryKey } from '@/lib/recoveryKey';
 import { useAuth } from '../../../contexts/AuthContext';
 import { apiFetch } from '../../../services/api';
 
@@ -14,6 +15,14 @@ export default function RecoveryCard({ name, cloudTargets, onImported }: { name:
   const [error, setError] = useState('');
   const [target, setTarget] = useState('');
   const [key, setKey] = useState('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const clearKeyInput = () => {
+    setKey('');
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
 
   if (user?.role !== 'admin') return null;
   const chosenTarget = target || cloudTargets[0]?.name || '';
@@ -44,6 +53,14 @@ export default function RecoveryCard({ name, cloudTargets, onImported }: { name:
 
   const restore = async () => {
     if (!chosenTarget || !key.trim()) return;
+    try {
+      parseRecoveryKey(key);
+    } catch (e: unknown) {
+      clearKeyInput();
+      setMessage('');
+      setError(e instanceof Error ? e.message : 'restore from cloud failed');
+      return;
+    }
     setBusy('import');
     setError('');
     setMessage('');
@@ -58,7 +75,7 @@ export default function RecoveryCard({ name, cloudTargets, onImported }: { name:
       if (!d.success) throw new Error(d.error || 'restore from cloud failed');
       const r = d.data;
       setMessage(`Restored ${r.snapshots_imported} backup(s) from ${chosenTarget}${r.snapshots_skipped ? ` (${r.snapshots_skipped} already here)` : ''}.`);
-      setKey('');
+      clearKeyInput();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'restore from cloud failed');
     } finally {
@@ -106,6 +123,7 @@ export default function RecoveryCard({ name, cloudTargets, onImported }: { name:
                 {cloudTargets.map((tg) => <option key={tg.name} value={tg.name}>{tg.name}</option>)}
               </select>
               <input
+                ref={fileInputRef}
                 type="file"
                 accept=".txt,text/plain"
                 className="text-xs text-muted-foreground file:mr-2 file:h-7 file:rounded-md file:border file:border-input file:bg-background file:px-2 file:text-xs file:text-foreground"

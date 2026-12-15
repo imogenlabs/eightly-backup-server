@@ -218,7 +218,7 @@ describe('ReadinessTab', () => {
     stubServer(report);
     const { container } = renderReadiness('office-vault');
 
-    const expectedSentence = `Storage checked ${formatDate(storageCheckedAt)}. Test restores for sealed backups are not available yet.`;
+    const expectedSentence = `Storage checked ${formatDate(storageCheckedAt)}. A test restore of a sealed backup runs on the machine that holds its password.`;
     expect(await screen.findByText(expectedSentence)).toBeTruthy();
     expect(screen.queryByText(/ebs-agent check/)).toBeNull();
     expect(container.textContent).not.toMatch(/verified/i);
@@ -271,7 +271,7 @@ describe('ReadinessTab', () => {
     stubServer(report);
     const { container } = renderReadiness('office-vault');
 
-    const expectedSentence = `Storage checked ${formatDate(storageCheckedAt)}. Test restores for sealed backups are not available yet.`;
+    const expectedSentence = `Storage checked ${formatDate(storageCheckedAt)}. A test restore of a sealed backup runs on the machine that holds its password.`;
     expect(await screen.findByText(expectedSentence)).toBeTruthy();
     expect(screen.queryByText(/ebs-agent check/)).toBeNull();
     expect(container.textContent).not.toMatch(/verified/i);
