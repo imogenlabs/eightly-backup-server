@@ -364,8 +364,14 @@ func evaluateMachineReadiness(
 	}
 
 	reportedRecovery := newestRecovery
-	if reportedRecovery != nil && reportedRecovery.Outcome == CheckOutcomeCouldNotCheck && decisiveRecovery != nil {
-		reportedRecovery = decisiveRecovery
+	if reportedRecovery != nil && reportedRecovery.Outcome == CheckOutcomeCouldNotCheck {
+		// Show the record that decided the machine's state, not a server
+		// could_not_check written on top of it.
+		if decisiveRecovery != nil {
+			reportedRecovery = decisiveRecovery
+		} else if newestUnproven != nil {
+			reportedRecovery = newestUnproven
+		}
 	}
 	if reportedRecovery != nil {
 		recView := &ReadinessRecoveryCheck{

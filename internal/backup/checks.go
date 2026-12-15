@@ -174,8 +174,8 @@ func truncateUTF8(s string, maxBytes int) string {
 // RecordCheck validates rec against the backup snapshot in storeRoot and appends
 // it to the datastore's .ebs-checks.json file. ReceivedAt is always set from the
 // server clock. Keeps at most 10 newest records per backup (plus the newest
-// standing recovery failure and the newest standing storage failure when
-// trimming would drop them) and drops records for backups that no longer exist
+// standing recovery failure, the newest standing storage failure and the
+// newest decisive recovery check when trimming would drop them) and drops records for backups that no longer exist
 // on disk.
 func RecordCheck(storeRoot string, rec CheckRecord) error {
 	if err := prepareCheck(storeRoot, &rec); err != nil {
@@ -459,34 +459,36 @@ func trimBackupChecks(list []CheckRecord) []CheckRecord {
 	if len(list) <= maxChecksPerBackup {
 		return list
 	}
-	kept := list[:maxChecksPerBackup]
-	recIdx := standingDroppedRecoveryIndex(list)
-	stoIdx := standingDroppedStorageIndex(list)
-	if recIdx < 0 && stoIdx < 0 {
-		return kept
-	}
-	extra := 0
-	if recIdx >= 0 {
-		extra++
-	}
-	if stoIdx >= 0 {
-		extra++
-	}
-	out := make([]CheckRecord, maxChecksPerBackup, maxChecksPerBackup+extra)
-	copy(out, kept)
-	switch {
-	case recIdx >= 0 && stoIdx >= 0:
-		if recIdx < stoIdx {
-			out = append(out, list[recIdx], list[stoIdx])
-		} else {
-			out = append(out, list[stoIdx], list[recIdx])
+	out := append([]CheckRecord(nil), list[:maxChecksPerBackup]...)
+	// Records past the cap that readiness still needs, kept in list order
+	// (newest first): a standing recovery failure, a standing storage failure,
+	// and the newest decisive recovery check, which a run of server
+	// could_not_check records on a sealed backup would otherwise push out.
+	extra := map[int]bool{}
+	for _, i := range []int{standingDroppedRecoveryIndex(list), standingDroppedStorageIndex(list), droppedDecisiveRecoveryIndex(list)} {
+		if i >= maxChecksPerBackup {
+			extra[i] = true
 		}
-	case recIdx >= 0:
-		out = append(out, list[recIdx])
-	default:
-		out = append(out, list[stoIdx])
+	}
+	for i := maxChecksPerBackup; i < len(list); i++ {
+		if extra[i] {
+			out = append(out, list[i])
+		}
 	}
 	return out
+}
+
+// droppedDecisiveRecoveryIndex returns the index of the newest recovery check
+// that readiness treats as decisive (not could_not_check, not a keyless agent
+// pass), or -1 if there is none.
+func droppedDecisiveRecoveryIndex(list []CheckRecord) int {
+	for i := range list {
+		rec := &list[i]
+		if rec.Kind == CheckKindRecovery && rec.Outcome != CheckOutcomeCouldNotCheck && !unprovenAgentPass(rec) {
+			return i
+		}
+	}
+	return -1
 }
 
 func standingDroppedRecoveryIndex(list []CheckRecord) int {
