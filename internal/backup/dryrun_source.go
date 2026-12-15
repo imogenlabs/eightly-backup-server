@@ -3,6 +3,7 @@ package backup
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -131,6 +132,42 @@ func (s *DryRunSource) GetFile(_, typ, id, ts, filename string) ([]byte, error) 
 	}
 	defer root.Close()
 	return root.ReadFile(filename)
+}
+
+type rootFileCloser struct {
+	*os.File
+	root *os.Root
+}
+
+func (r *rootFileCloser) Close() error {
+	ferr := r.File.Close()
+	rerr := r.root.Close()
+	if ferr != nil {
+		return ferr
+	}
+	return rerr
+}
+
+// GetFileStream opens one index or metadata file from a snapshot directory for
+// streaming without buffering the entire file in memory.
+func (s *DryRunSource) GetFileStream(_, typ, id, ts, filename string) (io.ReadCloser, error) {
+	snapDir, err := s.snapshotDir(typ, id, ts)
+	if err != nil {
+		return nil, err
+	}
+	if filename == "" || filepath.Base(filename) != filename || strings.Contains(filename, "..") || strings.ContainsAny(filename, `/\`) {
+		return nil, fmt.Errorf("invalid filename %q", filename)
+	}
+	root, err := os.OpenRoot(snapDir)
+	if err != nil {
+		return nil, err
+	}
+	f, err := root.Open(filename)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	return &rootFileCloser{File: f, root: root}, nil
 }
 
 // GetChunk opens (decrypting and decompressing) and SHA-256 verifies a chunk

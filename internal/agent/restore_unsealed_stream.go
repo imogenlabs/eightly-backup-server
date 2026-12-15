@@ -284,13 +284,13 @@ func executeSpilledUnsealedRestore(c *client, cfg Config, id, ts string, spilled
 	fetch := func(dig string) ([]byte, error) {
 		return fetchVerifiedChunk(c, cfg.Datastore, dig)
 	}
-	getIndex := func(idx int64, f restoreFile) ([]chunkfmt.DynamicEntry, error) {
+	getIndexStream := func(idx int64, f restoreFile) (*validatedIndexStream, error) {
 		if cachedIdx != nil {
 			if entries, ok := cachedIdx[idx]; ok {
-				return entries, nil
+				return &validatedIndexStream{inline: entries}, nil
 			}
 		}
-		return getValidatedIndex(c, cfg.Datastore, spilled.backupType, id, ts, f)
+		return openValidatedIndexStream(c, cfg.Datastore, spilled.backupType, id, ts, f, spilled.dir)
 	}
 
 	var (
@@ -325,6 +325,10 @@ func executeSpilledUnsealedRestore(c *client, cfg Config, id, ts string, spilled
 			})
 		}
 		result.sameAsLeader = func(lead string, leadIdx []chunkfmt.DynamicEntry) (bool, error) {
+			if leadIdx == nil {
+				// Large streamed leader: write via a fresh temp file rather than in-place.
+				return false, nil
+			}
 			same := true
 			ferr := forEachDeferredUnsealedFollower(defF, spilled.leaderGroupKV, lead, func(rec deferredUnsealedHardLinkRec) error {
 				idx, gerr := getValidatedIndex(c, cfg.Datastore, spilled.backupType, id, ts, restoreFile{name: rec.name, csum: rec.csum, rel: rec.rel})
@@ -396,20 +400,37 @@ func executeSpilledUnsealedRestore(c *client, cfg Config, id, ts string, spilled
 		if berr != nil {
 			return result, fRec.rel, fmt.Errorf("%s: %w", fRec.rel, berr)
 		}
-		entries, gerr := getIndex(fRec.idx, fRec.asRestoreFile())
+		idxStream, gerr := getIndexStream(fRec.idx, fRec.asRestoreFile())
 		if gerr != nil {
 			return result, fRec.rel, gerr
 		}
-		n, werr := unsealedWriteRestoredFile(root, fRec.rel, before, entries, fetch, me, pol, cfg.Overwrite, result)
+		var (
+			n    int64
+			werr error
+		)
+		if idxStream.IsInline() {
+			n, werr = unsealedWriteRestoredFile(root, fRec.rel, before, idxStream.InlineEntries(), fetch, me, pol, cfg.Overwrite, result)
+		} else {
+			n, werr = writeRestoredFileStream(root, fRec.rel, before, nil, func(w io.Writer) (int64, error) {
+				return writeChunksStream(w, idxStream, fetch)
+			}, me, pol, cfg.Overwrite, result)
+		}
 		if werr != nil {
+			_ = idxStream.Close()
 			return result, fRec.rel, fmt.Errorf("%s: %w", fRec.rel, werr)
 		}
 		if role == fileRoleLeader {
-			sum := hashDynamicEntries(entries)
+			sum, herr := idxStream.EntryHash()
+			if herr != nil {
+				_ = idxStream.Close()
+				return result, fRec.rel, herr
+			}
 			if perr := leaderIdxHash.Put(fRec.rel, sum[:]); perr != nil {
+				_ = idxStream.Close()
 				return result, fRec.rel, perr
 			}
 		}
+		_ = idxStream.Close()
 		result.BytesWritten += n
 		result.Files++
 		logf("restored %s", fRec.rel)
@@ -439,21 +460,27 @@ func executeSpilledUnsealedRestore(c *client, cfg Config, id, ts string, spilled
 			if berr != nil {
 				return result, df.rel, fmt.Errorf("%s: %w", df.rel, berr)
 			}
-			entries, gerr := getValidatedIndex(c, cfg.Datastore, spilled.backupType, id, ts, restoreFile{name: df.name, csum: df.csum, rel: df.rel})
+			idxStream, gerr := openValidatedIndexStream(c, cfg.Datastore, spilled.backupType, id, ts, restoreFile{name: df.name, csum: df.csum, rel: df.rel}, spilled.dir)
 			if gerr != nil {
 				return result, df.rel, gerr
 			}
 			leadHash, haveLead, lerr := leaderIdxHash.Get(df.lead)
 			if lerr != nil {
+				_ = idxStream.Close()
 				return result, df.rel, lerr
 			}
-			ownHash := hashDynamicEntries(entries)
+			ownHash, herr := idxStream.EntryHash()
+			if herr != nil {
+				_ = idxStream.Close()
+				return result, df.rel, herr
+			}
 			same := haveLead && bytes.Equal(ownHash[:], leadHash)
 
 			var ownMe, leadMe *metaEntry
 			if !same && df.metaOff != noMetaOffset && metaF != nil {
 				e, merr := readSpilledMetaAt(metaF, df.metaOff, &metaScratch)
 				if merr != nil {
+					_ = idxStream.Close()
 					return result, df.rel, merr
 				}
 				if e.Kind == kindFile {
@@ -463,6 +490,7 @@ func executeSpilledUnsealedRestore(c *client, cfg Config, id, ts string, spilled
 			if same && df.leadMetaOff != noMetaOffset && metaF != nil {
 				e, merr := readSpilledMetaAt(metaF, df.leadMetaOff, &metaScratch)
 				if merr != nil {
+					_ = idxStream.Close()
 					return result, df.rel, merr
 				}
 				if e.Kind == kindFile {
@@ -472,9 +500,10 @@ func executeSpilledUnsealedRestore(c *client, cfg Config, id, ts string, spilled
 
 			result.stream.isFollow = true
 			n, linked, ferr := restoreFollowerStream(root, df.rel, df.lead, before, same, func(w io.Writer) (int64, error) {
-				return writeChunks(w, entries, fetch)
+				return writeChunksStream(w, idxStream, fetch)
 			}, ownMe, leadMe, pol, cfg.Overwrite, result)
 			result.stream.isFollow = false
+			_ = idxStream.Close()
 			if ferr != nil {
 				return result, df.rel, fmt.Errorf("%s: %w", df.rel, ferr)
 			}

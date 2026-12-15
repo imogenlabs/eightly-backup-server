@@ -541,5 +541,11 @@ func StreamManifestReader(r io.Reader, onFile func(ManifestFile) error) (*Manife
 	if _, err := dec.Token(); err != nil { // closing '}'
 		return nil, false, err
 	}
+	if tok, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return nil, false, fmt.Errorf("parse manifest: unexpected trailing token %v", tok)
+		}
+		return nil, false, err
+	}
 	return &m, filesNonNull, nil
 }

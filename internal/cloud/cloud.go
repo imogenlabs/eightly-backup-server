@@ -7,7 +7,7 @@ package cloud
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -320,15 +320,14 @@ func claimPrefix(ctx context.Context, s prefixStore, t Target, mk chunkfmt.Maste
 // too old to be signed, means the prefix is not this datastore's.
 func allSignedBy(ctx context.Context, r objectReader, t Target, mk chunkfmt.MasterKey, snaps []cloudSnap) error {
 	for _, sn := range snaps {
-		data, err := r.Get(ctx, t.key(sn.typ, sn.id, sn.ts, manifestName))
+		signed, verified, damaged, err := inspectRemoteManifest(ctx, r, t.key(sn.typ, sn.id, sn.ts, manifestName), mk.HMACKey())
 		if err != nil {
 			return fmt.Errorf("read %s: %w", sn, err)
 		}
-		var m chunkfmt.Manifest
-		if err := json.Unmarshal(data, &m); err != nil {
-			return fmt.Errorf("%s: damaged manifest: %w", sn, err)
+		if damaged {
+			return fmt.Errorf("%s: damaged manifest", sn)
 		}
-		if m.Signature == "" || chunkfmt.VerifyManifestSignature(&m, mk.HMACKey()) != nil {
+		if !signed || !verified {
 			return ErrPrefixOwned
 		}
 	}
@@ -343,17 +342,40 @@ type bucket interface {
 	PutObjectRetention(ctx context.Context, bucketName, objectName string, opts minio.PutObjectRetentionOptions) error
 }
 
-func pushSnapshot(ctx context.Context, c bucket, cs *bkp.ChunkStore, t Target, snapDir, typ, id, ts string, result *PushResult) error {
-	// Chunks first, so the manifest (its presence marks the snapshot complete)
-	// is only written after all its data is durably uploaded.
-	digests, err := bkp.SnapshotDigests(snapDir)
+// putFileStream uploads a local snapshot file directly from disk so even
+// multi-hundred-MiB index files or manifests never buffer in RAM (EBS-248).
+func putFileStream(ctx context.Context, c bucket, bucketName, key, localFile string, opts minio.PutObjectOptions) error {
+	f, err := os.Open(localFile)
 	if err != nil {
 		return err
 	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	_, err = c.PutObject(ctx, bucketName, key, f, info.Size(), opts)
+	return err
+}
+
+func pushSnapshot(ctx context.Context, c bucket, cs *bkp.ChunkStore, t Target, snapDir, typ, id, ts string, result *PushResult) error {
 	// One deadline for the whole snapshot: reused chunks, new chunks, index
 	// files and the manifest all stay locked until the same moment (EBS-210).
 	lockUntil := t.lockUntil()
-	for _, dig := range digests {
+
+	// Chunks first, streamed from the snapshot's index files, so the manifest
+	// (its presence marks the snapshot complete) is only written after all its
+	// data is durably uploaded.
+	seen := map[[32]byte]struct{}{}
+	if err := bkp.StreamSnapshotDigests(snapDir, func(dig string) error {
+		var key [32]byte
+		if b, derr := hex.DecodeString(dig); derr == nil && len(b) == 32 {
+			copy(key[:], b)
+		}
+		if _, dup := seen[key]; dup {
+			return nil
+		}
+		seen[key] = struct{}{}
 		chunkKey := t.key("chunks", dig)
 		if _, serr := c.StatObject(ctx, t.Bucket, chunkKey, minio.StatObjectOptions{}); serr == nil {
 			if t.ObjectLockDays > 0 {
@@ -362,7 +384,7 @@ func pushSnapshot(ctx context.Context, c bucket, cs *bkp.ChunkStore, t Target, s
 				}
 			}
 			result.ChunksSkipped++
-			continue
+			return nil
 		}
 		data, rerr := cs.GetChunkEncrypted(dig) // raw on-disk bytes (compressed/encrypted)
 		if rerr != nil {
@@ -373,37 +395,49 @@ func pushSnapshot(ctx context.Context, c bucket, cs *bkp.ChunkStore, t Target, s
 		}
 		result.ChunksPushed++
 		result.BytesPushed += int64(len(data))
+		return nil
+	}); err != nil {
+		return err
 	}
 
 	// index.json in the bucket is what marks a snapshot complete, so it goes up
 	// last, after every other file has been confirmed. Directory order would put
 	// it ahead of root.files.didx and friends.
-	entries, err := os.ReadDir(snapDir)
+	opts := t.putOpts("application/octet-stream", lockUntil)
+	d, err := os.Open(snapDir)
 	if err != nil {
 		return err
 	}
-	var names []string
 	hasManifest := false
-	for _, e := range entries {
-		switch {
-		case e.IsDir():
-		case e.Name() == manifestName:
-			hasManifest = true
-		default:
-			names = append(names, e.Name())
+	for {
+		entries, rerr := d.ReadDir(4096)
+		for _, e := range entries {
+			switch {
+			case e.IsDir():
+			case e.Name() == manifestName:
+				hasManifest = true
+			default:
+				name := e.Name()
+				key := t.key(typ, id, ts, name)
+				if perr := putFileStream(ctx, c, t.Bucket, key, filepath.Join(snapDir, name), opts); perr != nil {
+					d.Close()
+					return fmt.Errorf("upload %s: %w", name, perr)
+				}
+			}
 		}
-	}
-	if hasManifest {
-		names = append(names, manifestName)
-	}
-	for _, name := range names {
-		data, rerr := os.ReadFile(filepath.Join(snapDir, name))
+		if rerr == io.EOF {
+			break
+		}
 		if rerr != nil {
+			d.Close()
 			return rerr
 		}
-		key := t.key(typ, id, ts, name)
-		if _, perr := c.PutObject(ctx, t.Bucket, key, bytes.NewReader(data), int64(len(data)), t.putOpts("application/octet-stream", lockUntil)); perr != nil {
-			return fmt.Errorf("upload %s: %w", name, perr)
+	}
+	d.Close()
+	if hasManifest {
+		key := t.key(typ, id, ts, manifestName)
+		if perr := putFileStream(ctx, c, t.Bucket, key, filepath.Join(snapDir, manifestName), opts); perr != nil {
+			return fmt.Errorf("upload %s: %w", manifestName, perr)
 		}
 	}
 	return nil
@@ -416,28 +450,40 @@ func pushSnapshot(ctx context.Context, c bucket, cs *bkp.ChunkStore, t Target, s
 // files missing, and every later push skipped it. Chunks always went up before
 // any file, so only the snapshot's own files are checked (EBS-211).
 func finishSnapshot(ctx context.Context, c bucket, t Target, snapDir, typ, id, ts string) (bool, error) {
-	entries, err := os.ReadDir(snapDir)
+	d, err := os.Open(snapDir)
 	if err != nil {
 		return false, err
 	}
 	var missing, present []string
-	for _, e := range entries {
-		if e.IsDir() || e.Name() == manifestName {
-			continue
+	for {
+		entries, rerr := d.ReadDir(4096)
+		for _, e := range entries {
+			if e.IsDir() || e.Name() == manifestName {
+				continue
+			}
+			key := t.key(typ, id, ts, e.Name())
+			switch _, serr := c.StatObject(ctx, t.Bucket, key, minio.StatObjectOptions{}); {
+			case serr == nil:
+				present = append(present, key)
+			case isNotFound(serr):
+				missing = append(missing, e.Name())
+			default:
+				// Only a file the bucket says is absent is uploaded: an error that
+				// is not "not found" stops the repair rather than rewriting a file
+				// that may well be there.
+				d.Close()
+				return false, fmt.Errorf("check %s: %w", e.Name(), serr)
+			}
 		}
-		key := t.key(typ, id, ts, e.Name())
-		switch _, serr := c.StatObject(ctx, t.Bucket, key, minio.StatObjectOptions{}); {
-		case serr == nil:
-			present = append(present, key)
-		case isNotFound(serr):
-			missing = append(missing, e.Name())
-		default:
-			// Only a file the bucket says is absent is uploaded: an error that
-			// is not "not found" stops the repair rather than rewriting a file
-			// that may well be there.
-			return false, fmt.Errorf("check %s: %w", e.Name(), serr)
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			d.Close()
+			return false, rerr
 		}
 	}
+	d.Close()
 	if len(missing) == 0 {
 		return false, nil
 	}
@@ -470,20 +516,32 @@ func finishSnapshot(ctx context.Context, c bucket, t Target, snapDir, typ, id, t
 		return false, fmt.Errorf("read %s retention: %w", manifestName, rerr)
 	}
 	if locked {
-		digests, derr := bkp.SnapshotDigests(snapDir)
-		if derr != nil {
-			return false, derr
-		}
-		renew := append([]string{}, present...)
-		for _, d := range digests {
-			renew = append(renew, t.key("chunks", d))
-		}
-		if renewManifest {
-			renew = append(renew, manifestKey)
-		}
-		for _, key := range renew {
+		for _, key := range present {
 			if err := extendRetention(ctx, c, t.Bucket, key, until); err != nil {
 				return false, fmt.Errorf("%s: %w", path.Base(key), err)
+			}
+		}
+		seen := map[[32]byte]struct{}{}
+		if derr := bkp.StreamSnapshotDigests(snapDir, func(dig string) error {
+			var k [32]byte
+			if b, err := hex.DecodeString(dig); err == nil && len(b) == 32 {
+				copy(k[:], b)
+			}
+			if _, dup := seen[k]; dup {
+				return nil
+			}
+			seen[k] = struct{}{}
+			key := t.key("chunks", dig)
+			if err := extendRetention(ctx, c, t.Bucket, key, until); err != nil {
+				return fmt.Errorf("%s: %w", path.Base(key), err)
+			}
+			return nil
+		}); derr != nil {
+			return false, derr
+		}
+		if renewManifest {
+			if err := extendRetention(ctx, c, t.Bucket, manifestKey, until); err != nil {
+				return false, fmt.Errorf("%s: %w", path.Base(manifestKey), err)
 			}
 		}
 	}
@@ -494,12 +552,8 @@ func finishSnapshot(ctx context.Context, c bucket, t Target, snapDir, typ, id, t
 		opts.SendContentMd5 = true
 	}
 	for _, name := range missing {
-		data, rerr := os.ReadFile(filepath.Join(snapDir, name))
-		if rerr != nil {
-			return false, rerr
-		}
 		key := t.key(typ, id, ts, name)
-		if _, perr := c.PutObject(ctx, t.Bucket, key, bytes.NewReader(data), int64(len(data)), opts); perr != nil {
+		if perr := putFileStream(ctx, c, t.Bucket, key, filepath.Join(snapDir, name), opts); perr != nil {
 			return false, fmt.Errorf("upload %s: %w", name, perr)
 		}
 	}
@@ -527,7 +581,7 @@ func isNotFound(err error) bool {
 }
 
 // FetchChunk downloads a chunk's bytes from the bucket (for restore / integrity
-// checks). Returns the raw stored bytes.
+// checks). Returns the raw stored bytes, bounded at maxChunkObject.
 func FetchChunk(ctx context.Context, t Target, digest string) ([]byte, error) {
 	c, err := newClient(t)
 	if err != nil {
@@ -538,5 +592,12 @@ func FetchChunk(ctx context.Context, t Target, digest string) ([]byte, error) {
 		return nil, err
 	}
 	defer obj.Close()
-	return io.ReadAll(obj)
+	data, err := io.ReadAll(io.LimitReader(obj, maxChunkObject+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxChunkObject {
+		return nil, fmt.Errorf("chunk %s exceeds %d MiB", digest, maxChunkObject>>20)
+	}
+	return data, nil
 }

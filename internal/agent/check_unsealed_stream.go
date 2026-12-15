@@ -111,7 +111,7 @@ func checkUnsealedStream(c *client, restoreCfg, cfg Config, opts CheckOptions, i
 			_ = filesF.Close()
 			return nil, rerr
 		}
-		entries, idxErr := getValidatedIndex(c, cfg.Datastore, "host", id, ts, fRec.asRestoreFile())
+		idxStream, idxErr := openValidatedIndexStream(c, cfg.Datastore, "host", id, ts, fRec.asRestoreFile(), spilled.dir)
 		if idxErr != nil {
 			logf("index check failed for %s: %v", fRec.rel, idxErr)
 			if aerr := indexFailedSorter.Add(fRec.rel, 0); aerr != nil {
@@ -121,8 +121,9 @@ func checkUnsealedStream(c *client, restoreCfg, cfg Config, opts CheckOptions, i
 			indexFailedSeen = true
 			continue
 		}
-		size, serr := indexDataSize(entries)
+		size, serr := idxStream.DataSize()
 		if serr != nil {
+			_ = idxStream.Close()
 			logf("index size check failed for %s: %v", fRec.rel, serr)
 			if aerr := indexFailedSorter.Add(fRec.rel, 0); aerr != nil {
 				_ = filesF.Close()
@@ -132,10 +133,14 @@ func checkUnsealedStream(c *client, restoreCfg, cfg Config, opts CheckOptions, i
 			continue
 		}
 		realSize = addDryRunSize(realSize, size)
-		if cachedCount+len(entries) <= maxCachedIndexEntries {
-			cachedIdx[fRec.idx] = entries
-			cachedCount += len(entries)
+		if idxStream.IsInline() {
+			entries := idxStream.InlineEntries()
+			if cachedCount+len(entries) <= maxCachedIndexEntries {
+				cachedIdx[fRec.idx] = entries
+				cachedCount += len(entries)
+			}
 		}
+		_ = idxStream.Close()
 	}
 	if err := expectEOF(fbr, "spilled unsealed file list"); err != nil {
 		_ = filesF.Close()
@@ -288,10 +293,12 @@ func checkUnsealedStream(c *client, restoreCfg, cfg Config, opts CheckOptions, i
 			_ = root.Close()
 			return nil, rerr
 		}
-		entries, ok := cachedIdx[fRec.idx]
-		if !ok {
+		var idxStream *validatedIndexStream
+		if entries, ok := cachedIdx[fRec.idx]; ok {
+			idxStream = &validatedIndexStream{inline: entries}
+		} else {
 			var idxErr error
-			entries, idxErr = getValidatedIndex(c, cfg.Datastore, "host", id, ts, fRec.asRestoreFile())
+			idxStream, idxErr = openValidatedIndexStream(c, cfg.Datastore, "host", id, ts, fRec.asRestoreFile(), spilled.dir)
 			if idxErr != nil {
 				if aerr := failedSorter.Add(fRec.rel, 0); aerr != nil {
 					_ = filesF2.Close()
@@ -302,7 +309,8 @@ func checkUnsealedStream(c *client, restoreCfg, cfg Config, opts CheckOptions, i
 				continue
 			}
 		}
-		n, verr := verifyRestoredFile(root, fRec.rel, entries)
+		n, verr := verifyRestoredFileStream(root, fRec.rel, idxStream)
+		_ = idxStream.Close()
 		if verr != nil {
 			if aerr := failedSorter.Add(fRec.rel, 0); aerr != nil {
 				_ = filesF2.Close()

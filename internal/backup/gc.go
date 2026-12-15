@@ -177,13 +177,10 @@ func RunGCSafe(datastorePath string, active ActiveSessions, onProgress func(cur,
 	// may be mid-write); the mtime floor below is the backstop for chunks whose
 	// index is not on disk at all yet.
 	for _, snapDir := range activeSnapDirs {
-		digs, derr := SnapshotDigests(snapDir)
-		if derr != nil {
-			continue
-		}
-		for _, d := range digs {
+		_ = StreamSnapshotDigests(snapDir, func(d string) error {
 			referenced[d] = struct{}{}
-		}
+			return nil
+		})
 	}
 	// A last look before anything is counted or deleted: a backup that is
 	// here now and was not when the index files were read (its disk came
@@ -341,7 +338,10 @@ func collectReferencedDigests(datastorePath string) (referenced map[string]struc
 		if !strings.HasSuffix(name, ".fidx") && !strings.HasSuffix(name, ".didx") {
 			return nil
 		}
-		digs, derr := digestsFromIndexFile(path)
+		derr := streamDigestsFromIndexFile(path, func(dig string) error {
+			referenced[dig] = struct{}{}
+			return nil
+		})
 		if errors.Is(derr, fs.ErrNotExist) {
 			// Removed between the listing and the read; not in read.
 			return nil
@@ -352,80 +352,95 @@ func collectReferencedDigests(datastorePath string) (referenced map[string]struc
 			// the GC and surface the bad index instead.
 			return fmt.Errorf("unreadable index %s: %w", path, derr)
 		}
-		for _, dig := range digs {
-			referenced[dig] = struct{}{}
-		}
 		read[path] = struct{}{}
 		return nil
 	})
 	return referenced, read, err
 }
 
+// StreamSnapshotDigests streams the chunk digests referenced by every .fidx
+// and .didx in snapDir without loading any index file or full directory listing
+// into memory. A digest referenced more than once may be emitted more than once.
+func StreamSnapshotDigests(snapDir string, onDigest func(string) error) error {
+	d, err := os.Open(snapDir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+
+	for {
+		entries, rerr := d.ReadDir(4096)
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := strings.ToLower(e.Name())
+			if !strings.HasSuffix(name, ".fidx") && !strings.HasSuffix(name, ".didx") {
+				continue
+			}
+			if derr := streamDigestsFromIndexFile(filepath.Join(snapDir, e.Name()), onDigest); derr != nil {
+				return derr
+			}
+		}
+		if rerr == io.EOF {
+			return nil
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+}
+
 // SnapshotDigests returns the unique chunk digests referenced by one snapshot
 // directory's index files (used by GC, sync, and cloud push).
 func SnapshotDigests(snapDir string) ([]string, error) {
-	entries, err := os.ReadDir(snapDir)
-	if err != nil {
-		return nil, err
-	}
 	seen := map[string]bool{}
 	var out []string
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
+	err := StreamSnapshotDigests(snapDir, func(d string) error {
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
 		}
-		name := strings.ToLower(e.Name())
-		if !strings.HasSuffix(name, ".fidx") && !strings.HasSuffix(name, ".didx") {
-			continue
-		}
-		digs, derr := digestsFromIndexFile(filepath.Join(snapDir, e.Name()))
-		if derr != nil {
-			return nil, derr
-		}
-		for _, d := range digs {
-			if !seen[d] {
-				seen[d] = true
-				out = append(out, d)
-			}
-		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
 // digestsFromIndexFile reads a .fidx or .didx in its real binary format and
-// returns the hex digests it references. (Replaces a text scanner that silently
-// missed digests in binary index files — a latent data-loss bug in GC + verify.)
+// returns the hex digests it references.
 func digestsFromIndexFile(path string) ([]string, error) {
+	var out []string
+	err := streamDigestsFromIndexFile(path, func(d string) error {
+		out = append(out, d)
+		return nil
+	})
+	return out, err
+}
+
+// streamDigestsFromIndexFile streams a .fidx or .didx in its real binary format
+// and calls onDigest for each hex digest in O(1) RAM.
+func streamDigestsFromIndexFile(path string, onDigest func(string) error) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer f.Close()
 
 	lower := strings.ToLower(path)
-	var out []string
 	switch {
 	case strings.HasSuffix(lower, ".fidx"):
-		_, digs, err := ReadFixedIndex(f)
-		if err != nil {
-			return nil, err
-		}
-		for _, d := range digs {
-			out = append(out, hex.EncodeToString(d[:]))
-		}
+		_, err := StreamFixedIndex(f, func(d [32]byte) error {
+			return onDigest(hex.EncodeToString(d[:]))
+		})
+		return err
 	case strings.HasSuffix(lower, ".didx"):
-		// EOS-2453: an OS box's index has no header; ParseDynamicIndex reads both.
-		data, err := io.ReadAll(f)
-		if err != nil {
-			return nil, err
-		}
-		entries, err := chunkfmt.ParseDynamicIndex(data)
-		if err != nil {
-			return nil, err
-		}
-		for _, e := range entries {
-			out = append(out, hex.EncodeToString(e.Digest[:]))
-		}
+		// EOS-2453: an OS box's index has no header; StreamDynamicIndex reads both.
+		return chunkfmt.StreamDynamicIndex(f, func(e chunkfmt.DynamicEntry) error {
+			return onDigest(hex.EncodeToString(e.Digest[:]))
+		})
 	}
-	return out, nil
+	return nil
 }

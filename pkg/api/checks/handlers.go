@@ -191,7 +191,7 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName
 	}
 
 	snapDir := filepath.Join(cfg.Path, backupType, backupID, backupTime)
-	manifestData, err := os.ReadFile(filepath.Join(snapDir, "index.json"))
+	mfFile, err := os.Open(filepath.Join(snapDir, "index.json"))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			auth.LogSecurityEvent(r, "checks.report_refused", uid, "backup not found")
@@ -202,14 +202,32 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName
 		writeErr(w, http.StatusInternalServerError, "could not record check")
 		return
 	}
-	sum := sha256.Sum256(manifestData)
-	actualHash := hex.EncodeToString(sum[:])
+	defer mfFile.Close()
+	mh := sha256.New()
+	if _, err := io.Copy(mh, mfFile); err != nil {
+		log.Printf("[checks] hash manifest for %s/%s/%s/%s failed: %v", storeName, backupType, backupID, backupTime, err)
+		writeErr(w, http.StatusInternalServerError, "could not record check")
+		return
+	}
+	actualHash := hex.EncodeToString(mh.Sum(nil))
 	if strings.ToLower(strings.TrimSpace(req.ManifestSHA256)) != actualHash {
 		auth.LogSecurityEvent(r, "checks.report_refused", uid, "manifest hash mismatch")
 		writeErr(w, http.StatusConflict, "manifest hash does not match the backup on disk")
 		return
 	}
-	manifest, err := chunkfmt.ParseManifest(manifestData)
+	if _, err := mfFile.Seek(0, io.SeekStart); err != nil {
+		log.Printf("[checks] rewind manifest for %s/%s/%s/%s failed: %v", storeName, backupType, backupID, backupTime, err)
+		writeErr(w, http.StatusInternalServerError, "could not record check")
+		return
+	}
+	var hdrEntry *chunkfmt.ManifestFile
+	manifest, _, err := chunkfmt.StreamManifestReader(mfFile, func(mf chunkfmt.ManifestFile) error {
+		if mf.Filename == chunkfmt.SealHeaderFile && hdrEntry == nil {
+			cp := mf
+			hdrEntry = &cp
+		}
+		return nil
+	})
 	if err != nil {
 		auth.LogSecurityEvent(r, "checks.report_refused", uid, "backup manifest cannot be parsed")
 		writeErr(w, http.StatusBadRequest, "invalid check report: backup manifest cannot be parsed")
@@ -221,7 +239,7 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName
 	var keyUsed string
 	if sealed {
 		summary = sealedCheckSummary(req.Outcome, req.Sample, req.FilesChecked, req.FilesTotal, req.FailedCount)
-		keyUsed = h.provenSealedKeyUsed(snapDir, manifest, storeName, backupType, backupID, backupTime, req)
+		keyUsed = h.provenSealedKeyUsed(snapDir, hdrEntry, storeName, backupType, backupID, backupTime, req)
 	} else {
 		keyUsed = h.provenKeyUsed(cfg.Path, storeName, backupType, backupID, backupTime, req)
 	}
@@ -388,7 +406,7 @@ const maxSealHeaderRead = 64 << 10
 // provenSealedKeyUsed verifies a sealed backup check report's Ed25519
 // seal_proof against the backup's seal.blob check_public_key within the
 // 15-minute window. Only "password" or "recovery_key" is accepted.
-func (h *Handler) provenSealedKeyUsed(snapDir string, manifest *chunkfmt.Manifest, storeName, backupType, backupID, backupTime string, req reportRequest) string {
+func (h *Handler) provenSealedKeyUsed(snapDir string, hdrEntry *chunkfmt.ManifestFile, storeName, backupType, backupID, backupTime string, req reportRequest) string {
 	if (req.KeyUsed != "password" && req.KeyUsed != "recovery_key") || req.SealProof == "" || req.ClaimedAt == nil {
 		return ""
 	}
@@ -398,16 +416,6 @@ func (h *Handler) provenSealedKeyUsed(snapDir string, manifest *chunkfmt.Manifes
 	sig, err := base64.StdEncoding.DecodeString(req.SealProof)
 	if err != nil {
 		return ""
-	}
-	if manifest == nil {
-		return ""
-	}
-	var hdrEntry *chunkfmt.ManifestFile
-	for i := range manifest.Files {
-		if manifest.Files[i].Filename == chunkfmt.SealHeaderFile {
-			hdrEntry = &manifest.Files[i]
-			break
-		}
 	}
 	if hdrEntry == nil || hdrEntry.CSum == "" {
 		return ""

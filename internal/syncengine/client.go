@@ -175,31 +175,277 @@ func (c *Client) ListSnapshots(datastore, typ, id string) ([]string, error) {
 
 // GetManifest fetches a snapshot's manifest.
 func (c *Client) GetManifest(datastore, typ, id, ts string) (*chunkfmt.Manifest, error) {
-	var m chunkfmt.Manifest
-	p := fmt.Sprintf("/api/reader/%s/%s/%s/%s", url.PathEscape(datastore), url.PathEscape(typ), url.PathEscape(id), url.PathEscape(ts))
-	if err := c.getJSON(p, &m); err != nil {
+	var files []chunkfmt.ManifestFile
+	m, err := c.StreamManifest(datastore, typ, id, ts, func(mf chunkfmt.ManifestFile) error {
+		files = append(files, mf)
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	return &m, nil
+	if len(files) > 0 {
+		m.Files = files
+	}
+	return m, nil
 }
 
-// GetFile downloads a raw snapshot file (an index or blob).
-func (c *Client) GetFile(datastore, typ, id, ts, filename string) ([]byte, error) {
-	p := fmt.Sprintf("/api/reader/%s/%s/%s/%s/%s", url.PathEscape(datastore), url.PathEscape(typ), url.PathEscape(id), url.PathEscape(ts), url.PathEscape(filename))
+// maxSyncManifestRecordBytes caps any single JSON field or ManifestFile entry
+// while streaming a remote manifest (per-record bound, no cap on total files).
+const maxSyncManifestRecordBytes int64 = 1 << 20
+
+type syncLimitReader struct {
+	r     io.Reader
+	left  int64
+	limit int64
+	err   error
+}
+
+func (l *syncLimitReader) Reset() {
+	if l.err == nil {
+		l.left = l.limit
+	}
+}
+
+func (l *syncLimitReader) Read(p []byte) (int, error) {
+	if l.err != nil {
+		return 0, l.err
+	}
+	if l.left <= 0 {
+		var one [1]byte
+		n, err := l.r.Read(one[:])
+		if n > 0 {
+			l.err = fmt.Errorf("remote manifest record exceeds %d bytes", l.limit)
+			return 0, l.err
+		}
+		if err != nil {
+			if err != io.EOF {
+				l.err = err
+			}
+			return 0, err
+		}
+		return 0, nil
+	}
+	if int64(len(p)) > l.left {
+		p = p[:l.left]
+	}
+	n, err := l.r.Read(p)
+	l.left -= int64(n)
+	if err != nil && err != io.EOF {
+		l.err = err
+	}
+	return n, err
+}
+
+// StreamManifest fetches a snapshot's manifest from the remote and streams its
+// ManifestFile entries one at a time in O(1) RAM with per-record bounding and
+// no cap on total file count or total manifest size.
+func (c *Client) StreamManifest(datastore, typ, id, ts string, onFile func(chunkfmt.ManifestFile) error) (*chunkfmt.Manifest, error) {
+	p := fmt.Sprintf("/api/reader/%s/%s/%s/%s", url.PathEscape(datastore), url.PathEscape(typ), url.PathEscape(id), url.PathEscape(ts))
 	resp, err := c.get(p)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return readCapped(c.throttle(resp.Body), maxFileBytes)
+
+	lr := &syncLimitReader{r: c.throttle(resp.Body), left: maxSyncManifestRecordBytes, limit: maxSyncManifestRecordBytes}
+	dec := json.NewDecoder(lr)
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("decode response from %s: %w", p, err)
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return nil, fmt.Errorf("decode response from %s: expected JSON object", p)
+	}
+
+	var (
+		hasSuccess bool
+		success    bool
+		errMsg     string
+		hasData    bool
+		m          chunkfmt.Manifest
+	)
+	for {
+		lr.Reset()
+		if !dec.More() {
+			break
+		}
+		ktok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("decode response from %s: %w", p, err)
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			return nil, fmt.Errorf("decode response from %s: expected key", p)
+		}
+		lr.Reset()
+		switch key {
+		case "success":
+			hasSuccess = true
+			if err := dec.Decode(&success); err != nil {
+				return nil, fmt.Errorf("decode response from %s: %w", p, err)
+			}
+		case "error":
+			if err := dec.Decode(&errMsg); err != nil {
+				return nil, fmt.Errorf("decode response from %s: %w", p, err)
+			}
+		case "data":
+			hasData = true
+			if err := decodeSyncManifestObject(dec, lr, p, &m, onFile); err != nil {
+				return nil, err
+			}
+		default:
+			var discard json.RawMessage
+			if err := dec.Decode(&discard); err != nil {
+				return nil, fmt.Errorf("decode response from %s: %w", p, err)
+			}
+		}
+	}
+	lr.Reset()
+	if _, err := dec.Token(); err != nil {
+		return nil, fmt.Errorf("decode response from %s: %w", p, err)
+	}
+	if !hasSuccess || !success {
+		return nil, fmt.Errorf("remote error on %s: %s", p, errMsg)
+	}
+	if !hasData {
+		return nil, fmt.Errorf("decode response from %s: missing data field", p)
+	}
+	return &m, nil
 }
 
-// Caps on what a remote may send: the largest index or blob a backup stores,
-// and the largest chunk.
-const (
-	maxFileBytes  = 128 << 20
-	maxChunkBytes = chunkfmt.MaxDecompressedChunkSize
-)
+func decodeSyncManifestObject(dec *json.Decoder, lr *syncLimitReader, path string, m *chunkfmt.Manifest, onFile func(chunkfmt.ManifestFile) error) error {
+	lr.Reset()
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("decode manifest from %s: %w", path, err)
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return fmt.Errorf("decode manifest from %s: expected object", path)
+	}
+	for {
+		lr.Reset()
+		if !dec.More() {
+			break
+		}
+		ktok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("decode manifest from %s: %w", path, err)
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			return fmt.Errorf("decode manifest from %s: expected key", path)
+		}
+		lr.Reset()
+		switch key {
+		case "backup_type":
+			if err := dec.Decode(&m.BackupType); err != nil {
+				return err
+			}
+		case "backup_id":
+			if err := dec.Decode(&m.BackupID); err != nil {
+				return err
+			}
+		case "backup_time":
+			if err := dec.Decode(&m.BackupTime); err != nil {
+				return err
+			}
+		case "files":
+			ftok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if ftok == nil {
+				continue
+			}
+			if d, ok := ftok.(json.Delim); !ok || d != '[' {
+				return fmt.Errorf("decode manifest from %s: expected files array", path)
+			}
+			m.Files = []chunkfmt.ManifestFile{}
+			for {
+				lr.Reset()
+				if !dec.More() {
+					break
+				}
+				var mf chunkfmt.ManifestFile
+				if err := dec.Decode(&mf); err != nil {
+					return err
+				}
+				if onFile != nil {
+					if err := onFile(mf); err != nil {
+						return err
+					}
+				}
+			}
+			lr.Reset()
+			if _, err := dec.Token(); err != nil {
+				return err
+			}
+		case "chunk_count":
+			if err := dec.Decode(&m.ChunkCount); err != nil {
+				return err
+			}
+		case "total_size":
+			if err := dec.Decode(&m.TotalSize); err != nil {
+				return err
+			}
+		case "created_at":
+			if err := dec.Decode(&m.CreatedAt); err != nil {
+				return err
+			}
+		case "signature":
+			if err := dec.Decode(&m.Signature); err != nil {
+				return err
+			}
+		case "key_fingerprint":
+			if err := dec.Decode(&m.KeyFingerprint); err != nil {
+				return err
+			}
+		case "encrypted":
+			if err := dec.Decode(&m.Encrypted); err != nil {
+				return err
+			}
+		case "path_format":
+			if err := dec.Decode(&m.PathFormat); err != nil {
+				return err
+			}
+		default:
+			var discard json.RawMessage
+			if err := dec.Decode(&discard); err != nil {
+				return err
+			}
+		}
+	}
+	lr.Reset()
+	_, err = dec.Token()
+	return err
+}
+
+// GetFileTo streams a raw snapshot file (an index or blob) from the remote into
+// dst in O(1) RAM with no artificial file-size cap (EBS-248).
+func (c *Client) GetFileTo(datastore, typ, id, ts, filename string, dst io.Writer) (int64, error) {
+	p := fmt.Sprintf("/api/reader/%s/%s/%s/%s/%s", url.PathEscape(datastore), url.PathEscape(typ), url.PathEscape(id), url.PathEscape(ts), url.PathEscape(filename))
+	resp, err := c.get(p)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	buf := make([]byte, 64<<10)
+	return io.CopyBuffer(dst, c.throttle(resp.Body), buf)
+}
+
+// GetFile downloads a raw snapshot file (an index or blob). Prefer GetFileTo
+// for arbitrarily large index files so the response is streamed straight to
+// disk.
+func (c *Client) GetFile(datastore, typ, id, ts, filename string) ([]byte, error) {
+	var buf bytes.Buffer
+	if _, err := c.GetFileTo(datastore, typ, id, ts, filename, &buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// maxChunkBytes bounds a single downloaded chunk (per-chunk record bound).
+const maxChunkBytes = chunkfmt.MaxDecompressedChunkSize
 
 // readCapped reads r to the end, failing if it holds more than limit bytes.
 func readCapped(r io.Reader, limit int64) ([]byte, error) {
@@ -337,10 +583,36 @@ func (c *Client) UploadChunk(sessionID, digest string, data []byte) error {
 
 // UploadFile uploads an index or blob file. action is fixed-index, dynamic-index or blob.
 func (c *Client) UploadFile(sessionID, action, filename string, data []byte) error {
+	return c.UploadFileReader(sessionID, action, filename, bytes.NewReader(data), int64(len(data)))
+}
+
+// UploadFileReader streams an index or blob file from r to the remote without
+// buffering the whole file in memory (EBS-248). Pass size >= 0 when known.
+func (c *Client) UploadFileReader(sessionID, action, filename string, r io.Reader, size int64) error {
 	p := fmt.Sprintf("/api/backup/%s/%s?filename=%s", url.PathEscape(sessionID), action, url.QueryEscape(filename))
-	resp, err := c.post(p, c.throttle(bytes.NewReader(data)), "application/octet-stream", nil)
+	req, err := http.NewRequest(http.MethodPost, c.baseURL+p, c.throttle(r))
 	if err != nil {
 		return err
+	}
+	if size >= 0 {
+		req.ContentLength = size
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("connect to remote %s: %w", c.baseURL, err)
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		resp.Body.Close()
+		return fmt.Errorf("remote rejected the API token (401 Unauthorized) — check the token and its permissions")
+	}
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		resp.Body.Close()
+		return fmt.Errorf("remote %s returned %s: %s", p, resp.Status, strings.TrimSpace(string(b)))
 	}
 	resp.Body.Close()
 	return nil

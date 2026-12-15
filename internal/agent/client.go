@@ -241,8 +241,20 @@ func (c *client) uploadChunkMode(sessionID, digest, mode string, data []byte) er
 }
 
 func (c *client) UploadFile(sessionID, action, filename string, data []byte) error {
+	return c.UploadFileReader(sessionID, action, filename, bytes.NewReader(data), int64(len(data)))
+}
+
+// UploadFileReader streams an index or blob file from r without buffering it
+// in memory (EBS-248). Pass size >= 0 when known.
+func (c *client) UploadFileReader(sessionID, action, filename string, r io.Reader, size int64) error {
 	p := fmt.Sprintf("/api/backup/%s/%s?filename=%s", url.PathEscape(sessionID), action, url.QueryEscape(filename))
-	req, _ := http.NewRequest(http.MethodPost, c.baseURL+p, bytes.NewReader(data))
+	req, err := http.NewRequest(http.MethodPost, c.baseURL+p, r)
+	if err != nil {
+		return err
+	}
+	if size >= 0 {
+		req.ContentLength = size
+	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	resp, err := c.do(req)
 	if err != nil {

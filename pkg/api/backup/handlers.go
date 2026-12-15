@@ -22,11 +22,11 @@ import (
 )
 
 // ingestSem bounds how many chunk/index/blob uploads may be in flight at once.
-// Each in-flight upload can hold up to 128 MiB resident (index/blob) or 4 MiB
-// (chunk), so without a cap N concurrent clients multiply directly into the heap
-// (EBS-116). At 32 slots the 128 MiB-class worst case is a ~4 GiB ceiling;
-// over-cap requests are shed with 503 + Retry-After rather than queued
-// unboundedly. The semaphore is process-global (one EBS server, many sessions).
+// Chunk uploads are buffered up to 4 MiB and index/blob uploads stream straight
+// to disk in 32 KiB chunks, so capping concurrency keeps both heap and disk I/O
+// bounded under many concurrent clients (EBS-116, EBS-248). Over-cap requests
+// are shed with 503 + Retry-After rather than queued unboundedly. The semaphore
+// is process-global (one EBS server, many sessions).
 const maxConcurrentIngest = 32
 
 var ingestSem = make(chan struct{}, maxConcurrentIngest)
@@ -276,7 +276,9 @@ func (h *Handler) handleUploadBlob(w http.ResponseWriter, r *http.Request, sess 
 		writeErr(w, http.StatusBadRequest, "invalid blob filename")
 		return
 	}
-	var maxSize int64 = 128 * 1024 * 1024
+	// Blobs stream straight to disk in 32 KiB chunks with no artificial total
+	// size cap (EBS-248); only seal.blob keeps its fixed 64 KiB header bound.
+	var maxSize int64
 	if session.IsSealedPathFormat(sess.PathFormat) {
 		if !session.ValidSealedBlobName(filename) {
 			writeErr(w, http.StatusBadRequest, "invalid blob filename for sealed backup")
@@ -289,9 +291,8 @@ func (h *Handler) handleUploadBlob(w http.ResponseWriter, r *http.Request, sess 
 			writeErr(w, http.StatusConflict, "blob "+filename+" already uploaded in this session")
 			return
 		}
-		if !h.saveFile(w, r, sess, filename, maxSize) {
-			sess.ReleaseIndex(filename)
-		}
+		defer sess.ReleaseIndex(filename)
+		h.saveFile(w, r, sess, filename, maxSize)
 		return
 	}
 	if session.ValidSealedBlobName(filename) {
@@ -322,28 +323,31 @@ func (h *Handler) handleUploadFile(w http.ResponseWriter, r *http.Request, sess 
 		writeErr(w, http.StatusConflict, "index "+filename+" already uploaded in this session")
 		return
 	}
-	if !h.saveFile(w, r, sess, filename, 128*1024*1024) {
-		sess.ReleaseIndex(filename)
-	}
+	defer sess.ReleaseIndex(filename)
+	// Index files stream directly to disk in 32 KiB chunks with no artificial
+	// size cap, so arbitrarily large files/disks can be backed up (EBS-248).
+	h.saveFile(w, r, sess, filename, 0)
 }
 
-// saveFile reports whether the file was stored.
+// saveFile reports whether the file was stored. A non-positive maxSize streams
+// the body directly to disk without a total byte cap.
 func (h *Handler) saveFile(w http.ResponseWriter, r *http.Request, session *session.BackupSession, filename string, maxSize int64) bool {
 	if !acquireIngest(w, r) {
 		return false
 	}
 	defer releaseIngest()
 
-	// Stream the body straight to disk rather than io.ReadAll-ing it into RAM.
-	// Index blobs are up to 128 MiB; buffering them fully meant N concurrent
-	// uploads pinned N×128 MiB of heap (EBS-116). io.Copy streams in 32 KiB
-	// chunks, and MaxBytesReader still caps the total so an oversize body is
-	// rejected mid-stream.
-	limited := http.MaxBytesReader(w, r.Body, maxSize)
+	// Stream the body straight to disk rather than io.ReadAll-ing it into RAM
+	// (EBS-116, EBS-248). io.Copy streams in 32 KiB chunks; fixed-size headers
+	// (seal.blob) still enforce maxSize via MaxBytesReader.
+	var body io.Reader = r.Body
+	if maxSize > 0 {
+		body = http.MaxBytesReader(w, r.Body, maxSize)
+	}
 
 	dest := filepath.Join(session.SnapDir, filename)
 	tmp := dest + ".tmp"
-	written, err := streamFileAtomic(tmp, dest, limited)
+	written, err := streamFileAtomic(tmp, dest, body)
 	if err != nil {
 		// MaxBytesReader signals an over-limit body via *http.MaxBytesError.
 		var maxErr *http.MaxBytesError
@@ -369,7 +373,7 @@ func (h *Handler) handleFinish(w http.ResponseWriter, r *http.Request, sessionID
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	m, err := h.sessions.Finish(sessionID)
+	snapDir, _, _, err := h.sessions.FinishStream(sessionID)
 	if errors.Is(err, session.ErrSnapshotExists) {
 		writeErr(w, http.StatusConflict, "a finished backup already exists for this snapshot")
 		return
@@ -394,7 +398,19 @@ func (h *Handler) handleFinish(w http.ResponseWriter, r *http.Request, sessionID
 		serverErr(w, "session.Finish", err)
 		return
 	}
-	writeOK(w, m)
+	// Stream index.json directly from disk inside the standard API envelope so
+	// finishing a multi-million-file backup never materializes Manifest.Files
+	// in server RAM (EBS-248).
+	f, err := os.Open(filepath.Join(snapDir, "index.json"))
+	if err != nil {
+		serverErr(w, "open finished manifest", err)
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"success":true,"data":`))
+	_, _ = io.Copy(w, f)
+	_, _ = w.Write([]byte("}\n"))
 }
 
 func (h *Handler) handleCancel(w http.ResponseWriter, r *http.Request, sessionID string) {
@@ -471,46 +487,45 @@ func (h *Handler) handleKnownChunks(w http.ResponseWriter, r *http.Request) {
 
 	// Read all .fidx and .didx files in the snapshot, extract chunk digests
 	snapDir := filepath.Join(groupDir, latestDir)
-	snapEntries, err := os.ReadDir(snapDir)
+	d, err := os.Open(snapDir)
 	if err != nil {
 		writeOK(w, []string{})
 		return
 	}
+	defer d.Close()
 
 	digestSet := make(map[string]struct{})
-	for _, e := range snapEntries {
-		name := e.Name()
-		if !strings.HasSuffix(name, ".fidx") && !strings.HasSuffix(name, ".didx") {
-			continue
-		}
-		indexPath := filepath.Join(snapDir, name)
-		f, err := os.Open(indexPath)
-		if err != nil {
-			continue
-		}
-		if strings.HasSuffix(name, ".fidx") {
-			_, digests, err := bkp.ReadFixedIndex(f)
-			f.Close()
+	for {
+		snapEntries, rerr := d.ReadDir(4096)
+		for _, e := range snapEntries {
+			name := e.Name()
+			if !strings.HasSuffix(name, ".fidx") && !strings.HasSuffix(name, ".didx") {
+				continue
+			}
+			indexPath := filepath.Join(snapDir, name)
+			f, err := os.Open(indexPath)
 			if err != nil {
 				continue
 			}
-			for _, d := range digests {
-				digestSet[fmt.Sprintf("%x", d)] = struct{}{}
+			if strings.HasSuffix(name, ".fidx") {
+				_, _ = bkp.StreamFixedIndex(f, func(dig [32]byte) error {
+					digestSet[fmt.Sprintf("%x", dig)] = struct{}{}
+					return nil
+				})
+			} else {
+				// EOS-2453: an OS box's index has no header; StreamDynamicIndex reads both.
+				_ = chunkfmt.StreamDynamicIndex(f, func(en chunkfmt.DynamicEntry) error {
+					digestSet[fmt.Sprintf("%x", en.Digest)] = struct{}{}
+					return nil
+				})
 			}
-		} else {
-			// EOS-2453: an OS box's index has no header; ParseDynamicIndex reads both.
-			data, rerr := io.ReadAll(f)
 			f.Close()
-			if rerr != nil {
-				continue
-			}
-			entries, err := chunkfmt.ParseDynamicIndex(data)
-			if err != nil {
-				continue
-			}
-			for _, e := range entries {
-				digestSet[fmt.Sprintf("%x", e.Digest)] = struct{}{}
-			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			break
 		}
 	}
 

@@ -79,10 +79,12 @@ func ValidateSealedDir(snapDir string) error {
 // pathFormat (PathFormatSealed, PathFormatSealedStream, or 0 to accept either
 // layout without mixing them).
 func ValidateSealedDirForFormat(snapDir string, pathFormat int) error {
-	entries, err := os.ReadDir(snapDir)
+	d, err := os.Open(snapDir)
 	if err != nil {
 		return fmt.Errorf("read snapshot directory: %w", err)
 	}
+	defer d.Close()
+
 	var (
 		hasHeader    bool
 		hasLegacyIdx bool
@@ -91,47 +93,56 @@ func ValidateSealedDirForFormat(snapDir string, pathFormat int) error {
 		maxIdxPart   int
 		idxParts     = map[int]bool{}
 	)
-	for _, e := range entries {
-		if e.IsDir() {
-			return errors.New("unexpected directory in sealed backup")
-		}
-		if e.Type()&os.ModeSymlink != 0 {
-			return errors.New("unexpected symlink in sealed backup")
-		}
-		info, ierr := e.Info()
-		if ierr != nil {
-			return fmt.Errorf("stat sealed backup entry: %w", ierr)
-		}
-		if !info.Mode().IsRegular() {
-			return errors.New("unexpected non-regular file in sealed backup")
-		}
-		name := e.Name()
-		switch {
-		case name == SealedHeaderFile:
-			if info.Size() > MaxSealedHeaderBytes {
-				return fmt.Errorf("%s exceeds %d bytes", SealedHeaderFile, MaxSealedHeaderBytes)
+	for {
+		entries, rerr := d.ReadDir(4096)
+		for _, e := range entries {
+			if e.IsDir() {
+				return errors.New("unexpected directory in sealed backup")
 			}
-			hasHeader = true
-		case name == SealedIndexFile:
-			hasLegacyIdx = true
-		default:
-			if n, ok := chunkfmt.SealArchivePartIndex(name); ok {
-				parts[n] = true
-				if n > maxPart {
-					maxPart = n
+			if e.Type()&os.ModeSymlink != 0 {
+				return errors.New("unexpected symlink in sealed backup")
+			}
+			info, ierr := e.Info()
+			if ierr != nil {
+				return fmt.Errorf("stat sealed backup entry: %w", ierr)
+			}
+			if !info.Mode().IsRegular() {
+				return errors.New("unexpected non-regular file in sealed backup")
+			}
+			name := e.Name()
+			switch {
+			case name == SealedHeaderFile:
+				if info.Size() > MaxSealedHeaderBytes {
+					return fmt.Errorf("%s exceeds %d bytes", SealedHeaderFile, MaxSealedHeaderBytes)
 				}
-				continue
-			}
-			if n, ok := chunkfmt.SealIndexPartIndex(name); ok {
-				idxParts[n] = true
-				if n > maxIdxPart {
-					maxIdxPart = n
+				hasHeader = true
+			case name == SealedIndexFile:
+				hasLegacyIdx = true
+			default:
+				if n, ok := chunkfmt.SealArchivePartIndex(name); ok {
+					parts[n] = true
+					if n > maxPart {
+						maxPart = n
+					}
+					continue
 				}
-				continue
+				if n, ok := chunkfmt.SealIndexPartIndex(name); ok {
+					idxParts[n] = true
+					if n > maxIdxPart {
+						maxIdxPart = n
+					}
+					continue
+				}
+				// Never echo an unexpected filename in case a faulty client
+				// tried to place a user path inside a sealed backup.
+				return errors.New("unexpected file in sealed backup")
 			}
-			// Never echo an unexpected filename in case a faulty client
-			// tried to place a user path inside a sealed backup.
-			return errors.New("unexpected file in sealed backup")
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return fmt.Errorf("read snapshot directory: %w", rerr)
 		}
 	}
 	if !hasHeader {

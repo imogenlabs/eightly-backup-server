@@ -130,7 +130,7 @@ func scanGroupDir(groupPath string) (size int64, count int, last time.Time, seal
 	})
 	if newest != "" {
 		size = bkp.SnapshotDataSize(newest)
-		if m, merr := chunkfmt.ReadManifest(newest); merr == nil && chunkfmt.IsSealedPathFormat(m.PathFormat) {
+		if m, _, merr := chunkfmt.StreamManifest(newest, nil); merr == nil && chunkfmt.IsSealedPathFormat(m.PathFormat) {
 			sealed = true
 		}
 	}

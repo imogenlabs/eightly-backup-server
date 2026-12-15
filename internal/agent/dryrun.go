@@ -233,17 +233,20 @@ func DryRunRestore(src RestoreSource, opts DryRunOptions) (*DryRunResult, error)
 			return rerr
 		}
 		result.FilesChecked++
-		entries := preEntries
+		var idxStream *validatedIndexStream
 		expectedSize := preSize
-		if !hasPre {
+		if hasPre {
+			idxStream = &validatedIndexStream{inline: preEntries}
+		} else {
 			var idxErr error
-			entries, idxErr = getValidatedIndex(src, opts.Datastore, spilled.backupType, opts.BackupID, spilled.timestamp, rec.asRestoreFile())
+			idxStream, idxErr = openValidatedIndexStream(src, opts.Datastore, spilled.backupType, opts.BackupID, spilled.timestamp, rec.asRestoreFile(), spilled.dir)
 			if idxErr != nil {
 				result.Failed = append(result.Failed, DryRunFailure{Path: rec.rel, Reason: classifyDryRunError(idxErr)})
 				return nil
 			}
+			defer idxStream.Close()
 			var serr error
-			expectedSize, serr = indexDataSize(entries)
+			expectedSize, serr = idxStream.DataSize()
 			if serr != nil {
 				result.Failed = append(result.Failed, DryRunFailure{Path: rec.rel, Reason: classifyDryRunError(serr)})
 				return nil
@@ -251,14 +254,13 @@ func DryRunRestore(src RestoreSource, opts DryRunOptions) (*DryRunResult, error)
 		}
 
 		hasher := sha256.New()
-		oc := &chunkOffsetChecker{entries: entries}
-		written, werr := writeChunks(io.MultiWriter(io.Discard, hasher, oc), entries, fetch)
+		written, mismatch, werr := writeChunksStreamChecked(io.MultiWriter(io.Discard, hasher), idxStream, fetch)
 		if werr != nil {
 			result.Failed = append(result.Failed, DryRunFailure{Path: rec.rel, Reason: classifyDryRunError(werr)})
 			return nil
 		}
 		_ = hasher.Sum(nil)
-		if written != expectedSize || oc.mismatch || oc.idx != len(entries) {
+		if written != expectedSize || mismatch {
 			result.Failed = append(result.Failed, DryRunFailure{Path: rec.rel, Reason: "size does not match"})
 			return nil
 		}
@@ -298,23 +300,28 @@ func DryRunRestore(src RestoreSource, opts DryRunOptions) (*DryRunResult, error)
 			if rerr != nil {
 				return nil, rerr
 			}
-			entries, idxErr := getValidatedIndex(src, opts.Datastore, spilled.backupType, opts.BackupID, spilled.timestamp, rec.asRestoreFile())
+			idxStream, idxErr := openValidatedIndexStream(src, opts.Datastore, spilled.backupType, opts.BackupID, spilled.timestamp, rec.asRestoreFile(), spilled.dir)
 			if idxErr != nil {
 				result.FilesChecked++
 				result.Failed = append(result.Failed, DryRunFailure{Path: rec.rel, Reason: classifyDryRunError(idxErr)})
 				continue
 			}
-			size, serr := indexDataSize(entries)
+			size, serr := idxStream.DataSize()
 			if serr != nil {
+				_ = idxStream.Close()
 				result.FilesChecked++
 				result.Failed = append(result.Failed, DryRunFailure{Path: rec.rel, Reason: classifyDryRunError(serr)})
 				continue
 			}
 			realTotalSize = addDryRunSize(realTotalSize, size)
-			if cachedCount+len(entries) <= maxCachedIndexEntries {
-				cachedIdx[rec.idx] = entries
-				cachedCount += len(entries)
+			if idxStream.IsInline() {
+				entries := idxStream.InlineEntries()
+				if cachedCount+len(entries) <= maxCachedIndexEntries {
+					cachedIdx[rec.idx] = entries
+					cachedCount += len(entries)
+				}
 			}
+			_ = idxStream.Close()
 			if validCount == 0 || size > largestSize {
 				largestPos = validCount
 				largestSize = size

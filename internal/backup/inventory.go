@@ -565,7 +565,7 @@ func exactCheck(datastorePath string, c inventoryCheck, read map[string]struct{}
 			continue
 		}
 		publishedDuringScan := listedBefore != nil && listedNow[key] && !listedBefore[key]
-		data, err := os.ReadFile(filepath.Join(snap, "index.json"))
+		f, err := os.Open(filepath.Join(snap, "index.json"))
 		if errors.Is(err, fs.ErrNotExist) {
 			// An upload not yet finished, or a vanished backup quickCheck names.
 			continue
@@ -577,8 +577,36 @@ func exactCheck(datastorePath string, c inventoryCheck, read map[string]struct{}
 			})
 			continue
 		}
-		m, err := chunkfmt.ParseManifest(data)
-		if err != nil {
+		complete := true
+		var missingFiles []string
+		var unreadFiles []string
+		m, _, perr := chunkfmt.StreamManifestReader(f, func(mf chunkfmt.ManifestFile) error {
+			if !isIndexName(mf.Filename) {
+				return nil
+			}
+			if _, ok := read[filepath.Join(snap, mf.Filename)]; ok {
+				return nil
+			}
+			// On disk now and not read by the scan: it arrived, or came back,
+			// while the scan ran. That holds for a file the owner had accepted
+			// as lost too: it is here again, and its chunks are in use.
+			if fi, serr := os.Stat(filepath.Join(snap, mf.Filename)); serr == nil && fi.Mode().IsRegular() {
+				if publishedDuringScan {
+					return nil
+				}
+				complete = false
+				unreadFiles = append(unreadFiles, mf.Filename)
+				return nil
+			}
+			if c.inv.accepted(key, mf.Filename) {
+				return nil
+			}
+			complete = false
+			missingFiles = append(missingFiles, mf.Filename)
+			return nil
+		})
+		f.Close()
+		if perr != nil {
 			if c.inv.accepted(key, "index.json") {
 				continue
 			}
@@ -588,38 +616,19 @@ func exactCheck(datastorePath string, c inventoryCheck, read map[string]struct{}
 			})
 			continue
 		}
-		complete := true
-		for _, mf := range m.Files {
-			if !isIndexName(mf.Filename) {
-				continue
-			}
-			if _, ok := read[filepath.Join(snap, mf.Filename)]; ok {
-				continue
-			}
-			// On disk now and not read by the scan: it arrived, or came back,
-			// while the scan ran. That holds for a file the owner had accepted
-			// as lost too: it is here again, and its chunks are in use.
-			if fi, serr := os.Stat(filepath.Join(snap, mf.Filename)); serr == nil && fi.Mode().IsRegular() {
-				if publishedDuringScan {
-					continue
-				}
-				complete = false
-				reasons = append(reasons, PauseReason{
-					ID:   "unread:" + key + "/" + mf.Filename,
-					Text: "Backup " + displayKey(key) + " came back while it was being read; the next cleanup reads it",
-				})
-				continue
-			}
-			if c.inv.accepted(key, mf.Filename) {
-				continue
-			}
-			complete = false
-			text := "Backup " + displayKey(key) + " is missing its index file " + mf.Filename
+		for _, fn := range unreadFiles {
+			reasons = append(reasons, PauseReason{
+				ID:   "unread:" + key + "/" + fn,
+				Text: "Backup " + displayKey(key) + " came back while it was being read; the next cleanup reads it",
+			})
+		}
+		for _, fn := range missingFiles {
+			text := "Backup " + displayKey(key) + " is missing its index file " + fn
 			if chunkfmt.IsSealedPathFormat(m.PathFormat) {
 				text = "Backup " + displayKey(key) + " (sealed) is missing its piece list"
 			}
 			reasons = append(reasons, PauseReason{
-				ID:   "missing:" + key + "/" + mf.Filename,
+				ID:   "missing:" + key + "/" + fn,
 				Text: text,
 			})
 		}
@@ -755,9 +764,8 @@ func retireAccepted(datastorePath string, read map[string]struct{}) error {
 		for _, f := range files {
 			back := false
 			if f == "index.json" {
-				if data, err := os.ReadFile(filepath.Join(datastorePath, filepath.FromSlash(key), f)); err == nil {
-					_, perr := chunkfmt.ParseManifest(data)
-					back = perr == nil
+				if _, _, perr := chunkfmt.StreamManifest(filepath.Join(datastorePath, filepath.FromSlash(key)), nil); perr == nil {
+					back = true
 				}
 			} else {
 				_, back = read[filepath.Join(datastorePath, filepath.FromSlash(key), f)]
