@@ -9,7 +9,7 @@ const CONFIRM_DOMAIN = 'ebs-recovery-key-confirm-v1';
 
 export function parseRecoveryKey(text: string): Uint8Array {
   const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-  if (normalized.split('\n').some((line) => line === SEAL_RECOVERY_KEY_HEADER)) {
+  if (normalized.split('\n').some((line) => line.replace(/^\uFEFF/, '').trim() === SEAL_RECOVERY_KEY_HEADER)) {
     throw new Error('This is a sealing recovery key, not a datastore recovery key.');
   }
   const match = RECOVERY_KEY_LINE.exec(normalized);
