@@ -423,6 +423,7 @@ type sealedPieceStream struct {
 	batchBytes       int
 	chunksTotal      int
 	chunksPushed     int
+	lastContact      time.Time
 }
 
 func startSealedPieceStream(c *client, sessionID string, key chunkfmt.SealKey) *sealedPieceStream {
@@ -437,6 +438,7 @@ func startSealedPieceStream(c *client, sessionID string, key chunkfmt.SealKey) *
 		pieceSealedSizes: map[string]uint64{},
 		knownIDs:         map[string]bool{},
 		batchQueued:      map[string]bool{},
+		lastContact:      time.Now(),
 	}
 	go s.run()
 	return s
@@ -493,6 +495,22 @@ func (s *sealedPieceStream) emitPiece(plain []byte) error {
 			return s.flush()
 		}
 	}
+	if sealedKeepaliveInterval > 0 && time.Since(s.lastContact) >= sealedKeepaliveInterval {
+		if len(s.batchIDs) > 0 {
+			return s.flush()
+		}
+		missing, err := s.client.CheckChunks(s.sessionID, []string{id})
+		if err != nil {
+			return err
+		}
+		if len(missing) > 0 {
+			if err := s.client.UploadChunkPlain(s.sessionID, id, sealed); err != nil {
+				return err
+			}
+			s.chunksPushed++
+		}
+		s.lastContact = time.Now()
+	}
 	return nil
 }
 
@@ -504,6 +522,7 @@ func (s *sealedPieceStream) flush() error {
 	if err != nil {
 		return err
 	}
+	s.lastContact = time.Now()
 	missingSet := make(map[string]bool, len(missing))
 	for _, m := range missing {
 		missingSet[m] = true
