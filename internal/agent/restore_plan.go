@@ -75,6 +75,11 @@ type preparedRestore struct {
 	meta         map[string]metaEntry
 	plan         *restorePlan
 	metaProblems []string
+	// Optional sealed-backup hooks (nil for unsealed restores).
+	sealed    *openedSealedBackup
+	sealedSrc *sealedRestoreSource
+	fetch     func(digest string) ([]byte, error)
+	getIndex  func(f restoreFile) ([]chunkfmt.DynamicEntry, error)
 }
 
 // prepareRestore loads and authenticates a backup's manifest and metadata list
@@ -104,6 +109,10 @@ func prepareRestore(src RestoreSource, opts prepareOptions) (*preparedRestore, e
 	if err != nil {
 		return nil, fmt.Errorf("get manifest: %w", err)
 	}
+	return prepareRestoreWithManifest(src, manifest, typ, ts, opts)
+}
+
+func prepareRestoreWithManifest(src RestoreSource, manifest *chunkfmt.Manifest, typ, ts string, opts prepareOptions) (*preparedRestore, error) {
 
 	// EBS-106: the manifest is server-supplied and drives every restore path, so
 	// it is untrusted input. Verify its HMAC-SHA256 signature with the datastore
@@ -129,6 +138,14 @@ func prepareRestore(src RestoreSource, opts prepareOptions) (*preparedRestore, e
 
 	if manifest.PathFormat != 0 && manifest.PathFormat != chunkfmt.PathFormatEscaped {
 		return nil, fmt.Errorf("this backup uses path format %d, which this agent is too old to restore", manifest.PathFormat)
+	}
+
+	// Downgrade guard: any manifest that carries sealed layout names under a
+	// non-sealed path_format is refused before touching disk.
+	for _, mf := range manifest.Files {
+		if chunkfmt.IsSealedLayoutName(mf.Filename) {
+			return nil, fmt.Errorf("refusing to restore: manifest contains sealed backup file %q under path format %d", mf.Filename, manifest.PathFormat)
+		}
 	}
 
 	var files []restoreFile

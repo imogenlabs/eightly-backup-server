@@ -76,6 +76,12 @@ func collectVolume(name string, rec *metaRecorder) ([]fileEntry, int, error) {
 // to each as it arrives, so nothing is staged on disk however big the volume.
 // The helper runs nothing and is removed afterwards.
 func streamVolume(name string, rec *metaRecorder, each func(rel string, r io.Reader, linkTo string) error) (files, skipped int, err error) {
+	return streamVolumeWithLinkReader(name, rec, func(rel string, r io.Reader, linkTo string, _ func(string) (io.ReadCloser, error)) error {
+		return each(rel, r, linkTo)
+	})
+}
+
+func streamVolumeWithLinkReader(name string, rec *metaRecorder, each func(rel string, r io.Reader, linkTo string, openLink func(string) (io.ReadCloser, error)) error) (files, skipped int, err error) {
 	image, err := helperImage(name)
 	if err != nil {
 		return 0, 0, err
@@ -106,7 +112,17 @@ func streamVolume(name string, rec *metaRecorder, each func(rel string, r io.Rea
 	if err := cp.Start(); err != nil {
 		return 0, 0, fmt.Errorf("docker volume %s: read: %w", name, err)
 	}
-	files, skipped, err = eachTarFile(stdout, "volume/"+name+"/", rec, each)
+	prefix := "volume/" + name + "/"
+	openLink := func(linkTo string) (io.ReadCloser, error) {
+		relTarget, ok := strings.CutPrefix(linkTo, prefix)
+		if !ok {
+			return nil, fmt.Errorf("docker volume %s: unexpected hard link target %q", name, linkTo)
+		}
+		return openHelperTarFile(helper, relTarget)
+	}
+	files, skipped, err = eachTarFile(stdout, prefix, rec, func(rel string, r io.Reader, linkTo string) error {
+		return each(rel, r, linkTo, openLink)
+	})
 	if err != nil {
 		cp.Process.Kill()
 		cp.Wait()
@@ -116,6 +132,72 @@ func streamVolume(name string, rec *metaRecorder, each func(rel string, r io.Rea
 		return files, skipped, fmt.Errorf("docker volume %s: read: %v %s", name, werr, strings.TrimSpace(stderr.String()))
 	}
 	return files, skipped, nil
+}
+
+// openHelperTarFile streams one regular file out of the stopped read-only helper
+// container so sealed backups can pack hard-linked volume entries without staging
+// them in memory.
+func openHelperTarFile(helper, relPath string) (io.ReadCloser, error) {
+	cp := exec.Command("docker", "cp", helper+":"+helperMount+"/"+relPath, "-")
+	stdout, err := cp.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var stderr strings.Builder
+	cp.Stderr = &stderr
+	if err := cp.Start(); err != nil {
+		return nil, err
+	}
+	tr := tar.NewReader(stdout)
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			cp.Process.Kill()
+			cp.Wait()
+			return nil, fmt.Errorf("read hard-linked volume file %s: %w %s", relPath, err, strings.TrimSpace(stderr.String()))
+		}
+		if h.Typeflag == tar.TypeReg {
+			return &helperFileReader{tr: tr, stdout: stdout, cp: cp, stderr: &stderr}, nil
+		}
+	}
+}
+
+type helperFileReader struct {
+	tr     *tar.Reader
+	stdout io.ReadCloser
+	cp     *exec.Cmd
+	stderr *strings.Builder
+	eof    bool
+	closed bool
+}
+
+func (h *helperFileReader) Read(p []byte) (int, error) {
+	n, err := h.tr.Read(p)
+	if err == io.EOF {
+		h.eof = true
+	}
+	return n, err
+}
+
+func (h *helperFileReader) Close() error {
+	if h.closed {
+		return nil
+	}
+	h.closed = true
+	if !h.eof {
+		if h.cp.Process != nil {
+			_ = h.cp.Process.Kill()
+		}
+		_ = h.stdout.Close()
+		_ = h.cp.Wait()
+		return nil
+	}
+	_, _ = io.Copy(io.Discard, h.stdout)
+	_ = h.stdout.Close()
+	if err := h.cp.Wait(); err != nil {
+		return fmt.Errorf("finish reading volume file: %w %s", err, strings.TrimSpace(h.stderr.String()))
+	}
+	return nil
 }
 
 // helperMount is where the helper container mounts the volume being read.
@@ -128,6 +210,13 @@ const helperMount = "/.ebs-agent-volume-reader"
 // attributes, go into rec; devices and the like are counted as skipped.
 func eachTarFile(r io.Reader, prefix string, rec *metaRecorder, each func(rel string, r io.Reader, linkTo string) error) (files, skipped int, err error) {
 	tr := tar.NewReader(r)
+	addMeta := func(e metaEntry) error {
+		rec.add(e)
+		if rec != nil && rec.limitErr != nil {
+			return rec.limitErr
+		}
+		return nil
+	}
 	// Names of skipped entries: a hard link to one of them is skipped too, not
 	// treated as missing. Docker sends a hard-linked symbolic link as a hard
 	// link to the first name, so links' targets are kept by name.
@@ -143,7 +232,9 @@ func eachTarFile(r io.Reader, prefix string, rec *metaRecorder, each func(rel st
 		}
 		rel, ok := safeTarName(h.Name)
 		if h.Typeflag == tar.TypeDir && !ok && path.Clean(strings.TrimPrefix(h.Name, "./")) == "." {
-			rec.add(tarEntry(strings.TrimSuffix(prefix, "/"), kindDir, h))
+			if err := addMeta(tarEntry(strings.TrimSuffix(prefix, "/"), kindDir, h)); err != nil {
+				return files, skipped, err
+			}
 			if rec != nil {
 				rec.roots++
 			}
@@ -154,7 +245,9 @@ func eachTarFile(r io.Reader, prefix string, rec *metaRecorder, each func(rel st
 		}
 		switch h.Typeflag {
 		case tar.TypeDir:
-			rec.add(tarEntry(prefix+rel, kindDir, h))
+			if err := addMeta(tarEntry(prefix+rel, kindDir, h)); err != nil {
+				return files, skipped, err
+			}
 			continue
 		case tar.TypeSymlink:
 			if h.Linkname == "" || strings.ContainsRune(h.Linkname, 0) {
@@ -162,7 +255,9 @@ func eachTarFile(r io.Reader, prefix string, rec *metaRecorder, each func(rel st
 			}
 			e := tarEntry(prefix+rel, kindLink, h)
 			e.Target = h.Linkname
-			rec.add(e)
+			if err := addMeta(e); err != nil {
+				return files, skipped, err
+			}
 			linkTargets[rel] = h.Linkname
 			continue
 		case tar.TypeReg, tar.TypeLink:
@@ -185,7 +280,9 @@ func eachTarFile(r io.Reader, prefix string, rec *metaRecorder, each func(rel st
 			if t, isLink := linkTargets[target]; isLink {
 				e := tarEntry(prefix+rel, kindLink, h)
 				e.Target = t
-				rec.add(e)
+				if err := addMeta(e); err != nil {
+					return files, skipped, err
+				}
 				linkTargets[rel] = t
 				continue
 			}
@@ -196,7 +293,9 @@ func eachTarFile(r io.Reader, prefix string, rec *metaRecorder, each func(rel st
 		}
 		e := tarEntry(prefix+rel, kindFile, h)
 		e.Hard = linkTo // its index is a copy of the first name's
-		rec.add(e)
+		if err := addMeta(e); err != nil {
+			return files, skipped, err
+		}
 		files++
 	}
 }

@@ -171,6 +171,9 @@ func (c *client) CreateSession(datastore, typ, id, backupTime string, pathFormat
 	}
 	if out.PathFormat != pathFormat {
 		_ = c.CancelSession(out.ID)
+		if pathFormat == chunkfmt.PathFormatSealed {
+			return "", fmt.Errorf("this server does not support sealed backups; upgrade it before backing up")
+		}
 		return "", fmt.Errorf("this server is too old to keep file paths exactly; upgrade it before backing up")
 	}
 	return out.ID, nil
@@ -187,10 +190,18 @@ func (c *client) CheckChunks(sessionID string, digests []string) ([]string, erro
 }
 
 func (c *client) UploadChunk(sessionID, digest string, data []byte) error {
+	return c.uploadChunkMode(sessionID, digest, "compressed", data)
+}
+
+func (c *client) UploadChunkPlain(sessionID, digest string, data []byte) error {
+	return c.uploadChunkMode(sessionID, digest, "plain", data)
+}
+
+func (c *client) uploadChunkMode(sessionID, digest, mode string, data []byte) error {
 	req, _ := http.NewRequest(http.MethodPost, c.baseURL+"/api/backup/"+url.PathEscape(sessionID)+"/chunk", bytes.NewReader(data))
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Chunk-Digest", digest)
-	req.Header.Set("X-Chunk-Mode", "compressed") // agent compresses before upload
+	req.Header.Set("X-Chunk-Mode", mode)
 	resp, err := c.do(req)
 	if err != nil {
 		return err
@@ -266,6 +277,17 @@ func (c *client) GetFile(datastore, typ, id, ts, filename string) ([]byte, error
 	return io.ReadAll(resp.Body)
 }
 
+func (c *client) GetFileCapped(datastore, typ, id, ts, filename string, maxBytes int64) ([]byte, error) {
+	p := fmt.Sprintf("/api/reader/%s/%s/%s/%s/%s", url.PathEscape(datastore), url.PathEscape(typ), url.PathEscape(id), url.PathEscape(ts), url.PathEscape(filename))
+	req, _ := http.NewRequest(http.MethodGet, c.baseURL+p, nil)
+	resp, err := c.do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return readAllCapped(resp.Body, maxBytes, filename)
+}
+
 func (c *client) GetChunk(datastore, digest string) ([]byte, error) {
 	p := fmt.Sprintf("/api/reader/%s/chunk/%s", url.PathEscape(datastore), url.PathEscape(digest))
 	req, _ := http.NewRequest(http.MethodGet, c.baseURL+p, nil)
@@ -275,6 +297,28 @@ func (c *client) GetChunk(datastore, digest string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	return io.ReadAll(resp.Body)
+}
+
+func (c *client) GetChunkCapped(datastore, digest string, maxBytes int64) ([]byte, error) {
+	p := fmt.Sprintf("/api/reader/%s/chunk/%s", url.PathEscape(datastore), url.PathEscape(digest))
+	req, _ := http.NewRequest(http.MethodGet, c.baseURL+p, nil)
+	resp, err := c.do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return readAllCapped(resp.Body, maxBytes, "piece")
+}
+
+func readAllCapped(r io.Reader, maxBytes int64, what string) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%s exceeds maximum allowed size of %d bytes", what, maxBytes)
+	}
+	return data, nil
 }
 
 // CheckReport is the JSON payload sent to POST /api/checks/... after an agent
@@ -297,6 +341,8 @@ type CheckReport struct {
 	// KeyProof is chunkfmt.CheckReportProof made with the recovery key, so the
 	// server can tell the check really ran with the key.
 	KeyProof string `json:"key_proof,omitempty"`
+	// SealProof is base64(chunkfmt.SignSealedCheckReport) for a sealed backup.
+	SealProof string `json:"seal_proof,omitempty"`
 }
 
 // ReportCheck posts one recovery check record for a snapshot to the server.

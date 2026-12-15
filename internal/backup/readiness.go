@@ -291,7 +291,7 @@ func evaluateMachineReadiness(
 	window time.Duration,
 ) MachineReadiness {
 	newest := g.snapshots[0]
-	sealed := newest.pathFormat == pathFormatSealed
+	sealed := newest.pathFormat == chunkfmt.PathFormatSealed
 	realSize := SnapshotDataSize(newest.dir)
 
 	snapTimeByName := make(map[string]time.Time, len(g.snapshots))
@@ -363,24 +363,34 @@ func evaluateMachineReadiness(
 		}
 	}
 
-	if newestRecovery != nil {
+	reportedRecovery := newestRecovery
+	if reportedRecovery != nil && reportedRecovery.Outcome == CheckOutcomeCouldNotCheck {
+		// Show the record that decided the machine's state, not a server
+		// could_not_check written on top of it.
+		if decisiveRecovery != nil {
+			reportedRecovery = decisiveRecovery
+		} else if newestUnproven != nil {
+			reportedRecovery = newestUnproven
+		}
+	}
+	if reportedRecovery != nil {
 		recView := &ReadinessRecoveryCheck{
-			BackupTime:   newestRecovery.BackupTime,
-			ReceivedAt:   newestRecovery.ReceivedAt,
-			Outcome:      newestRecovery.Outcome,
-			Reporter:     newestRecovery.Reporter,
-			Sample:       newestRecovery.Sample,
-			FilesChecked: newestRecovery.FilesChecked,
-			FilesTotal:   newestRecovery.FilesTotal,
-			BytesChecked: newestRecovery.BytesChecked,
-			DurationMS:   newestRecovery.DurationMS,
-			FailedCount:  newestRecovery.FailedCount,
-			LeftOffCount: newestRecovery.LeftOffCount,
-			Summary:      newestRecovery.Summary,
+			BackupTime:   reportedRecovery.BackupTime,
+			ReceivedAt:   reportedRecovery.ReceivedAt,
+			Outcome:      reportedRecovery.Outcome,
+			Reporter:     reportedRecovery.Reporter,
+			Sample:       reportedRecovery.Sample,
+			FilesChecked: reportedRecovery.FilesChecked,
+			FilesTotal:   reportedRecovery.FilesTotal,
+			BytesChecked: reportedRecovery.BytesChecked,
+			DurationMS:   reportedRecovery.DurationMS,
+			FailedCount:  reportedRecovery.FailedCount,
+			LeftOffCount: reportedRecovery.LeftOffCount,
+			Summary:      reportedRecovery.Summary,
 		}
 		// Never expose filenames for sealed backups.
-		if !sealed && len(newestRecovery.FailedPaths) > 0 {
-			recView.FailedPaths = append([]string(nil), newestRecovery.FailedPaths...)
+		if !sealed && len(reportedRecovery.FailedPaths) > 0 {
+			recView.FailedPaths = append([]string(nil), reportedRecovery.FailedPaths...)
 		}
 		row.NewestRecoveryCheck = recView
 	}
@@ -484,7 +494,11 @@ func evaluateMachineState(
 				return
 			}
 			row.State = MachineStateUnchecked
-			row.Reason = fmt.Sprintf("%s: the last test restore ran without the recovery key; run ebs-agent check with -keyfile", id)
+			if row.Sealed {
+				row.Reason = fmt.Sprintf("%s: the last test restore ran without the recovery key; run ebs-agent check with the sealing password or -seal-recovery-key", id)
+			} else {
+				row.Reason = fmt.Sprintf("%s: the last test restore ran without the recovery key; run ebs-agent check with -keyfile", id)
+			}
 			return
 		}
 		if newestRecovery != nil && newestRecovery.Outcome == CheckOutcomeCouldNotCheck {

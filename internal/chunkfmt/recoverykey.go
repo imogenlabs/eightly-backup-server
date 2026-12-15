@@ -34,9 +34,14 @@ cannot be restored. Anyone who has it and the backups can read them.
 }
 
 // ParseRecoveryKey reads a key from a recovery key file, or from the 64 hex
-// characters alone.
+// characters alone. It refuses any text containing a line equal to the sealing
+// recovery key header so a sealing key can never be installed as a datastore key.
 func ParseRecoveryKey(text string) (MasterKey, error) {
 	var mk MasterKey
+	text = strings.TrimPrefix(text, "\xef\xbb\xbf")
+	if hasSealingHeaderLine(text) {
+		return mk, errors.New("this is a sealing recovery key, not a datastore recovery key")
+	}
 	m := recoveryKeyHex.FindStringSubmatch(text)
 	if m == nil {
 		return mk, errors.New("no recovery key found: expected 64 hexadecimal characters on a line of their own")
@@ -47,6 +52,17 @@ func ParseRecoveryKey(text string) (MasterKey, error) {
 	}
 	copy(mk[:], b)
 	return mk, nil
+}
+
+func hasSealingHeaderLine(text string) bool {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		if line == sealRecoveryKeyHeader {
+			return true
+		}
+	}
+	return false
 }
 
 // LoadMasterKey reads a datastore's existing key without creating one.

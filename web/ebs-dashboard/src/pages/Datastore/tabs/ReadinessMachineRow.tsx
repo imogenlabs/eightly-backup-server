@@ -77,8 +77,7 @@ export default function ReadinessMachineRow({
 
   const storage = machine.newest_storage_check;
   const recovery = machine.newest_recovery_check;
-  const isSealedStorageOnly =
-    machine.sealed && (!recovery || recovery.outcome === 'could_not_check');
+  const isSealedStorageOnly = machine.sealed && machine.state === 'storage_only';
   const showReason =
     !machine.green && recovery?.outcome === 'all_came_back' && Boolean(machine.reason);
 
@@ -160,7 +159,7 @@ export default function ReadinessMachineRow({
 
             {isSealedStorageOnly ? (
               <p className="text-foreground">
-                {`Storage checked ${storage ? formatDate(storage.received_at) : 'never'}. Test restores for sealed backups are not available yet.`}
+                {`Storage checked ${storage ? formatDate(storage.received_at) : 'never'}. A test restore of a sealed backup runs on the machine that holds its password.`}
               </p>
             ) : recovery ? (
               <div className="space-y-1 text-muted-foreground">

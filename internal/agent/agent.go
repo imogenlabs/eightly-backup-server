@@ -49,6 +49,13 @@ type Config struct {
 	// a restore refuses an unsigned or tampered manifest. Leave nil/empty to
 	// skip verification (legacy/unsigned datastores only).
 	MasterKey []byte
+
+	// Sealed backups (EBS-238): client-side sealing with an owner-held password
+	// or sealing recovery key.
+	Seal                bool
+	SealPasswordFile    string
+	SealRecoveryKeyFile string
+	SealConfigFile      string
 }
 
 type BackupResult struct {
@@ -79,6 +86,12 @@ func hostname() string {
 // new "host" backup. Chunks already on the server are skipped (dedup); each file
 // becomes a .didx index referencing its chunks.
 func Backup(cfg Config, log func(string)) (*BackupResult, error) {
+	if !cfg.Seal && (cfg.SealPasswordFile != "" || cfg.SealRecoveryKeyFile != "" || cfg.SealConfigFile != "") {
+		return nil, usageErr("add -seal to seal this backup, or leave out the sealing options")
+	}
+	if cfg.Seal && cfg.SealRecoveryKeyFile != "" {
+		return nil, usageErr("a sealed backup needs the sealing password; the recovery key is for restoring")
+	}
 	logf := func(f string, a ...interface{}) {
 		if log != nil {
 			log(fmt.Sprintf(f, a...))
@@ -87,6 +100,9 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 	id := cfg.BackupID
 	if id == "" {
 		id = hostname()
+	}
+	if cfg.Seal {
+		return backupSealed(cfg, id, logf)
 	}
 
 	if err := runHooks("pre", cfg.PreHooks, logf); err != nil {
@@ -288,7 +304,10 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 // rel its name in the backup. root and inRoot, when set, are the source folder
 // and the file's path inside it, so the file is opened through os.Root and a
 // link swapped in after the walk cannot send the read elsewhere.
-type fileEntry struct{ abs, rel, root, inRoot string }
+type fileEntry struct {
+	abs, rel, root, inRoot string
+	size                   int64
+}
 
 // newBackupClient is a seam so tests can point Backup at a plain-http server.
 var newBackupClient = newClient
@@ -365,7 +384,11 @@ func collectSources(srcs []source, rec *metaRecorder) ([]fileEntry, int, error) 
 		// up nothing. The files keep the name the user gave (EBS-214).
 		root := s.read
 		if !info.IsDir() {
-			out = append(out, fileEntry{abs: root, rel: filepath.Base(p), root: filepath.Dir(root), inRoot: filepath.Base(root)})
+			var sz int64
+			if info.Mode().IsRegular() && info.Size() > 0 {
+				sz = info.Size()
+			}
+			out = append(out, fileEntry{abs: root, rel: filepath.Base(p), root: filepath.Dir(root), inRoot: filepath.Base(root), size: sz})
 			continue
 		}
 		files, n, err := walkTree(root, sourceName(p), rec)
@@ -412,7 +435,7 @@ func walkTree(root, prefix string, rec *metaRecorder) ([]fileEntry, int, error) 
 				rec.add(e)
 			}
 		case fi.Mode().IsRegular():
-			out = append(out, fileEntry{abs: path, rel: name, root: root, inRoot: rel})
+			out = append(out, fileEntry{abs: path, rel: name, root: root, inRoot: rel, size: fi.Size()})
 		case fi.Mode()&os.ModeSymlink != 0 && runtime.GOOS != "windows":
 			target, err := os.Readlink(path)
 			if err != nil {
