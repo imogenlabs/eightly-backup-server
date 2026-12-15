@@ -402,6 +402,11 @@ func logSealedMetaSummary(rec *metaRecorder, logf func(string, ...interface{})) 
 	}
 }
 
+// sealedKeepaliveInterval controls how often a sealed backup stream contacts
+// the server while reading repeated pieces so the upload session does not hit
+// its idle timeout. Shortened in tests.
+var sealedKeepaliveInterval = 5 * time.Minute
+
 type sealedPieceStream struct {
 	pr               *io.PipeReader
 	pw               *io.PipeWriter
