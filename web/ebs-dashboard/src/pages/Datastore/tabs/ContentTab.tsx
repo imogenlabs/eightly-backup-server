@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Lock } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { SkeletonTable } from '@/components/ui/skeletons';
@@ -12,6 +13,7 @@ interface BackupGroup {
   count: number;
   owner: string;
   overdue?: boolean;
+  sealed?: boolean;
 }
 
 export default function ContentTab({ name }: { name: string }) {
@@ -61,7 +63,22 @@ export default function ContentTab({ name }: { name: string }) {
             <tbody>
               {content.map((item) => (
                 <tr key={`${item.backup_type}/${item.backup_id}`} className="border-b border-border/50 hover:bg-accent/30">
-                  <td className="py-2 px-3 text-foreground font-mono">{item.backup_type}/{item.backup_id}</td>
+                  <td className="py-2 px-3 text-foreground">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono">{item.backup_type}/{item.backup_id}</span>
+                      {item.sealed && (
+                        <Badge variant="outline" className="text-[11px] font-normal gap-1">
+                          <Lock className="h-3 w-3" />
+                          Sealed
+                        </Badge>
+                      )}
+                    </div>
+                    {item.sealed && (
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        Sealed: files are listed by the agent
+                      </p>
+                    )}
+                  </td>
                   <td className="py-2 px-3 text-xs text-muted-foreground">
                     {item.last_backup ? formatDate(item.last_backup) : 'Never'}
                     {item.overdue && (
