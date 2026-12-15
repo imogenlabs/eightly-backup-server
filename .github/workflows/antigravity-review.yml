@@ -4,9 +4,9 @@ name: Antigravity review
 # reads the whole checkout, read-only, and posts one comment.
 #
 # Who gets a review: only a pull request from a branch inside this repository, opened by
-# one of the accounts named in the job's "if" below. Anyone else's pull request still gets
-# the normal checks and no review. To let another account's pull requests be reviewed,
-# add its name to that list.
+# one of the accounts listed in the repository variable AGY_REVIEW_AUTHORS (a JSON list of
+# account names). Anyone else's pull request still gets the normal checks and no review.
+# An empty or missing variable means nobody is reviewed.
 #
 # Why that is safe on a public repository: it runs on GitHub's own runners, never on a
 # machine of ours, and the Antigravity sign-in is a repository secret. GitHub never gives
@@ -30,7 +30,7 @@ jobs:
       github.repository == 'imogenlabs/eightly-backup-server' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft == false &&
-      contains(fromJSON('["smashingtags"]'), github.event.pull_request.user.login)
+      contains(fromJSON(vars.AGY_REVIEW_AUTHORS || '[]'), github.event.pull_request.user.login)
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -102,12 +102,21 @@ jobs:
             echo
             sed -E "s#\(file://$PWD/([^)\#]*)(\#L[0-9-]+)?\)#(\1)#g; s#file://$PWD/##g; s#$PWD/##g" "$OUT/review.md"
           } > "$OUT/comment.full.md"
-          head -c 60000 "$OUT/comment.full.md" > "$OUT/comment.md"
+          # Keep whole lines up to GitHub's comment size, and say so when anything was cut.
+          awk 'BEGIN{n=0} {n+=length($0)+1; if(n>60000){cut=1; exit} print} END{if(cut) print "\n_This review was longer than one comment allows; the rest is in the run log._"}' "$OUT/comment.full.md" > "$OUT/comment.md"
           # The review is posted in public. Refuse to post it if any part of the sign-in is
           # in it, and take the sign-in off this machine before the post step runs.
           TOKEN="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
-          LEAK=0
-          if grep -oE '[A-Za-z0-9_./+=-]{20,}' "$TOKEN" | sort -u | grep -qFf - "$OUT/comment.md"; then LEAK=1; fi
+          # Read the sign-in as it is now (it may have been renewed during the run), and check
+          # the whole review, not only the part that fits in a comment. Anything short of a
+          # clean "no match" refuses the post.
+          LEAK=1
+          grep -oE '[A-Za-z0-9_./+=-]{20,}' "$TOKEN" | sort -u > "$OUT/values"
+          while read -r v; do echo "::add-mask::$v"; done < "$OUT/values"
+          if [ -s "$OUT/values" ]; then
+            grep -qFf "$OUT/values" "$OUT/comment.full.md" "$OUT/review.md" && LEAK=1 || { [ $? -eq 1 ] && LEAK=0; }
+          fi
+          : > "$OUT/values"
           : > "$TOKEN"
           if [ "$LEAK" = 1 ]; then : > "$OUT/comment.md"; echo "The review text held part of the sign-in; not posting it"; exit 1; fi
 
