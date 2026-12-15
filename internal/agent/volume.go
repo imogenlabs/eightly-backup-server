@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -66,6 +68,78 @@ func collectVolume(name string, rec *metaRecorder) ([]fileEntry, int, error) {
 		rec.roots += mine.roots
 		rec.droppedAttrs += mine.droppedAttrs
 		rec.unreadAttrs += mine.unreadAttrs
+	}
+	return files, skipped, nil
+}
+
+// streamDirectVolume walks a readable Docker volume mountpoint directly in
+// O(1) RAM, invoking onFile for each regular file and rec.add for each folder
+// or symbolic link. Returns errVolumeNotReadable when this user cannot read
+// the mountpoint directly.
+func streamDirectVolume(name string, rec *metaRecorder, onFile func(fileEntry) error) (int, int, error) {
+	mp, err := dockerVolumeMountpoint(name)
+	if err != nil {
+		return 0, 0, err
+	}
+	if os.Geteuid() != 0 {
+		return 0, 0, errVolumeNotReadable
+	}
+	if _, err := os.ReadDir(mp); errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
+		return 0, 0, errVolumeNotReadable
+	}
+	prefix := "volume/" + name + "/"
+	var files, skipped int
+	werr := filepath.Walk(mp, func(curPath string, fi os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, rerr := filepath.Rel(mp, curPath)
+		if rerr != nil {
+			return rerr
+		}
+		itemName := prefix + filepath.ToSlash(rel)
+		if rel == "." {
+			itemName = strings.TrimSuffix(prefix, "/")
+		}
+		switch {
+		case fi.IsDir():
+			e := infoEntry(itemName, kindDir, fi)
+			captureWinFolder(curPath, fi, &e, rec)
+			var dropped int
+			e.Xattrs, dropped = readXattrsPath(curPath)
+			rec.unreadAttrs += dropped
+			e.ACL, dropped = readACLPath(curPath)
+			rec.unreadAttrs += dropped
+			rec.add(e)
+			if rec.conflict != nil {
+				return rec.conflict
+			}
+		case fi.Mode().IsRegular():
+			if err := onFile(fileEntry{abs: curPath, rel: itemName, root: mp, inRoot: rel, size: fi.Size()}); err != nil {
+				return err
+			}
+			files++
+		case fi.Mode()&os.ModeSymlink != 0 && runtime.GOOS != "windows":
+			target, lerr := os.Readlink(curPath)
+			if lerr != nil {
+				return lerr
+			}
+			e := infoEntry(itemName, kindLink, fi)
+			e.Target = target
+			rec.add(e)
+			if rec.conflict != nil {
+				return rec.conflict
+			}
+		default:
+			skipped++
+		}
+		return nil
+	})
+	if errors.Is(werr, fs.ErrPermission) {
+		return 0, 0, errVolumeNotReadable
+	}
+	if werr != nil {
+		return files, skipped, werr
 	}
 	return files, skipped, nil
 }

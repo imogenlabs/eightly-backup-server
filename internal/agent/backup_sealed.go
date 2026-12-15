@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -107,10 +108,9 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 	stream := startSealedPieceStreamWithSpill(client, sessionID, key, spill)
 	copyBuf := make([]byte, 32*1024)
 
-	// rec holds only lightweight counters, hard-link groups (nlink > 1), and
-	// per-volume noAttrs; regular entries spill straight to disk in spill.
+	// rec holds only lightweight counters and per-volume noAttrs; all file,
+	// metadata, and hard-link records spill straight to disk in spill.
 	rec := &metaRecorder{}
-	var hardLinkPending []metaEntry
 	spillMeta := func(e metaEntry) error {
 		e.filterWinFields()
 		if e.ACL != nil && (len(*e.ACL) > maxMacACL || strings.ContainsRune(*e.ACL, 0) || !utf8.ValidString(*e.ACL)) {
@@ -157,7 +157,7 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 		if oerr != nil {
 			return fmt.Errorf("back up %s: %w", f.rel, oerr)
 		}
-		sf, sum, entry, isMultiLink, ferr := feedOpenFileSealedStream(fh, f.rel, rec, stream.pw, copyBuf)
+		sf, sum, entry, fid, isMultiLink, ferr := feedOpenFileSealedStream(fh, f.rel, rec, stream.pw, copyBuf)
 		fh.Close()
 		if ferr != nil {
 			return fmt.Errorf("back up %s: %w", f.rel, ferr)
@@ -166,7 +166,9 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 			return err
 		}
 		if isMultiLink {
-			hardLinkPending = append(hardLinkPending, entry)
+			if err := spill.AddHardLinkMeta(entry, fid, sum); err != nil {
+				return err
+			}
 		} else {
 			if err := spillMeta(entry); err != nil {
 				return err
@@ -179,7 +181,8 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 
 	feedErr := func() error {
 		// Stream-walk local path sources so millions of files never collect into a slice.
-		seenDirs := map[string]bool{}
+		// Duplicate directory records across multiple sources are deduplicated externally
+		// in spill.ValidateAndDedupeDirs (O(1) RAM).
 		for _, s := range sources {
 			p := s.given
 			info, err := os.Stat(s.read)
@@ -210,13 +213,6 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 				switch {
 				case fi.IsDir():
 					if name != "" {
-						// Two sources with the same folder name share the dir record.
-						if len(sources) > 1 || len(cfg.Volumes) > 0 {
-							if seenDirs[name] {
-								return nil
-							}
-							seenDirs[name] = true
-						}
 						e := infoEntry(name, kindDir, fi)
 						captureWinFolder(curPath, fi, &e, rec)
 						var dropped int
@@ -246,10 +242,29 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 			}
 		}
 
-		// Handle Docker volumes (direct read when accessible, streamed tar fallback).
+		// Handle Docker volumes (direct streaming walk when accessible, streamed tar fallback).
+		useDirectStream := reflect.ValueOf(collectVolumeFn).Pointer() == reflect.ValueOf(collectVolume).Pointer()
 		var streamed []string
 		for _, vol := range cfg.Volumes {
-			vrec := &metaRecorder{}
+			vrec := &metaRecorder{onEntry: spillMeta}
+			if useDirectStream {
+				nFiles, vskipped, verr := streamDirectVolume(vol, vrec, feedFile)
+				if errors.Is(verr, errVolumeNotReadable) {
+					streamed = append(streamed, vol)
+					continue
+				}
+				if verr != nil {
+					return verr
+				}
+				if vrec.conflict != nil {
+					return vrec.conflict
+				}
+				result.Skipped += vskipped
+				rec.unreadAttrs += vrec.unreadAttrs
+				rec.droppedAttrs += vrec.droppedAttrs
+				logf("docker volume %s: %d files", vol, nFiles)
+				continue
+			}
 			vfiles, vskipped, verr := collectVolumeFn(vol, vrec)
 			if errors.Is(verr, errVolumeNotReadable) {
 				streamed = append(streamed, vol)
@@ -258,16 +273,13 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 			if verr != nil {
 				return verr
 			}
+			if vrec.conflict != nil {
+				return vrec.conflict
+			}
 			result.Skipped += vskipped
 			rec.unreadAttrs += vrec.unreadAttrs
 			rec.droppedAttrs += vrec.droppedAttrs
 			for _, ve := range vrec.entries {
-				if ve.Kind == kindDir && seenDirs[ve.Path] {
-					continue
-				}
-				if ve.Kind == kindDir {
-					seenDirs[ve.Path] = true
-				}
 				if err := spillMeta(ve); err != nil {
 					return err
 				}
@@ -281,13 +293,20 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 		}
 
 		for _, vol := range streamed {
-			vrec := &metaRecorder{}
-			seenVolFiles := map[string]bool{}
+			vrec := &metaRecorder{onEntry: spillMeta}
+			seenVolFiles, serr := newDiskPathSet(spill.dir)
+			if serr != nil {
+				return serr
+			}
 			n, vskipped, verr := streamVolumeWithLinkReaderFn(vol, vrec, func(rel string, r io.Reader, linkTo string, openLink func(string) (io.ReadCloser, error)) error {
 				srcReader := r
 				var closer io.Closer
 				if linkTo != "" {
-					if linkTo == rel || !seenVolFiles[linkTo] {
+					seen, cerr := seenVolFiles.Contains(linkTo)
+					if cerr != nil {
+						return cerr
+					}
+					if linkTo == rel || !seen {
 						return fmt.Errorf("back up %s: it is a hard link to %s, which was not in the stream before it", rel, linkTo)
 					}
 					rc, lerr := openLink(linkTo)
@@ -308,7 +327,9 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 					return fmt.Errorf("back up %s: %w", rel, serr)
 				}
 				if linkTo == "" {
-					seenVolFiles[rel] = true
+					if aerr := seenVolFiles.Add(rel); aerr != nil {
+						return aerr
+					}
 				}
 				if err := spill.AddFile(sf.Path, sf.Size, sum); err != nil {
 					return err
@@ -317,25 +338,24 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 				result.Files++
 				return nil
 			})
+			_ = seenVolFiles.Close()
 			if verr != nil {
 				return verr
 			}
 			if vrec.conflict != nil {
 				return vrec.conflict
 			}
-			vrec.settleHardLinks()
-			for _, ve := range vrec.entries {
-				if ve.Kind == kindDir && seenDirs[ve.Path] {
-					continue
-				}
-				if ve.Kind == kindDir {
-					seenDirs[ve.Path] = true
-				}
-				if err := spillMeta(ve); err != nil {
-					return err
+			if len(vrec.entries) > 0 {
+				vrec.settleHardLinks()
+				for _, ve := range vrec.entries {
+					if err := spillMeta(ve); err != nil {
+						return err
+					}
 				}
 			}
 			result.Skipped += vskipped
+			rec.unreadAttrs += vrec.unreadAttrs
+			rec.droppedAttrs += vrec.droppedAttrs
 			rec.noAttrs = append(rec.noAttrs, "volume/"+vol)
 			logf("docker volume %s: %d files, read through Docker (Docker does not pass on extended attributes or access lists, so they are not kept for this volume; run the agent as root so it can read the volume directly)", vol, n)
 		}
@@ -368,28 +388,14 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 		return nil, fmt.Errorf("nothing was backed up: every item found was skipped")
 	}
 
-	// Settle hard-linked files (only nlink > 1 files were deferred) and spill them.
-	if len(hardLinkPending) > 0 {
-		rec.entries = hardLinkPending
-		if rec.seen == nil {
-			rec.seen = make(map[string]string, len(hardLinkPending))
-		}
-		for _, e := range hardLinkPending {
-			rec.seen[e.Path] = e.Kind
-		}
-		rec.settleHardLinks()
-		for _, e := range rec.entries {
-			if err := spillMeta(e); err != nil {
-				return nil, err
-			}
-		}
-		rec.entries = nil
-		rec.seen = nil
-		hardLinkPending = nil
+	// Settle spilled hard-linked files in O(1) RAM and spill them into meta.tmp.
+	if err := spill.SettleHardLinks(spillMeta); err != nil {
+		return nil, err
 	}
 
-	// Verify no duplicate paths or path conflicts across all spilled items.
-	if err := validateSortedTree(spill.pathCheck); err != nil {
+	// Verify no duplicate files/links or path conflicts and deduplicate shared
+	// directory records across multiple sources in O(1) RAM.
+	if err := spill.ValidateAndDedupeDirs(rec); err != nil {
 		return nil, err
 	}
 
@@ -455,10 +461,10 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 	return result, nil
 }
 
-func feedOpenFileSealedStream(fh *os.File, rel string, rec *metaRecorder, dst io.Writer, buf []byte) (sealedFile, [32]byte, metaEntry, bool, error) {
+func feedOpenFileSealedStream(fh *os.File, rel string, rec *metaRecorder, dst io.Writer, buf []byte) (sealedFile, [32]byte, metaEntry, fileID, bool, error) {
 	fi, err := fh.Stat()
 	if err != nil {
-		return sealedFile{}, [32]byte{}, metaEntry{}, false, err
+		return sealedFile{}, [32]byte{}, metaEntry{}, fileID{}, false, err
 	}
 	e := infoEntry(rel, kindFile, fi)
 	var dropped int
@@ -473,14 +479,10 @@ func feedOpenFileSealedStream(fh *os.File, rel string, rec *metaRecorder, dst io
 	}
 	sf, sum, err := feedReaderWithSum(fh, rel, dst, buf)
 	if err != nil {
-		return sealedFile{}, [32]byte{}, metaEntry{}, false, err
+		return sealedFile{}, [32]byte{}, metaEntry{}, fileID{}, false, err
 	}
-	isMultiLink := false
-	if fid, links, ok := fileIdentity(fh); ok && links > 1 {
-		rec.noteHardLinkSum(rel, fid, links, sum)
-		isMultiLink = true
-	}
-	return sf, sum, e, isMultiLink, nil
+	fid, links, ok := fileIdentity(fh)
+	return sf, sum, e, fid, ok && links > 1, nil
 }
 
 func feedReaderWithSum(r io.Reader, rel string, dst io.Writer, buf []byte) (sealedFile, [32]byte, error) {

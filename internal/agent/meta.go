@@ -189,6 +189,9 @@ type metaRecorder struct {
 	// soon as the entry cap is passed.
 	maxEntries int
 	limitErr   error
+	// onEntry, when non-nil, streams cleaned entries straight to a caller sink
+	// instead of buffering entries and seen in RAM.
+	onEntry func(metaEntry) error
 }
 
 // add records an entry once: two sources with the same folder name share it.
@@ -200,22 +203,24 @@ func (r *metaRecorder) add(e metaEntry) {
 	if r == nil {
 		return
 	}
-	if r.seen == nil {
-		r.seen = map[string]string{}
-	}
-	if k, ok := r.seen[e.Path]; ok {
-		if (k != kindDir || e.Kind != kindDir) && r.conflict == nil {
-			r.conflict = fmt.Errorf("two sources both hold %s (as a %s and a %s); back them up in separate runs, each with its own -id", e.Path, kindName(k), kindName(e.Kind))
+	if r.onEntry == nil {
+		if r.seen == nil {
+			r.seen = map[string]string{}
 		}
-		return
-	}
-	if r.maxEntries > 0 && len(r.entries) >= r.maxEntries {
-		if r.limitErr == nil {
-			r.limitErr = usageErr("source has more than %d entries; split this into several backups with their own -id", r.maxEntries)
+		if k, ok := r.seen[e.Path]; ok {
+			if (k != kindDir || e.Kind != kindDir) && r.conflict == nil {
+				r.conflict = fmt.Errorf("two sources both hold %s (as a %s and a %s); back them up in separate runs, each with its own -id", e.Path, kindName(k), kindName(e.Kind))
+			}
+			return
 		}
-		return
+		if r.maxEntries > 0 && len(r.entries) >= r.maxEntries {
+			if r.limitErr == nil {
+				r.limitErr = usageErr("source has more than %d entries; split this into several backups with their own -id", r.maxEntries)
+			}
+			return
+		}
+		r.seen[e.Path] = e.Kind
 	}
-	r.seen[e.Path] = e.Kind
 	e.filterWinFields()
 	if e.ACL != nil && (len(*e.ACL) > maxMacACL || strings.ContainsRune(*e.ACL, 0) || !utf8.ValidString(*e.ACL)) {
 		e.ACL = nil
@@ -247,6 +252,12 @@ func (r *metaRecorder) add(e metaEntry) {
 		r.links++
 	case kindDir:
 		r.dirs++
+	}
+	if r.onEntry != nil {
+		if err := r.onEntry(e); err != nil && r.conflict == nil {
+			r.conflict = err
+		}
+		return
 	}
 	r.entries = append(r.entries, e)
 }

@@ -103,6 +103,7 @@ func decodeManifestEnvelopeStream(r io.Reader, path string, onFile func(chunkfmt
 		success    bool
 		errMsg     string
 		hasData    bool
+		dataNull   bool
 		manifest   chunkfmt.Manifest
 	)
 
@@ -129,9 +130,12 @@ func decodeManifestEnvelopeStream(r io.Reader, path string, onFile func(chunkfmt
 			}
 		case "data":
 			hasData = true
-			if err := decodeManifestObjectStream(dec, lr, path, &manifest, onFile); err != nil {
+			var isNull bool
+			isNull, err = decodeManifestObjectStream(dec, lr, path, &manifest, onFile)
+			if err != nil {
 				return nil, err
 			}
+			dataNull = isNull
 		default:
 			var discard json.RawMessage
 			if err := dec.Decode(&discard); err != nil {
@@ -143,11 +147,21 @@ func decodeManifestEnvelopeStream(r io.Reader, path string, onFile func(chunkfmt
 	if _, err := dec.Token(); err != nil { // closing '}'
 		return nil, err
 	}
+	lr.Reset()
+	if tok, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("parse %s: unexpected trailing token %v", path, tok)
+		}
+		return nil, err
+	}
 	if !hasSuccess || !success {
 		return nil, fmt.Errorf("server error on %s: %s", path, errMsg)
 	}
 	if !hasData {
 		return nil, fmt.Errorf("parse %s: missing data field", path)
+	}
+	if dataNull {
+		return nil, errors.New("manifest data is null")
 	}
 	return &manifest, nil
 }
@@ -158,95 +172,106 @@ func decodeManifestStream(r io.Reader, what string, onFile func(chunkfmt.Manifes
 	lr := newResettableLimitReader(r, maxManifestRecordBytes, what)
 	dec := json.NewDecoder(lr)
 	var m chunkfmt.Manifest
-	if err := decodeManifestObjectStream(dec, lr, what, &m, onFile); err != nil {
+	isNull, err := decodeManifestObjectStream(dec, lr, what, &m, onFile)
+	if err != nil {
+		return nil, err
+	}
+	if isNull {
+		return nil, errors.New("manifest data is null")
+	}
+	lr.Reset()
+	if tok, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("parse %s: unexpected trailing token %v", what, tok)
+		}
 		return nil, err
 	}
 	return &m, nil
 }
 
-func decodeManifestObjectStream(dec *json.Decoder, lr *resettableLimitReader, what string, m *chunkfmt.Manifest, onFile func(chunkfmt.ManifestFile) error) error {
+func decodeManifestObjectStream(dec *json.Decoder, lr *resettableLimitReader, what string, m *chunkfmt.Manifest, onFile func(chunkfmt.ManifestFile) error) (bool, error) {
 	lr.Reset()
 	tok, err := dec.Token()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if tok == nil {
-		return errors.New("manifest data is null")
+		return true, nil
 	}
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return fmt.Errorf("parse %s: expected manifest object", what)
+		return false, fmt.Errorf("parse %s: expected manifest object", what)
 	}
 
 	for dec.More() {
 		lr.Reset()
 		ktok, err := dec.Token()
 		if err != nil {
-			return err
+			return false, err
 		}
 		key, ok := ktok.(string)
 		if !ok {
-			return fmt.Errorf("parse %s: expected manifest key", what)
+			return false, fmt.Errorf("parse %s: expected manifest key", what)
 		}
 		lr.Reset()
 		switch key {
 		case "backup_type":
 			if err := dec.Decode(&m.BackupType); err != nil {
-				return err
+				return false, err
 			}
 		case "backup_id":
 			if err := dec.Decode(&m.BackupID); err != nil {
-				return err
+				return false, err
 			}
 		case "backup_time":
 			var bt time.Time
 			if err := dec.Decode(&bt); err != nil {
-				return err
+				return false, err
 			}
 			m.BackupTime = bt
 		case "files":
 			if err := decodeManifestFilesStream(dec, lr, what, onFile); err != nil {
-				return err
+				return false, err
 			}
 		case "chunk_count":
 			if err := dec.Decode(&m.ChunkCount); err != nil {
-				return err
+				return false, err
 			}
 		case "total_size":
 			if err := dec.Decode(&m.TotalSize); err != nil {
-				return err
+				return false, err
 			}
 		case "created_at":
 			var ct time.Time
 			if err := dec.Decode(&ct); err != nil {
-				return err
+				return false, err
 			}
 			m.CreatedAt = ct
 		case "signature":
 			if err := dec.Decode(&m.Signature); err != nil {
-				return err
+				return false, err
 			}
 		case "key_fingerprint":
 			if err := dec.Decode(&m.KeyFingerprint); err != nil {
-				return err
+				return false, err
 			}
 		case "encrypted":
 			if err := dec.Decode(&m.Encrypted); err != nil {
-				return err
+				return false, err
 			}
 		case "path_format":
 			if err := dec.Decode(&m.PathFormat); err != nil {
-				return err
+				return false, err
 			}
 		default:
 			var discard json.RawMessage
 			if err := dec.Decode(&discard); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
 	lr.Reset()
 	_, err = dec.Token() // closing '}'
-	return err
+	return false, err
 }
 
 func decodeManifestFilesStream(dec *json.Decoder, lr *resettableLimitReader, what string, onFile func(chunkfmt.ManifestFile) error) error {

@@ -186,14 +186,20 @@ func verifyArchivePiecesInDidxParts(c *client, ds, typ, id, ts string, didxFiles
 		if mf.CSum == "" {
 			return fmt.Errorf("refusing to restore: %s is missing its checksum in the backup's list of files", mf.Filename)
 		}
+		if mf.Size < 0 {
+			return fmt.Errorf("refusing to restore: %s declares negative size %d", mf.Filename, mf.Size)
+		}
+		capBytes := mf.Size
+		if mf.Filename != chunkfmt.SealIndexFile {
+			if mf.Size > maxSealedDidxPartDownload {
+				return fmt.Errorf("%w: %s declares %d bytes, limit is %d", errResponseTooLarge, mf.Filename, mf.Size, maxSealedDidxPartDownload)
+			}
+		}
 		rc, err := c.GetFileStream(ds, typ, id, ts, mf.Filename)
 		if err != nil {
 			return fmt.Errorf("download %s: %w", mf.Filename, err)
 		}
-		var reader io.Reader = rc
-		if mf.Filename != chunkfmt.SealIndexFile {
-			reader = &capReader{r: rc, left: maxSealedDidxPartDownload}
-		}
+		reader := newResettableLimitReader(rc, capBytes, mf.Filename)
 		nBytes, sumHex, serr := streamDynamicIndexDigests(reader, func(dig [32]byte) error {
 			return didxSorter.Add(dig, 0)
 		})
@@ -295,6 +301,13 @@ func listSealedStream(c *client, cfg Config, typ, id, ts string, manifest *chunk
 	}
 	defer listSorter.Close()
 
+	hardEdges, err := newStrPairSorter(tempDir)
+	if err != nil {
+		return err
+	}
+	defer hardEdges.Close()
+	var hardEdgeCount int64
+
 	rc, err := layout.openStream(c, cfg.Datastore, typ, id, ts)
 	if err != nil {
 		return err
@@ -319,7 +332,22 @@ func listSealedStream(c *client, cfg Config, typ, id, ts string, manifest *chunk
 				}
 				return treeSorter.Add(e.Path, pathKindLink)
 			default:
-				return treeSorter.Add(e.Path, pathKindMetaFile)
+				if err := treeSorter.Add(e.Path, pathKindMetaFile); err != nil {
+					return err
+				}
+				if e.Hard != "" {
+					if err := treeSorter.Add(e.Path, pathKindHardFollower); err != nil {
+						return err
+					}
+					if err := treeSorter.Add(e.Hard, pathKindHardTarget); err != nil {
+						return err
+					}
+					if err := hardEdges.Add(e.Path, e.Hard, 0); err != nil {
+						return err
+					}
+					hardEdgeCount++
+				}
+				return nil
 			}
 		},
 	})
@@ -333,8 +361,17 @@ func listSealedStream(c *client, cfg Config, typ, id, ts string, manifest *chunk
 	if err := verifyArchivePiecesInDidxParts(c, cfg.Datastore, typ, id, ts, layout.orderedDidxFiles(), pieceSorter, tempDir); err != nil {
 		return err
 	}
-	if err := validateSortedTree(treeSorter); err != nil {
+	tv, err := validateSortedTreeDetailed(treeSorter, nil)
+	if err != nil {
 		return fmt.Errorf("refusing to list: %w", err)
+	}
+	if resolvedPath, err := resolveHardLinksExternal(tempDir, hardEdges, hardEdgeCount, tv.hasMultiHopHardLinks); err != nil {
+		return fmt.Errorf("refusing to list: %w", err)
+	} else if resolvedPath != "" {
+		_ = os.Remove(resolvedPath)
+	}
+	if emit == nil {
+		return nil
 	}
 	return listSorter.Merge(func(p string, _ byte, sz uint64) error {
 		return emit(SealedFileEntry{Path: p, Size: int64(sz)})
@@ -413,11 +450,19 @@ func restoreSealedStreamFiltered(c *client, cfg Config, typ, id, ts string, layo
 	}
 	defer treeSorter.Close()
 
+	hardEdges, err := newStrPairSorter(tempDir)
+	if err != nil {
+		return nil, err
+	}
+	defer hardEdges.Close()
+	var hardEdgeCount int64
+
 	var (
-		matchedFiles []matchedStreamFile
-		keptFiles    = map[string]bool{}
-		meta         = map[string]metaEntry{}
-		keepLinks    = runtime.GOOS != "windows"
+		matchedFiles     []matchedStreamFile
+		keptFiles        = map[string]bool{}
+		meta             = map[string]metaEntry{}
+		keepLinks        = runtime.GOOS != "windows"
+		keptSkippedLinks []string
 	)
 
 	rc, err := layout.openStream(c, cfg.Datastore, typ, id, ts)
@@ -471,9 +516,27 @@ func restoreSealedStreamFiltered(c *client, cfg Config, typ, id, ts string, layo
 				if err := treeSorter.Add(e.Path, pathKindMetaFile); err != nil {
 					return err
 				}
+				if e.Hard != "" {
+					if err := treeSorter.Add(e.Path, pathKindHardFollower); err != nil {
+						return err
+					}
+					if err := treeSorter.Add(e.Hard, pathKindHardTarget); err != nil {
+						return err
+					}
+					if err := hardEdges.Add(e.Path, e.Hard, 0); err != nil {
+						return err
+					}
+					hardEdgeCount++
+				}
 				if keptFiles[e.Path] {
 					meta[e.Path] = e
 				}
+			}
+			return nil
+		},
+		OnSkippedLink: func(p string) error {
+			if matchesAny(p) {
+				keptSkippedLinks = append(keptSkippedLinks, p)
 			}
 			return nil
 		},
@@ -491,24 +554,45 @@ func restoreSealedStreamFiltered(c *client, cfg Config, typ, id, ts string, layo
 	if err := verifyArchivePiecesInDidxParts(c, cfg.Datastore, typ, id, ts, layout.orderedDidxFiles(), pieceSorter, tempDir); err != nil {
 		return nil, err
 	}
-	if err := validateSortedTree(treeSorter); err != nil {
+	tv, err := validateSortedTreeDetailed(treeSorter, nil)
+	if err != nil {
 		return nil, fmt.Errorf("refusing to restore: %w", err)
+	}
+	resolvedPath, err := resolveHardLinksExternal(tempDir, hardEdges, hardEdgeCount, tv.hasMultiHopHardLinks)
+	if err != nil {
+		return nil, fmt.Errorf("refusing to restore: %w", err)
+	}
+	resolvedLeader := map[string]string{}
+	if resolvedPath != "" {
+		defer os.Remove(resolvedPath)
+		rf, oerr := os.Open(resolvedPath)
+		if oerr != nil {
+			return nil, oerr
+		}
+		rbr := bufio.NewReaderSize(rf, 64<<10)
+		var rScratch []byte
+		for {
+			rec, ok, rerr := readStrPairRec(rbr, &rScratch)
+			if rerr != nil {
+				_ = rf.Close()
+				return nil, rerr
+			}
+			if !ok {
+				break
+			}
+			if keptFiles[rec.k1] {
+				resolvedLeader[rec.k1] = rec.k2
+			}
+		}
+		_ = rf.Close()
 	}
 
 	hdr := summary.Header.MetaHeader
 	if hdr.OS == "" && summary.Header.GOOS != "" {
 		hdr.OS = summary.Header.GOOS
 	}
-	if len(hdr.SkippedLinkPaths) > 0 {
-		var keptLinks []string
-		for _, p := range hdr.SkippedLinkPaths {
-			if matchesAny(p) {
-				keptLinks = append(keptLinks, p)
-			}
-		}
-		hdr.SkippedLinkPaths = keptLinks
-		hdr.SkippedLinks = len(keptLinks)
-	}
+	hdr.SkippedLinkPaths = keptSkippedLinks
+	hdr.SkippedLinks = len(keptSkippedLinks)
 	if len(hdr.NoAttrs) > 0 {
 		var keptNoAttrs []string
 		for _, na := range hdr.NoAttrs {
@@ -528,15 +612,23 @@ func restoreSealedStreamFiltered(c *client, cfg Config, typ, id, ts string, layo
 		}
 	}
 
-	// Re-root hard-link groups whose original leader was filtered out.
+	// Re-root hard-link groups whose original root leader (or intermediate link)
+	// was filtered out, matching format-3 filterSealedRestore.
 	newLeaderForOrig := map[string]string{}
 	for _, f := range matchedFiles {
-		e, ok := meta[f.Path]
-		if !ok || e.Hard == "" {
+		origLead := resolvedLeader[f.Path]
+		if origLead == "" {
 			continue
 		}
-		origLead := e.Hard
+		e, ok := meta[f.Path]
+		if !ok {
+			continue
+		}
 		if keptFiles[origLead] {
+			if e.Hard != origLead {
+				e.Hard = origLead
+				meta[f.Path] = e
+			}
 			continue
 		}
 		if promoted, exists := newLeaderForOrig[origLead]; exists {

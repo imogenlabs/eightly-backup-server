@@ -264,10 +264,12 @@ func mergePieceRuns(paths []string, emit func(digest [32]byte, val uint64) error
 // ---------------------------------------------------------------------------
 
 const (
-	pathKindFile     byte = 1 // regular file from archive file list
-	pathKindDir      byte = 2 // directory from metadata
-	pathKindLink     byte = 3 // symlink from metadata
-	pathKindMetaFile byte = 4 // file metadata entry (allowed alongside pathKindFile)
+	pathKindFile         byte = 1 // regular file from archive file list
+	pathKindDir          byte = 2 // directory from metadata
+	pathKindLink         byte = 3 // symlink from metadata
+	pathKindMetaFile     byte = 4 // file metadata entry (allowed alongside pathKindFile)
+	pathKindHardFollower byte = 5 // auxiliary marker: path is a hard-link follower (e.Hard != "")
+	pathKindHardTarget   byte = 6 // auxiliary marker: path is referenced as e.Hard target
 )
 
 type pathRec struct {
@@ -277,11 +279,12 @@ type pathRec struct {
 }
 
 type pathKindSorter struct {
-	dir      string
-	buf      []pathRec
-	bufBytes int
-	runs     []string
-	byDepth  bool // if true, sort by (slash-depth, path, kind)
+	dir         string
+	buf         []pathRec
+	bufBytes    int
+	runs        []string
+	byDepth     bool // if true, sort by (slash-depth asc, path, kind)
+	byDepthDesc bool // if true, sort by (slash-depth desc, path, kind)
 }
 
 func newPathKindSorter(tempDir string) (*pathKindSorter, error) {
@@ -301,17 +304,34 @@ func newDepthPathSorter(tempDir string) (*pathKindSorter, error) {
 	return s, nil
 }
 
+func newDepthDescPathSorter(tempDir string) (*pathKindSorter, error) {
+	s, err := newPathKindSorter(tempDir)
+	if err != nil {
+		return nil, err
+	}
+	s.byDepthDesc = true
+	return s, nil
+}
+
 func (s *pathKindSorter) less(a, b pathRec) bool {
 	if s.byDepth {
 		da, db := strings.Count(a.path, "/"), strings.Count(b.path, "/")
 		if da != db {
 			return da < db
 		}
+	} else if s.byDepthDesc {
+		da, db := strings.Count(a.path, "/"), strings.Count(b.path, "/")
+		if da != db {
+			return da > db
+		}
 	}
 	if a.path != b.path {
 		return a.path < b.path
 	}
-	return a.kind < b.kind
+	if a.kind != b.kind {
+		return a.kind < b.kind
+	}
+	return a.val < b.val
 }
 
 func (s *pathKindSorter) Add(p string, kind byte) error {
@@ -542,46 +562,94 @@ func pathKindLabel(k byte) string {
 	}
 }
 
+type treeValidationResult struct {
+	metaProblemCount     int64
+	hasMultiHopHardLinks bool
+}
+
 // validateSortedTree checks in one streaming pass over s (sorted by path) that:
 //   - no file path appears twice
 //   - no metadata path appears twice
 //   - no path is both a file and a dir/link (or dir and link)
 //   - no file or symbolic link acts as an ancestor directory of another item
+//   - every hard-link follower has file contents and every hard-link target is a file with metadata
 func validateSortedTree(s *pathKindSorter) error {
+	_, err := validateSortedTreeDetailed(s, nil)
+	return err
+}
+
+func validateSortedTreeDetailed(s *pathKindSorter, onFileMeta func(fileIdx, metaOff uint64) error) (treeValidationResult, error) {
 	type nonDirPrefix struct {
 		path string
 		kind byte
 	}
 	var (
-		prevPath     string
-		havePrev     bool
-		prevHasFile  bool
-		prevHasMeta  bool
-		prevMetaKind byte
-		nonDirs      []nonDirPrefix
+		res             treeValidationResult
+		prevPath        string
+		havePrev        bool
+		prevHasFile     bool
+		prevFileIdx     uint64
+		prevHasMeta     bool
+		prevMetaKind    byte
+		prevMetaOff     uint64
+		prevHasFollower bool
+		prevHasTarget   bool
+		nonDirs         []nonDirPrefix
 	)
-	return s.Merge(func(p string, kind byte, _ uint64) error {
-		// Pop any non-directory prefix that is no longer an ancestor of p.
-		for len(nonDirs) > 0 {
-			top := nonDirs[len(nonDirs)-1]
-			if strings.HasPrefix(p, top.path+"/") {
-				return fmt.Errorf("%q is a %s in the backup but holds %q", top.path, pathKindLabel(top.kind), p)
+	flushGroup := func() error {
+		if !havePrev {
+			return nil
+		}
+		hasMetaFile := prevHasMeta && prevMetaKind == pathKindMetaFile
+		if prevHasFile && !hasMetaFile {
+			res.metaProblemCount++
+		}
+		if hasMetaFile && !prevHasFile {
+			res.metaProblemCount++
+		}
+		if prevHasFile && hasMetaFile && onFileMeta != nil {
+			if err := onFileMeta(prevFileIdx, prevMetaOff); err != nil {
+				return err
 			}
-			if p == top.path {
-				break
-			}
-			// Because '/' (0x2f) is less than most filename bytes, only pop once p
-			// is lexicographically past top.path+"/" (i.e. doesn't share prefix top.path).
-			if !strings.HasPrefix(p, top.path) {
-				nonDirs = nonDirs[:len(nonDirs)-1]
-			} else {
-				// p starts with top.path but next char is not '/' (e.g. "a" vs "a-b"):
-				// wait to see if a later entry has "a/..."; '/' is 0x2f, '-' is 0x2d < '/'.
-				// If next byte > '/', no future entry can start with top.path + "/".
-				if len(p) > len(top.path) && p[len(top.path)] > '/' {
+		}
+		if prevHasFollower && !prevHasFile {
+			return fmt.Errorf("%q is a hard link but has no contents in the backup", prevPath)
+		}
+		if prevHasTarget && !(prevHasFile && hasMetaFile) {
+			return fmt.Errorf("hard link target %q is not a file in the backup", prevPath)
+		}
+		if prevHasFollower && prevHasTarget {
+			res.hasMultiHopHardLinks = true
+		}
+		return nil
+	}
+
+	err := s.Merge(func(p string, kind byte, val uint64) error {
+		isAux := kind == pathKindHardFollower || kind == pathKindHardTarget
+
+		if !isAux {
+			// Pop any non-directory prefix that is no longer an ancestor of p.
+			for len(nonDirs) > 0 {
+				top := nonDirs[len(nonDirs)-1]
+				if strings.HasPrefix(p, top.path+"/") {
+					return fmt.Errorf("%q is a %s in the backup but holds %q", top.path, pathKindLabel(top.kind), p)
+				}
+				if p == top.path {
+					break
+				}
+				// Because '/' (0x2f) is less than most filename bytes, only pop once p
+				// is lexicographically past top.path+"/" (i.e. doesn't share prefix top.path).
+				if !strings.HasPrefix(p, top.path) {
 					nonDirs = nonDirs[:len(nonDirs)-1]
 				} else {
-					break
+					// p starts with top.path but next char is not '/' (e.g. "a" vs "a-b"):
+					// wait to see if a later entry has "a/..."; '/' is 0x2f, '-' is 0x2d < '/'.
+					// If next byte > '/', no future entry can start with top.path + "/".
+					if len(p) > len(top.path) && p[len(top.path)] > '/' {
+						nonDirs = nonDirs[:len(nonDirs)-1]
+					} else {
+						break
+					}
 				}
 			}
 		}
@@ -596,12 +664,15 @@ func validateSortedTree(s *pathKindSorter) error {
 					return fmt.Errorf("%q is in the backup as both a %s and a file", p, pathKindLabel(prevMetaKind))
 				}
 				prevHasFile = true
+				prevFileIdx = val
+				nonDirs = append(nonDirs, nonDirPrefix{path: p, kind: pathKindFile})
 			case pathKindMetaFile:
 				if prevHasMeta {
 					return fmt.Errorf("metadata: %q is listed twice", p)
 				}
 				prevHasMeta = true
 				prevMetaKind = kind
+				prevMetaOff = val
 			case pathKindDir, pathKindLink:
 				if prevHasMeta {
 					if prevMetaKind == kind {
@@ -614,27 +685,59 @@ func validateSortedTree(s *pathKindSorter) error {
 				}
 				prevHasMeta = true
 				prevMetaKind = kind
+				prevMetaOff = val
+				if kind == pathKindLink {
+					nonDirs = append(nonDirs, nonDirPrefix{path: p, kind: pathKindLink})
+				}
+			case pathKindHardFollower:
+				prevHasFollower = true
+			case pathKindHardTarget:
+				prevHasTarget = true
 			}
 			return nil
 		}
 
-		// New path: also double-check stack against exact ancestors if any remained.
-		for _, anc := range nonDirs {
-			if strings.HasPrefix(p, anc.path+"/") {
-				return fmt.Errorf("%q is a %s in the backup but holds %q", anc.path, pathKindLabel(anc.kind), p)
+		if err := flushGroup(); err != nil {
+			return err
+		}
+
+		if !isAux {
+			// New path: also double-check stack against exact ancestors if any remained.
+			for _, anc := range nonDirs {
+				if strings.HasPrefix(p, anc.path+"/") {
+					return fmt.Errorf("%q is a %s in the backup but holds %q", anc.path, pathKindLabel(anc.kind), p)
+				}
 			}
 		}
 
 		prevPath = p
 		havePrev = true
 		prevHasFile = kind == pathKindFile
-		prevHasMeta = kind != pathKindFile
-		prevMetaKind = kind
+		prevFileIdx = 0
+		if prevHasFile {
+			prevFileIdx = val
+		}
+		prevHasMeta = !isAux && kind != pathKindFile
+		prevMetaKind = 0
+		prevMetaOff = 0
+		if prevHasMeta {
+			prevMetaKind = kind
+			prevMetaOff = val
+		}
+		prevHasFollower = kind == pathKindHardFollower
+		prevHasTarget = kind == pathKindHardTarget
 		if kind == pathKindFile || kind == pathKindLink {
 			nonDirs = append(nonDirs, nonDirPrefix{path: p, kind: kind})
 		}
 		return nil
 	})
+	if err != nil {
+		return res, err
+	}
+	if err := flushGroup(); err != nil {
+		return res, err
+	}
+	return res, nil
 }
 
 // collectParentDirs adds every ancestor folder of p to sorter (used when

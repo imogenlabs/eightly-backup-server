@@ -159,7 +159,11 @@ func (r *RestoreResult) othersAreFollowers(root *os.Root, name string, fi os.Fil
 // restored from their own indexes.
 func (r *RestoreResult) inPlaceUnsafe(root *os.Root, rel, name string, entries []chunkfmt.DynamicEntry) (bool, error) {
 	_, follower := r.followerOf[rel]
-	if len(r.groups[rel]) == 0 && !follower {
+	if r.streamIsFollow {
+		follower = true
+	}
+	isLeader := len(r.groups[rel]) > 0 || (r.streamIsLeader != nil && r.streamIsLeader(rel))
+	if !isLeader && !follower {
 		return false, nil
 	}
 	// Never a blocking open: something else (a FIFO) may have taken the name
@@ -212,6 +216,25 @@ func (r *RestoreResult) removeTemp(root *os.Root, tmp string) {
 func (r *RestoreResult) publishedFile(root *os.Root, name string) (os.FileInfo, bool) {
 	cur, err := root.Lstat(name)
 	if err != nil || !cur.Mode().IsRegular() {
+		return nil, false
+	}
+	if r.streamMode {
+		if r.streamLeaders == nil {
+			return nil, false
+		}
+		rec, fi, ok, gerr := r.streamLeaders.Get(filepath.ToSlash(name))
+		if gerr != nil || !ok {
+			return nil, false
+		}
+		if fi != nil {
+			if sameItem(fi, cur) {
+				return fi, true
+			}
+			return nil, false
+		}
+		if rec.matches(root, name, cur) {
+			return cur, true
+		}
 		return nil, false
 	}
 	base := filepath.Base(name)

@@ -78,6 +78,12 @@ type RestoreResult struct {
 	// leftTemps lists temporary names that could not be removed after their
 	// file was put in place.
 	leftTemps []string
+	// streamMode switches RestoreResult tracking to bounded-memory structures
+	// for streaming format-4 restores.
+	streamMode     bool
+	streamLeaders  *diskStatMap
+	streamIsLeader func(rel string) bool
+	streamIsFollow bool
 }
 
 type publishedItem struct {
@@ -95,6 +101,15 @@ func (r *RestoreResult) note(root *os.Root, name string) {
 
 // noteInfo records fi as what this restore put at name.
 func (r *RestoreResult) noteInfo(root *os.Root, name string, fi os.FileInfo) {
+	if r.streamMode {
+		if r.streamLeaders != nil && r.streamIsLeader != nil {
+			rel := filepath.ToSlash(name)
+			if r.streamIsLeader(rel) {
+				_ = r.streamLeaders.Put(rel, root, name, fi)
+			}
+		}
+		return
+	}
 	if r.published == nil {
 		r.published = map[string]map[string][]publishedItem{}
 	}
@@ -109,6 +124,9 @@ func (r *RestoreResult) noteInfo(root *os.Root, name string, fi os.FileInfo) {
 // clashes reports whether name already holds something this restore put
 // there under another name.
 func (r *RestoreResult) clashes(root *os.Root, name string) bool {
+	if r.streamMode {
+		return false
+	}
 	fi, err := root.Lstat(name)
 	if err != nil {
 		return false

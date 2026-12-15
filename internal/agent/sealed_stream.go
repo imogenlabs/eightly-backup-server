@@ -57,10 +57,11 @@ type sealedStreamSummary struct {
 }
 
 type sealedStreamCallbacks struct {
-	OnHeader func(hdr sealedStreamHeader) error
-	OnPiece  func(idx int64, digest [32]byte, size int64, endOff int64) error
-	OnFile   func(idx int64, path string, size int64, sha256Sum [32]byte, startOff int64) error
-	OnMeta   func(e metaEntry) error
+	OnHeader      func(hdr sealedStreamHeader) error
+	OnPiece       func(idx int64, digest [32]byte, size int64, endOff int64) error
+	OnFile        func(idx int64, path string, size int64, sha256Sum [32]byte, startOff int64) error
+	OnMeta        func(e metaEntry) error
+	OnSkippedLink func(path string) error
 }
 
 // ---------------------------------------------------------------------------
@@ -231,11 +232,12 @@ func (w *sealedStreamWriter) Close() error {
 // ---------------------------------------------------------------------------
 
 type sealedStreamReader struct {
-	br *bufio.Reader
+	br   *bufio.Reader
+	goos string
 }
 
 func newSealedStreamReader(r io.Reader) *sealedStreamReader {
-	return &sealedStreamReader{br: bufio.NewReaderSize(r, 64<<10)}
+	return &sealedStreamReader{br: bufio.NewReaderSize(r, 64<<10), goos: runtime.GOOS}
 }
 
 func (r *sealedStreamReader) ReadAll(backupType, backupID, backupTime string, cb sealedStreamCallbacks) (*sealedStreamSummary, error) {
@@ -358,7 +360,7 @@ func (r *sealedStreamReader) ReadAll(backupType, backupID, backupTime string, cb
 				return nil, fmt.Errorf("read sealed stream file %d tail: %w", fileCount, err)
 			}
 			fPath := string(pBytes)
-			if !validRestorePath(fPath) {
+			if !validRestorePathForOS(fPath, r.goos) {
 				return nil, fmt.Errorf("sealed archive file %d has unsafe path %q", fileCount, fPath)
 			}
 			szU := binary.LittleEndian.Uint64(fileTail[0:8])
@@ -403,10 +405,16 @@ func (r *sealedStreamReader) ReadAll(backupType, backupID, backupTime string, cb
 			}
 			e = e.fromWire()
 			e.filterWinFields()
-			if err := checkMetaEntry(e); err != nil {
-				if e.Kind == kindLink && runtime.GOOS == "windows" && checkMetaEntryForOS(e, "linux") == nil {
+			if err := checkMetaEntryForOS(e, r.goos); err != nil {
+				if e.Kind == kindLink && r.goos == "windows" {
 					hdr.MetaHeader.SkippedLinks++
-					hdr.MetaHeader.SkippedLinkPaths = append(hdr.MetaHeader.SkippedLinkPaths, e.Path)
+					if cb.OnSkippedLink != nil {
+						if serr := cb.OnSkippedLink(e.Path); serr != nil {
+							return nil, serr
+						}
+					} else if len(hdr.MetaHeader.SkippedLinkPaths) < MaxLeftOffPaths {
+						hdr.MetaHeader.SkippedLinkPaths = append(hdr.MetaHeader.SkippedLinkPaths, e.Path)
+					}
 					metaCount++
 					continue
 				}
@@ -599,20 +607,24 @@ func (d *sealedPieceIndexDisk) Close() error {
 // ---------------------------------------------------------------------------
 
 type sealedBackupSpill struct {
-	dir        string
-	piecesFile *os.File
-	piecesBW   *bufio.Writer
-	filesFile  *os.File
-	filesBW    *bufio.Writer
-	metaFile   *os.File
-	metaBW     *bufio.Writer
-	pieceSizes *pieceDigestSorter
-	pathCheck  *pathKindSorter
-	pieceCount int64
-	fileCount  int64
-	metaCount  int64
-	pieceSum   int64
-	fileSum    int64
+	dir          string
+	piecesFile   *os.File
+	piecesBW     *bufio.Writer
+	filesFile    *os.File
+	filesBW      *bufio.Writer
+	metaFile     *os.File
+	metaBW       *bufio.Writer
+	hardMetaFile *os.File
+	hardMetaBW   *bufio.Writer
+	hardByInode  *strPairSorter
+	hardCount    int64
+	pieceSizes   *pieceDigestSorter
+	pathCheck    *pathKindSorter
+	pieceCount   int64
+	fileCount    int64
+	metaCount    int64
+	pieceSum     int64
+	fileSum      int64
 }
 
 func newSealedBackupSpill() (*sealedBackupSpill, error) {
@@ -722,7 +734,7 @@ func (s *sealedBackupSpill) AddMeta(e metaEntry) error {
 	default:
 		pk = pathKindMetaFile
 	}
-	if err := s.pathCheck.Add(e.Path, pk); err != nil {
+	if err := s.pathCheck.AddVal(e.Path, pk, uint64(s.metaCount)); err != nil {
 		return err
 	}
 	s.metaCount++
@@ -885,6 +897,12 @@ func (s *sealedBackupSpill) Close() error {
 	}
 	if s.metaFile != nil {
 		_ = s.metaFile.Close()
+	}
+	if s.hardMetaFile != nil {
+		_ = s.hardMetaFile.Close()
+	}
+	if s.hardByInode != nil {
+		_ = s.hardByInode.Close()
 	}
 	if s.pieceSizes != nil {
 		_ = s.pieceSizes.Close()

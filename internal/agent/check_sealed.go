@@ -17,8 +17,6 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
-const maxManifestDownloadBytes = 16 << 20 // 16 MiB cap on raw index.json
-
 // checkSealed runs ebs-agent check on an already-opened format-3 (sealed)
 // backup: restores into a scratch folder, verifies every restored file's
 // SHA-256 and metadata types, removes scratch (unless opts.Keep), and posts a
@@ -237,11 +235,6 @@ func fetchSealedManifestSHA256(c *client, ds, typ, id, ts string, masterKey []by
 	})
 	if err != nil {
 		return "", fmt.Errorf("parse raw index.json: %w", err)
-	}
-	// Drain any trailing whitespace so the SHA-256 covers the exact raw bytes
-	// on disk, capping trailing bytes to prevent an unbounded flood.
-	if _, err := io.Copy(io.Discard, &capReader{r: tr, left: maxManifestRecordBytes}); err != nil {
-		return "", fmt.Errorf("read raw index.json trailing bytes: %w", err)
 	}
 	m.Files = files
 	if !chunkfmt.IsSealedPathFormat(m.PathFormat) {

@@ -116,6 +116,13 @@ func winRestoreNotes(meta map[string]metaEntry, pol metaPolicy, logf func(string
 			folders++
 		}
 	}
+	winRestoreNotesCounts(files, folders, pol, logf)
+}
+
+func winRestoreNotesCounts(files, folders int, pol metaPolicy, logf func(string, ...interface{})) {
+	if runtime.GOOS != "windows" || pol.winSD {
+		return
+	}
 	if files > 0 {
 		logf("owners and access lists are not restored for %d file(s): %s", files, pol.winWhy)
 	}

@@ -142,6 +142,10 @@ func (w *metaStreamWriter) Close() error {
 // Each single JSON line is still capped at maxMetaLine (8 MiB) and the zstd
 // decoder is capped at 64 MiB.
 func decodeMetaStream(r io.Reader, onEntry func(metaEntry) error) (metaHeader, error) {
+	return decodeMetaStreamForOS(r, runtime.GOOS, onEntry)
+}
+
+func decodeMetaStreamForOS(r io.Reader, goos string, onEntry func(metaEntry) error) (metaHeader, error) {
 	var h metaHeader
 	zr, err := zstd.NewReader(r,
 		zstd.WithDecoderMaxMemory(64<<20),
@@ -177,8 +181,8 @@ func decodeMetaStream(r io.Reader, onEntry func(metaEntry) error) (metaHeader, e
 		}
 		e = e.fromWire()
 		e.filterWinFields()
-		if err := checkMetaEntry(e); err != nil {
-			if e.Kind == kindLink && runtime.GOOS == "windows" && checkMetaEntryForOS(e, "linux") == nil {
+		if err := checkMetaEntryForOS(e, goos); err != nil {
+			if e.Kind == kindLink && goos == "windows" {
 				h.SkippedLinks++
 				h.SkippedLinkPaths = append(h.SkippedLinkPaths, e.Path)
 				continue
