@@ -209,7 +209,7 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 		return fmt.Errorf("the copy here was not pulled from this remote (it is not the remote's signed copy); left as it is")
 	}
 
-	if manifest.PathFormat != 0 && manifest.PathFormat != chunkfmt.PathFormatEscaped && manifest.PathFormat != chunkfmt.PathFormatSealed {
+	if manifest.PathFormat != 0 && manifest.PathFormat != chunkfmt.PathFormatEscaped && !chunkfmt.IsSealedPathFormat(manifest.PathFormat) {
 		return fmt.Errorf("unsupported snapshot path format %d", manifest.PathFormat)
 	}
 
@@ -219,7 +219,7 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 		if base == "index.json" || base == "." || base == ".." || base == "" {
 			return fmt.Errorf("invalid snapshot filename %q", f.Filename)
 		}
-		if manifest.PathFormat != chunkfmt.PathFormatSealed && chunkfmt.IsSealedLayoutName(base) {
+		if !chunkfmt.IsSealedPathFormat(manifest.PathFormat) && chunkfmt.IsSealedLayoutName(base) {
 			return fmt.Errorf("unsealed snapshot contains sealed filename %q", f.Filename)
 		}
 		data, err := puller.GetFile(remoteDatastore, typ, id, ts, f.Filename)
@@ -241,8 +241,8 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 		}
 	}
 
-	if manifest.PathFormat == chunkfmt.PathFormatSealed {
-		if err := session.ValidateSealedDir(tmpDir); err != nil {
+	if chunkfmt.IsSealedPathFormat(manifest.PathFormat) {
+		if err := session.ValidateSealedDirForFormat(tmpDir, manifest.PathFormat); err != nil {
 			return fmt.Errorf("invalid sealed snapshot layout: %w", err)
 		}
 	}

@@ -264,7 +264,7 @@ func prepareCheck(storeRoot string, rec *CheckRecord) error {
 			return fmt.Errorf("%w: backup manifest cannot be parsed", ErrInvalidCheck)
 		}
 	}
-	if m.PathFormat == chunkfmt.PathFormatSealed && len(rec.FailedPaths) > 0 {
+	if chunkfmt.IsSealedPathFormat(m.PathFormat) && len(rec.FailedPaths) > 0 {
 		return fmt.Errorf("%w: failed_paths not allowed on sealed backups", ErrInvalidCheck)
 	}
 

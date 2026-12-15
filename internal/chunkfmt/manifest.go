@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -165,15 +166,23 @@ func BuildManifest(snapDir string, backupType, backupID string, backupTime time.
 		if err != nil {
 			return nil, err
 		}
-		data, err := os.ReadFile(filepath.Join(snapDir, e.Name()))
+		f, err := os.Open(filepath.Join(snapDir, e.Name()))
 		if err != nil {
 			return nil, err
 		}
-		h := sha256.Sum256(data)
+		h := sha256.New()
+		_, copyErr := io.Copy(h, f)
+		closeErr := f.Close()
+		if copyErr != nil {
+			return nil, copyErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
 		m.Files = append(m.Files, ManifestFile{
 			Filename: e.Name(),
 			Size:     info.Size(),
-			CSum:     hex.EncodeToString(h[:]),
+			CSum:     hex.EncodeToString(h.Sum(nil)),
 		})
 		m.TotalSize += info.Size()
 	}

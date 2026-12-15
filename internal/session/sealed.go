@@ -12,12 +12,17 @@ import (
 
 // Sealed backup constants re-exported from internal/chunkfmt.
 const (
-	PathFormatSealed      = chunkfmt.PathFormatSealed
-	SealedHeaderFile      = chunkfmt.SealHeaderFile
-	SealedIndexFile       = chunkfmt.SealIndexFile
-	MaxSealedHeaderBytes  = 64 * 1024
-	MaxSealedArchiveParts = 1000
+	PathFormatSealed       = chunkfmt.PathFormatSealed
+	PathFormatSealedStream = chunkfmt.PathFormatSealedStream
+	SealedHeaderFile       = chunkfmt.SealHeaderFile
+	SealedIndexFile        = chunkfmt.SealIndexFile
+	MaxSealedHeaderBytes   = 64 * 1024
 )
+
+// IsSealedPathFormat reports whether pf is a client-side sealed format (3 or 4).
+func IsSealedPathFormat(pf int) bool {
+	return chunkfmt.IsSealedPathFormat(pf)
+}
 
 // ErrIncompleteSealed is returned by Finish when a sealed session is missing
 // its header, piece list, or contiguous archive parts 0001..N, or when
@@ -26,13 +31,13 @@ const (
 var ErrIncompleteSealed = errors.New("sealed backup is incomplete")
 
 // ParseSealedArchivePart parses a sealed archive part filename of the form
-// "seal-archive-NNNN.blob" where NNNN is four ASCII digits from 0001 to 1000.
+// "seal-archive-NNNN.blob" (0001..9999, 10000+).
 func ParseSealedArchivePart(name string) (int, bool) {
 	return chunkfmt.SealArchivePartIndex(name)
 }
 
 // ValidSealedBlobName reports whether name is an allowed blob filename inside a
-// sealed backup: either seal.blob or seal-archive-NNNN.blob (0001..1000).
+// sealed backup: either seal.blob or seal-archive-NNNN.blob.
 func ValidSealedBlobName(name string) bool {
 	if name == SealedHeaderFile {
 		return true
@@ -41,26 +46,50 @@ func ValidSealedBlobName(name string) bool {
 	return ok
 }
 
-// ValidSealedIndexName reports whether name is the single allowed index
-// filename inside a sealed backup (seal\pieces.didx).
+// ValidSealedIndexName reports whether name is an allowed index filename inside
+// a sealed backup (format-3 seal\pieces.didx or format-4 seal\pieces-NNNN.didx).
 func ValidSealedIndexName(name string) bool {
-	return name == SealedIndexFile
+	return chunkfmt.IsSealedIndexName(name)
+}
+
+// ValidSealedIndexNameForFormat reports whether name is allowed for a specific
+// sealed snapshot path format.
+func ValidSealedIndexNameForFormat(name string, pathFormat int) bool {
+	switch pathFormat {
+	case PathFormatSealed:
+		return name == SealedIndexFile
+	case PathFormatSealedStream:
+		_, ok := chunkfmt.SealIndexPartIndex(name)
+		return ok
+	default:
+		return false
+	}
 }
 
 // ValidateSealedDir verifies that a sealed snapshot directory contains a valid
-// seal.blob (at most 64 KiB, parsed by chunkfmt.ParseSealHeader),
-// seal\pieces.didx, contiguous archive parts seal-archive-0001.blob..NNNN.blob
-// matching the header's archive_parts, and no other files.
+// seal.blob (at most 64 KiB, parsed by chunkfmt.ParseSealHeader), either
+// format-3 seal\pieces.didx or contiguous format-4 seal\pieces-0001..M.didx,
+// contiguous archive parts seal-archive-0001.blob..NNNN.blob matching the
+// header's archive_parts, and no other files.
 func ValidateSealedDir(snapDir string) error {
+	return ValidateSealedDirForFormat(snapDir, 0)
+}
+
+// ValidateSealedDirForFormat verifies a sealed snapshot directory for the given
+// pathFormat (PathFormatSealed, PathFormatSealedStream, or 0 to accept either
+// layout without mixing them).
+func ValidateSealedDirForFormat(snapDir string, pathFormat int) error {
 	entries, err := os.ReadDir(snapDir)
 	if err != nil {
 		return fmt.Errorf("read snapshot directory: %w", err)
 	}
 	var (
-		hasHeader bool
-		hasIndex  bool
-		maxPart   int
-		parts     = map[int]bool{}
+		hasHeader    bool
+		hasLegacyIdx bool
+		maxPart      int
+		parts        = map[int]bool{}
+		maxIdxPart   int
+		idxParts     = map[int]bool{}
 	)
 	for _, e := range entries {
 		if e.IsDir() {
@@ -84,25 +113,68 @@ func ValidateSealedDir(snapDir string) error {
 			}
 			hasHeader = true
 		case name == SealedIndexFile:
-			hasIndex = true
+			hasLegacyIdx = true
 		default:
-			n, ok := chunkfmt.SealArchivePartIndex(name)
-			if !ok {
-				// Never echo an unexpected filename in case a faulty client
-				// tried to place a user path inside a sealed backup.
-				return errors.New("unexpected file in sealed backup")
+			if n, ok := chunkfmt.SealArchivePartIndex(name); ok {
+				parts[n] = true
+				if n > maxPart {
+					maxPart = n
+				}
+				continue
 			}
-			parts[n] = true
-			if n > maxPart {
-				maxPart = n
+			if n, ok := chunkfmt.SealIndexPartIndex(name); ok {
+				idxParts[n] = true
+				if n > maxIdxPart {
+					maxIdxPart = n
+				}
+				continue
 			}
+			// Never echo an unexpected filename in case a faulty client
+			// tried to place a user path inside a sealed backup.
+			return errors.New("unexpected file in sealed backup")
 		}
 	}
 	if !hasHeader {
 		return fmt.Errorf("missing %s", SealedHeaderFile)
 	}
-	if !hasIndex {
-		return fmt.Errorf("missing %s", SealedIndexFile)
+	switch pathFormat {
+	case PathFormatSealed:
+		if len(idxParts) > 0 {
+			return errors.New("unexpected file in sealed backup")
+		}
+		if !hasLegacyIdx {
+			return fmt.Errorf("missing %s", SealedIndexFile)
+		}
+	case PathFormatSealedStream:
+		if hasLegacyIdx {
+			return errors.New("unexpected file in sealed backup")
+		}
+		if len(idxParts) == 0 {
+			return fmt.Errorf("missing %s", chunkfmt.SealIndexPartName(1))
+		}
+		if len(idxParts) != maxIdxPart {
+			for i := 1; i <= maxIdxPart; i++ {
+				if !idxParts[i] {
+					return fmt.Errorf("missing %s", chunkfmt.SealIndexPartName(i))
+				}
+			}
+			return errors.New("piece index parts are not contiguous from 0001")
+		}
+	default:
+		if hasLegacyIdx && len(idxParts) > 0 {
+			return errors.New("sealed backup mixes format-3 and format-4 piece lists")
+		}
+		if !hasLegacyIdx && len(idxParts) == 0 {
+			return fmt.Errorf("missing %s", SealedIndexFile)
+		}
+		if len(idxParts) > 0 && len(idxParts) != maxIdxPart {
+			for i := 1; i <= maxIdxPart; i++ {
+				if !idxParts[i] {
+					return fmt.Errorf("missing %s", chunkfmt.SealIndexPartName(i))
+				}
+			}
+			return errors.New("piece index parts are not contiguous from 0001")
+		}
 	}
 	if len(parts) == 0 {
 		return errors.New("missing seal-archive-0001.blob")
@@ -110,7 +182,7 @@ func ValidateSealedDir(snapDir string) error {
 	if len(parts) != maxPart {
 		for i := 1; i <= maxPart; i++ {
 			if !parts[i] {
-				return fmt.Errorf("missing seal-archive-%04d.blob", i)
+				return fmt.Errorf("missing %s", chunkfmt.SealArchivePartName(i))
 			}
 		}
 		return errors.New("archive parts are not contiguous from 0001")

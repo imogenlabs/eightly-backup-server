@@ -80,7 +80,7 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	if req.PathFormat != 0 && req.PathFormat != chunkfmt.PathFormatEscaped && req.PathFormat != session.PathFormatSealed {
+	if req.PathFormat != 0 && req.PathFormat != chunkfmt.PathFormatEscaped && !session.IsSealedPathFormat(req.PathFormat) {
 		writeErr(w, http.StatusBadRequest, "unsupported path_format")
 		return
 	}
@@ -93,7 +93,7 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 
 	bt, err := time.Parse(time.RFC3339, req.BackupTime)
 	if err != nil {
-		if req.PathFormat == chunkfmt.PathFormatSealed {
+		if chunkfmt.IsSealedPathFormat(req.PathFormat) {
 			writeErr(w, http.StatusBadRequest, "sealed backup requires a valid RFC 3339 backup_time")
 			return
 		}
@@ -277,7 +277,7 @@ func (h *Handler) handleUploadBlob(w http.ResponseWriter, r *http.Request, sess 
 		return
 	}
 	var maxSize int64 = 128 * 1024 * 1024
-	if sess.PathFormat == session.PathFormatSealed {
+	if session.IsSealedPathFormat(sess.PathFormat) {
 		if !session.ValidSealedBlobName(filename) {
 			writeErr(w, http.StatusBadRequest, "invalid blob filename for sealed backup")
 			return
@@ -307,8 +307,8 @@ func (h *Handler) handleUploadFile(w http.ResponseWriter, r *http.Request, sess 
 		return
 	}
 	filename := r.URL.Query().Get("filename")
-	if sess.PathFormat == session.PathFormatSealed {
-		if ext != ".didx" || !session.ValidSealedIndexName(filename) {
+	if session.IsSealedPathFormat(sess.PathFormat) {
+		if ext != ".didx" || !session.ValidSealedIndexNameForFormat(filename, sess.PathFormat) {
 			writeErr(w, http.StatusBadRequest, "invalid index filename for sealed backup")
 			return
 		}

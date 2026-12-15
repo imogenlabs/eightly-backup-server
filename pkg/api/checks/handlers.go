@@ -215,7 +215,7 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request, storeName
 		writeErr(w, http.StatusBadRequest, "invalid check report: backup manifest cannot be parsed")
 		return
 	}
-	sealed := manifest.PathFormat == chunkfmt.PathFormatSealed
+	sealed := chunkfmt.IsSealedPathFormat(manifest.PathFormat)
 
 	summary := req.Summary
 	var keyUsed string

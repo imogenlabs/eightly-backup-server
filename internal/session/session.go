@@ -500,8 +500,8 @@ func (sm *SessionManager) Finish(sessionID string) (m *chunkfmt.Manifest, err er
 		s.stopFinishing()
 		return nil, ErrUploadsBusy
 	}
-	if s.PathFormat == PathFormatSealed {
-		if verr := ValidateSealedDir(s.SnapDir); verr != nil {
+	if IsSealedPathFormat(s.PathFormat) {
+		if verr := ValidateSealedDirForFormat(s.SnapDir, s.PathFormat); verr != nil {
 			s.stopFinishing()
 			return nil, fmt.Errorf("%w: %v", ErrIncompleteSealed, verr)
 		}

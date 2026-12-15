@@ -615,7 +615,7 @@ func exactCheck(datastorePath string, c inventoryCheck, read map[string]struct{}
 			}
 			complete = false
 			text := "Backup " + displayKey(key) + " is missing its index file " + mf.Filename
-			if m.PathFormat == chunkfmt.PathFormatSealed {
+			if chunkfmt.IsSealedPathFormat(m.PathFormat) {
 				text = "Backup " + displayKey(key) + " (sealed) is missing its piece list"
 			}
 			reasons = append(reasons, PauseReason{
