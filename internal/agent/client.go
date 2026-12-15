@@ -121,6 +121,14 @@ func (c *client) do(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
+// maxJSONResponseBytes caps any JSON reply from the server. A normal backup's
+// file list has one entry per file, so it is sized like the sealed archive
+// cap (1 GiB), not like a sealed backup's small index (16 MiB).
+const maxJSONResponseBytes int64 = 1 << 30
+
+// jsonResponseCap is maxJSONResponseBytes; tests lower it.
+var jsonResponseCap = maxJSONResponseBytes
+
 func (c *client) getJSON(path string, out interface{}) error {
 	req, _ := http.NewRequest(http.MethodGet, c.baseURL+path, nil)
 	resp, err := c.do(req)
@@ -128,7 +136,7 @@ func (c *client) getJSON(path string, out interface{}) error {
 		return err
 	}
 	defer resp.Body.Close()
-	raw, err := readAllCapped(resp.Body, maxManifestDownloadBytes, path)
+	raw, err := readAllCapped(resp.Body, jsonResponseCap, path)
 	if err != nil {
 		return err
 	}
