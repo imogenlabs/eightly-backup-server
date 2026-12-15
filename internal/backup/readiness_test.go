@@ -225,7 +225,7 @@ func TestReadiness_Cases(t *testing.T) {
 				})
 			},
 			wantAnswer:        ReadinessAnswerYes,
-			wantLine:          "Yes: every machine's backups came back in a test this week (1 checked by sample)",
+			wantLine:          "Yes: every machine's backups came back in a test this week. 1 was checked by sample, not every file.",
 			wantGreen:         true,
 			wantSampleChecked: true,
 			wantSampleCount:   1,
@@ -477,7 +477,7 @@ func TestReadiness_MultipleMachinesSampleCountAndConfirmedAt(t *testing.T) {
 	if rep.Answer != ReadinessAnswerYes {
 		t.Fatalf("Answer = %q, want yes", rep.Answer)
 	}
-	wantLine := "Yes: every machine's backups came back in a test this week (3 checked by sample)"
+	wantLine := "Yes: every machine's backups came back in a test this week. 3 were checked by sample, not every file."
 	if rep.Line != wantLine {
 		t.Fatalf("Line = %q, want %q", rep.Line, wantLine)
 	}

@@ -76,7 +76,7 @@ It restores the newest backup into a scratch folder, compares everything, remove
 
 When the server's own test restore fails or leaves something out, it sends the same kind of alert as a missed backup (see Alerts). A failure reported by `ebs-agent check` shows on the Readiness tab and makes the command exit with 1, so a script that runs it can alert too.
 
-The results are kept in a small file, `.ebs-checks.json`, in the datastore's folder: the newest 10 for each backup. A result reported by an agent is that agent's word; the server checks that it names a real backup and the machine the agent belongs to, but cannot see the agent's work. A pass counts toward "ready" only when the agent proves it ran with the key: with a code made from the datastore's recovery key for unsealed backups, or a signature made with the backup's sealing key for sealed ones.
+The results are kept in a small file, `.ebs-checks.json`, in the datastore's folder: the newest 10 for each backup, plus the newest failed test restore and the newest failed storage check that no later check has cleared, so a failure is never forgotten while it still stands. A result reported by an agent is that agent's word; the server checks that it names a real backup and the machine the agent belongs to, but cannot see the agent's work. A pass counts toward "ready" only when the agent proves it ran with the key: with a code made from the datastore's recovery key for unsealed backups, or a signature made with the backup's sealing key for sealed ones.
 
 ## Immutable cloud copies
 
