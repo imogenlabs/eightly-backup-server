@@ -28,7 +28,7 @@ jobs:
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft == false
-    runs-on: [self-hosted, agy-review]
+    runs-on: [agy-review]
     timeout-minutes: 40
     steps:
       - name: Check out the pull request
