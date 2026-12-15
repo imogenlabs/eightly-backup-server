@@ -15,6 +15,7 @@ import (
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	ds "github.com/imogenlabs/eightly-backup-server/internal/datastore"
+	"github.com/imogenlabs/eightly-backup-server/internal/session"
 	"github.com/imogenlabs/eightly-backup-server/pkg/api/auth"
 )
 
@@ -242,6 +243,12 @@ func (h *Handler) handleDownloadFile(w http.ResponseWriter, r *http.Request, sna
 		logTraversalReject(r, "invalid filename")
 		writeErr(w, http.StatusBadRequest, "invalid filename")
 		return
+	}
+	if m, err := chunkfmt.ReadManifest(snapDir); err == nil && m.PathFormat == session.PathFormatSealed {
+		if !session.ValidSealedBlobName(filename) && !session.ValidSealedIndexName(filename) {
+			writeErr(w, http.StatusBadRequest, "this backup is sealed; its files are listed by the agent that made it")
+			return
+		}
 	}
 	path := filepath.Join(snapDir, filename)
 	w.Header().Set("Content-Type", "application/octet-stream")

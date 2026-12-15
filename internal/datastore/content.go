@@ -7,7 +7,10 @@ import (
 	"time"
 
 	bkp "github.com/imogenlabs/eightly-backup-server/internal/backup"
+	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
+
+const pathFormatSealed = 3
 
 type BackupGroup struct {
 	BackupType string `json:"backup_type"`
@@ -22,6 +25,9 @@ type BackupGroup struct {
 	// Overdue is set by the API when the newest finished backup is older than
 	// the stale-backup alert's threshold, so the page and the alert agree.
 	Overdue bool `json:"overdue"`
+	// Sealed is true when the newest finished backup in this group uses sealed
+	// path_format 3: the server cannot list or open its files.
+	Sealed bool `json:"sealed,omitempty"`
 }
 
 // ListContent lists the backup groups in a datastore. A group's size is the
@@ -85,7 +91,7 @@ func ListContentChecked(datastorePath string) ([]BackupGroup, error) {
 				continue
 			}
 			groupPath := filepath.Join(idPath, idEntry.Name())
-			size, count, last, rerr := scanGroupDir(groupPath)
+			size, count, last, sealed, rerr := scanGroupDir(groupPath)
 			if rerr != nil && incomplete == nil {
 				incomplete = &IncompleteListing{Path: groupPath, Err: rerr}
 			}
@@ -95,6 +101,7 @@ func ListContentChecked(datastorePath string) ([]BackupGroup, error) {
 				LastBackup: last,
 				Size:       size,
 				Count:      count,
+				Sealed:     sealed,
 			})
 		}
 	}
@@ -106,7 +113,7 @@ func ListContentChecked(datastorePath string) ([]BackupGroup, error) {
 // replace it.
 var statManifest = os.Stat
 
-func scanGroupDir(groupPath string) (size int64, count int, last time.Time, err error) {
+func scanGroupDir(groupPath string) (size int64, count int, last time.Time, sealed bool, err error) {
 	var newest string
 	var unread error
 	err = forEachFinishedSnapshotOf(groupPath, func(snapDir string) {
@@ -125,9 +132,12 @@ func scanGroupDir(groupPath string) (size int64, count int, last time.Time, err 
 	})
 	if newest != "" {
 		size = bkp.SnapshotDataSize(newest)
+		if m, merr := chunkfmt.ReadManifest(newest); merr == nil && m.PathFormat == pathFormatSealed {
+			sealed = true
+		}
 	}
 	if err == nil {
 		err = unread
 	}
-	return size, count, last, err
+	return size, count, last, sealed, err
 }
