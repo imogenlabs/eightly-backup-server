@@ -160,7 +160,7 @@ export default function ReadinessMachineRow({
 
             {isSealedStorageOnly ? (
               <p className="text-foreground">
-                {`Storage checked ${storage ? formatDate(storage.received_at) : 'never'}. Test restores for sealed backups are not available yet.`}
+                {`Storage checked ${storage ? formatDate(storage.received_at) : 'never'}. A test restore of a sealed backup runs on the machine that holds its password.`}
               </p>
             ) : recovery ? (
               <div className="space-y-1 text-muted-foreground">
