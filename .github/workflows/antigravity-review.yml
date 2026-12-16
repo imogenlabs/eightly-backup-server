@@ -89,7 +89,8 @@ jobs:
       - name: Review
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          AGY_MODEL: gemini-4-neon-high
+          # Reviews run on the plan's Claude and GPT allowance, not the Gemini one the builders use.
+          AGY_MODEL: claude-opus-5-5-high
         run: |
           set -u
           AGY="$HOME/.local/bin/agy"
