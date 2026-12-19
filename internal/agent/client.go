@@ -201,7 +201,7 @@ func (c *client) CreateSession(datastore, typ, id, backupTime string, pathFormat
 	}
 	if out.PathFormat != pathFormat {
 		_ = c.CancelSession(out.ID)
-		if pathFormat == chunkfmt.PathFormatSealed {
+		if chunkfmt.IsSealedPathFormat(pathFormat) {
 			return "", fmt.Errorf("this server does not support sealed backups; upgrade it before backing up")
 		}
 		return "", fmt.Errorf("this server is too old to keep file paths exactly; upgrade it before backing up")
@@ -241,8 +241,20 @@ func (c *client) uploadChunkMode(sessionID, digest, mode string, data []byte) er
 }
 
 func (c *client) UploadFile(sessionID, action, filename string, data []byte) error {
+	return c.UploadFileReader(sessionID, action, filename, bytes.NewReader(data), int64(len(data)))
+}
+
+// UploadFileReader streams an index or blob file from r without buffering it
+// in memory (EBS-248). Pass size >= 0 when known.
+func (c *client) UploadFileReader(sessionID, action, filename string, r io.Reader, size int64) error {
 	p := fmt.Sprintf("/api/backup/%s/%s?filename=%s", url.PathEscape(sessionID), action, url.QueryEscape(filename))
-	req, _ := http.NewRequest(http.MethodPost, c.baseURL+p, bytes.NewReader(data))
+	req, err := http.NewRequest(http.MethodPost, c.baseURL+p, r)
+	if err != nil {
+		return err
+	}
+	if size >= 0 {
+		req.ContentLength = size
+	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	resp, err := c.do(req)
 	if err != nil {
@@ -288,12 +300,18 @@ func (c *client) ListSnapshots(datastore, typ, id string) ([]string, error) {
 }
 
 func (c *client) GetManifest(datastore, typ, id, ts string) (*chunkfmt.Manifest, error) {
-	var m chunkfmt.Manifest
-	p := fmt.Sprintf("/api/reader/%s/%s/%s/%s", url.PathEscape(datastore), url.PathEscape(typ), url.PathEscape(id), url.PathEscape(ts))
-	if err := c.getJSON(p, &m); err != nil {
+	var files []chunkfmt.ManifestFile
+	m, err := c.StreamManifest(datastore, typ, id, ts, func(mf chunkfmt.ManifestFile) error {
+		files = append(files, mf)
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	return &m, nil
+	if len(files) > 0 {
+		m.Files = files
+	}
+	return m, nil
 }
 
 func (c *client) GetFile(datastore, typ, id, ts, filename string) ([]byte, error) {
@@ -316,6 +334,18 @@ func (c *client) GetFileCapped(datastore, typ, id, ts, filename string, maxBytes
 	}
 	defer resp.Body.Close()
 	return readAllCapped(resp.Body, maxBytes, filename)
+}
+
+// GetFileStream opens a streaming reader for a snapshot file without buffering
+// the entire response in memory. Callers must close the returned ReadCloser.
+func (c *client) GetFileStream(datastore, typ, id, ts, filename string) (io.ReadCloser, error) {
+	p := fmt.Sprintf("/api/reader/%s/%s/%s/%s/%s", url.PathEscape(datastore), url.PathEscape(typ), url.PathEscape(id), url.PathEscape(ts), url.PathEscape(filename))
+	req, _ := http.NewRequest(http.MethodGet, c.baseURL+p, nil)
+	resp, err := c.do(req)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
 }
 
 func (c *client) GetChunk(datastore, digest string) ([]byte, error) {

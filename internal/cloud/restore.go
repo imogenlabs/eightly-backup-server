@@ -1,11 +1,12 @@
 package cloud
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -51,8 +52,17 @@ type objectReader interface {
 	Get(ctx context.Context, key string) ([]byte, error)
 }
 
-// maxObject bounds one download: index files are capped at 128 MiB on upload.
-const maxObject = 256 << 20
+// streamingObjectReader is optionally implemented by objectReader (including
+// minioReader) to stream arbitrarily large snapshot files and manifests directly
+// to/from disk in O(1) RAM with no total object-size cap (EBS-248).
+type streamingObjectReader interface {
+	Open(ctx context.Context, key string) (io.ReadCloser, error)
+}
+
+// maxChunkObject bounds one single-chunk download (Get is used only for
+// individual chunks and the tiny owner marker; snapshot index/blob/manifest
+// objects stream directly via Open with no total size cap).
+const maxChunkObject = chunkfmt.MaxDecompressedChunkSize + 1<<20
 
 type minioReader struct {
 	c      *minio.Client
@@ -70,20 +80,119 @@ func (r minioReader) ListKeys(ctx context.Context, prefix string) ([]string, err
 	return keys, nil
 }
 
+func (r minioReader) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	return r.c.GetObject(ctx, r.bucket, key, minio.GetObjectOptions{})
+}
+
 func (r minioReader) Get(ctx context.Context, key string) ([]byte, error) {
 	o, err := r.c.GetObject(ctx, r.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		return nil, err
 	}
 	defer o.Close()
-	data, err := io.ReadAll(io.LimitReader(o, maxObject+1))
+	data, err := io.ReadAll(io.LimitReader(o, maxChunkObject+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxObject {
-		return nil, fmt.Errorf("%s is larger than %d MiB", key, maxObject>>20)
+	if len(data) > maxChunkObject {
+		return nil, fmt.Errorf("%s is larger than %d MiB", key, maxChunkObject>>20)
 	}
 	return data, nil
+}
+
+func openObject(ctx context.Context, r objectReader, key string) (io.ReadCloser, error) {
+	if sr, ok := r.(streamingObjectReader); ok {
+		return sr.Open(ctx, key)
+	}
+	data, err := r.Get(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	return io.NopCloser(bytes.NewReader(data)), nil
+}
+
+// downloadObjectToFile streams key from r straight into destPath (mode 0600)
+// while computing its SHA-256 in O(1) RAM with no total file-size cap.
+func downloadObjectToFile(ctx context.Context, r objectReader, key, destPath string) (string, error) {
+	rc, err := openObject(ctx, r, key)
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+
+	f, err := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	_, copyErr := io.CopyBuffer(io.MultiWriter(f, h), rc, make([]byte, 64<<10))
+	closeErr := f.Close()
+	if copyErr != nil {
+		os.Remove(destPath)
+		return "", copyErr
+	}
+	if closeErr != nil {
+		os.Remove(destPath)
+		return "", closeErr
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// verifyLocalManifestStream checks the HMAC signature of dir/index.json in O(1) RAM.
+func verifyLocalManifestStream(dir string, hmacKey [32]byte) error {
+	f, err := os.Open(filepath.Join(dir, manifestName))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	m, filesNonNull, err := chunkfmt.StreamManifestReader(bufio.NewReaderSize(f, 64<<10), nil)
+	if err != nil {
+		return err
+	}
+	iter := func(emit func(chunkfmt.ManifestFile) error) error {
+		if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+			return serr
+		}
+		_, _, rerr := chunkfmt.StreamManifestReader(bufio.NewReaderSize(f, 64<<10), emit)
+		return rerr
+	}
+	return chunkfmt.VerifyManifestSignatureStream(m, filesNonNull, iter, hmacKey)
+}
+
+// inspectRemoteManifest streams a remote index.json to a temp file and verifies
+// its signature in O(1) RAM.
+func inspectRemoteManifest(ctx context.Context, r objectReader, key string, hmacKey [32]byte) (signed, verified, damaged bool, readErr error) {
+	tmp, err := os.CreateTemp("", "ebs-cloud-manifest-*.json")
+	if err != nil {
+		return false, false, false, err
+	}
+	tmpPath := tmp.Name()
+	tmp.Close()
+	defer os.Remove(tmpPath)
+
+	if _, err := downloadObjectToFile(ctx, r, key, tmpPath); err != nil {
+		return false, false, false, err
+	}
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		return false, false, false, err
+	}
+	defer f.Close()
+	m, filesNonNull, perr := chunkfmt.StreamManifestReader(bufio.NewReaderSize(f, 64<<10), nil)
+	if perr != nil {
+		return false, false, true, nil
+	}
+	if m.Signature == "" {
+		return false, false, false, nil
+	}
+	iter := func(emit func(chunkfmt.ManifestFile) error) error {
+		if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+			return serr
+		}
+		_, _, rerr := chunkfmt.StreamManifestReader(bufio.NewReaderSize(f, 64<<10), emit)
+		return rerr
+	}
+	return true, chunkfmt.VerifyManifestSignatureStream(m, filesNonNull, iter, hmacKey) == nil, false, nil
 }
 
 // ImportDatastore brings every snapshot in the cloud target into the datastore
@@ -165,7 +274,7 @@ func importDatastore(ctx context.Context, r objectReader, localPath string, t Ta
 		if _, err := os.Stat(filepath.Join(final, manifestName)); err == nil {
 			// Already here: skipped only if it is this key's, so a rerun
 			// never counts a damaged or foreign snapshot as restored.
-			if m, merr := chunkfmt.ReadManifest(final); merr == nil && chunkfmt.VerifyManifestSignature(m, mk.HMACKey()) == nil {
+			if verifyLocalManifestStream(final, mk.HMACKey()) == nil {
 				result.SnapshotsSkipped++
 			} else {
 				result.Errors = append(result.Errors, fmt.Sprintf("%s: a snapshot already in this datastore does not verify under this key; restore into a new, empty datastore", s))
@@ -218,22 +327,21 @@ func checkKey(ctx context.Context, r objectReader, t Target, mk chunkfmt.MasterK
 	var readErr error
 	read, signed, damaged := 0, 0, 0
 	for _, s := range snaps {
-		data, err := r.Get(ctx, t.key(s.typ, s.id, s.ts, manifestName))
+		isSigned, isVerified, isDamaged, err := inspectRemoteManifest(ctx, r, t.key(s.typ, s.id, s.ts, manifestName), mk.HMACKey())
 		if err != nil {
 			readErr = err
 			continue
 		}
 		read++
-		var m chunkfmt.Manifest
-		if json.Unmarshal(data, &m) != nil {
+		if isDamaged {
 			damaged++
 			continue
 		}
-		if m.Signature == "" {
+		if !isSigned {
 			continue
 		}
 		signed++
-		if chunkfmt.VerifyManifestSignature(&m, mk.HMACKey()) == nil {
+		if isVerified {
 			return nil
 		}
 	}
@@ -260,19 +368,20 @@ func importSnapshot(ctx context.Context, r objectReader, cs *bkp.ChunkStore, t T
 	}
 	defer os.RemoveAll(stage)
 
-	fetch := func(name string) ([]byte, error) {
-		data, err := r.Get(ctx, t.key(s.typ, s.id, s.ts, name))
-		if err != nil {
-			return nil, fmt.Errorf("download %s: %w", name, err)
-		}
-		return data, os.WriteFile(filepath.Join(stage, name), data, 0600)
-	}
 	// The manifest first: only what it lists, and what its signature covers,
-	// is brought in.
-	if _, err := fetch(manifestName); err != nil {
-		return err
+	// is brought in. Both the manifest and every listed file stream straight to
+	// disk in O(1) RAM with no total object-size cap (EBS-248).
+	manifestPath := filepath.Join(stage, manifestName)
+	if _, err := downloadObjectToFile(ctx, r, t.key(s.typ, s.id, s.ts, manifestName), manifestPath); err != nil {
+		return fmt.Errorf("download %s: %w", manifestName, err)
 	}
-	m, err := chunkfmt.ReadManifest(stage)
+	mfFile, err := os.Open(manifestPath)
+	if err != nil {
+		return fmt.Errorf("read manifest: %w", err)
+	}
+	defer mfFile.Close()
+
+	m, filesNonNull, err := chunkfmt.StreamManifestReader(bufio.NewReaderSize(mfFile, 64<<10), nil)
 	if err != nil {
 		return fmt.Errorf("read manifest: %w", err)
 	}
@@ -282,37 +391,52 @@ func importSnapshot(ctx context.Context, r objectReader, cs *bkp.ChunkStore, t T
 	if !m.Encrypted {
 		return errors.New("made before backups were encrypted, so it cannot be restored with a recovery key")
 	}
-	if err := chunkfmt.VerifyManifestSignature(m, mk.HMACKey()); err != nil {
+	iterManifest := func(emit func(chunkfmt.ManifestFile) error) error {
+		if _, serr := mfFile.Seek(0, io.SeekStart); serr != nil {
+			return serr
+		}
+		_, _, rerr := chunkfmt.StreamManifestReader(bufio.NewReaderSize(mfFile, 64<<10), emit)
+		return rerr
+	}
+	if err := chunkfmt.VerifyManifestSignatureStream(m, filesNonNull, iterManifest, mk.HMACKey()); err != nil {
 		return errors.New("manifest signature does not verify: damaged in the bucket, or made with another key")
 	}
 	if m.BackupType != s.typ || m.BackupID != s.id || m.BackupTime.UTC().Format(snapTimeFmt) != s.ts {
 		return fmt.Errorf("manifest names %s/%s @ %s, not the folder it is in", m.BackupType, m.BackupID, m.BackupTime.UTC().Format(snapTimeFmt))
 	}
-	for _, f := range m.Files {
+	if err := iterManifest(func(f chunkfmt.ManifestFile) error {
 		if !safeFileName(f.Filename) || f.Filename == manifestName {
 			return fmt.Errorf("manifest lists an unexpected file %q", f.Filename)
 		}
-		data, err := fetch(f.Filename)
-		if err != nil {
-			return err
+		sumHex, derr := downloadObjectToFile(ctx, r, t.key(s.typ, s.id, s.ts, f.Filename), filepath.Join(stage, f.Filename))
+		if derr != nil {
+			return fmt.Errorf("download %s: %w", f.Filename, derr)
 		}
-		sum := sha256.Sum256(data)
-		if hex.EncodeToString(sum[:]) != f.CSum {
+		if sumHex != f.CSum {
 			return fmt.Errorf("%s does not match its checksum in the manifest", f.Filename)
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
+	mfFile.Close()
 
-	digests, err := bkp.SnapshotDigests(stage)
-	if err != nil {
-		return fmt.Errorf("read indexes: %w", err)
-	}
-	for _, d := range digests {
+	seen := map[[32]byte]struct{}{}
+	if err := bkp.StreamSnapshotDigests(stage, func(d string) error {
+		var key [32]byte
+		if b, derr := hex.DecodeString(d); derr == nil && len(b) == 32 {
+			copy(key[:], b)
+		}
+		if _, dup := seen[key]; dup {
+			return nil
+		}
+		seen[key] = struct{}{}
 		if cs.HasChunk(d) {
 			// A chunk already here is kept only if it opens and hashes to its
 			// name; a damaged one is fetched again from the bucket.
 			if cs.VerifyChunk(d) == nil {
 				result.ChunksSkipped++
-				continue
+				return nil
 			}
 			if err := cs.DeleteChunk(d); err != nil {
 				return fmt.Errorf("replace damaged chunk %s: %w", d[:12], err)
@@ -327,6 +451,9 @@ func importSnapshot(ctx context.Context, r objectReader, cs *bkp.ChunkStore, t T
 		}
 		result.ChunksImported++
 		result.BytesImported += int64(len(data))
+		return nil
+	}); err != nil {
+		return err
 	}
 
 	// Counted before the first change outside the staging folder (EBS-189).

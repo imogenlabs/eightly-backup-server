@@ -60,7 +60,11 @@ const sdDACLProtected = 0x1000
 // carry them, and on other systems folders do not either (only Windows puts
 // a folder's back).
 func (e *metaEntry) filterWinFields() {
-	if e.Kind == kindFile || (e.Kind == kindDir && runtime.GOOS == "windows") {
+	e.filterWinFieldsForOS(runtime.GOOS)
+}
+
+func (e *metaEntry) filterWinFieldsForOS(goos string) {
+	if e.Kind == kindFile || (e.Kind == kindDir && goos == "windows") {
 		return
 	}
 	e.SD, e.FA, e.CT = nil, nil, 0
@@ -115,6 +119,13 @@ func winRestoreNotes(meta map[string]metaEntry, pol metaPolicy, logf func(string
 		case kindDir:
 			folders++
 		}
+	}
+	winRestoreNotesCounts(files, folders, pol, logf)
+}
+
+func winRestoreNotesCounts(files, folders int, pol metaPolicy, logf func(string, ...interface{})) {
+	if runtime.GOOS != "windows" || pol.winSD {
+		return
 	}
 	if files > 0 {
 		logf("owners and access lists are not restored for %d file(s): %s", files, pol.winWhy)

@@ -20,6 +20,8 @@ func TestSealedNameValidation(t *testing.T) {
 		"seal-archive-0002.blob",
 		"seal-archive-0999.blob",
 		"seal-archive-1000.blob",
+		"seal-archive-1001.blob",
+		"seal-archive-10000.blob",
 	}
 	for _, name := range validBlobs {
 		if !ValidSealedBlobName(name) {
@@ -34,7 +36,6 @@ func TestSealedNameValidation(t *testing.T) {
 		"ebs-meta-0001.blob",
 		"secret.blob",
 		"seal-archive-0000.blob",
-		"seal-archive-1001.blob",
 		"seal-archive-1.blob",
 		"seal-archive-01.blob",
 		"seal-archive-001.blob",

@@ -42,7 +42,7 @@ func (r *RestoreResult) idsSurviveRename(root *os.Root, dir string) bool {
 	if v, ok := r.idsByDir[dir]; ok {
 		return v
 	}
-	if r.idsByDir == nil {
+	if r.idsByDir == nil || (r.stream != nil && len(r.idsByDir) >= 1024) {
 		r.idsByDir = map[string]bool{}
 	}
 	r.idsByDir[dir] = r.probeIDs(root, dir)

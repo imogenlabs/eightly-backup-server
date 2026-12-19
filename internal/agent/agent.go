@@ -6,6 +6,8 @@
 package agent
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -260,14 +262,23 @@ func Backup(cfg Config, log func(string)) (*BackupResult, error) {
 		return nil, rec.conflict
 	}
 	rec.settleHardLinks()
-	parts, err := encodeMetaWith(metaHeader{OS: runtime.GOOS, NoAttrs: rec.noAttrs, Machine: machineID()}, rec.entries)
+	mw, err := newMetaStreamWriter(metaHeader{OS: runtime.GOOS, NoAttrs: rec.noAttrs, Machine: machineID()}, func(partIdx int, partData []byte) error {
+		if uerr := client.UploadFile(sessionID, "blob", metaPartName(partIdx), partData); uerr != nil {
+			return fmt.Errorf("store the list of folders, links and permissions: %w", uerr)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	for i, part := range parts {
-		if err := client.UploadFile(sessionID, "blob", metaPartName(i), part); err != nil {
-			return nil, fmt.Errorf("store the list of folders, links and permissions: %w", err)
+	for _, e := range rec.entries {
+		if err := mw.WriteEntry(e); err != nil {
+			mw.Abort()
+			return nil, err
 		}
+	}
+	if err := mw.Close(); err != nil {
+		return nil, err
 	}
 	result.Links, result.Folders = rec.links, rec.dirs
 	if rec.droppedAttrs > 0 {
@@ -566,15 +577,156 @@ func backupOpenFile(c *client, sessionID string, fh *os.File, rel string, rec *m
 	if rec != nil {
 		rec.unreadAttrs += dropped
 	}
-	entries, err := backupStreamIndex(c, sessionID, fh, rel, result, logf)
+	sum, err := backupStreamFileIndex(c, sessionID, fh, rel, result, logf)
 	if err != nil {
 		return err
 	}
 	if id, links, ok := fileIdentity(fh); ok {
-		rec.noteHardLink(rel, id, links, entries)
+		rec.noteHardLinkSum(rel, id, links, sum)
 	}
 	rec.add(e)
 	return nil
+}
+
+// inlineBackupIndexEntries is the threshold above which backupStreamFileIndex
+// spills .didx entries to a temp file so arbitrarily large source files (e.g.
+// multi-TiB VM disks) upload their .didx in O(1) RAM (EBS-248).
+const inlineBackupIndexEntries = 4096
+
+// backupStreamFileIndex chunks one file's contents from f, uploads missing
+// chunks, and uploads its .didx index in O(1) RAM regardless of file size.
+// Returns the hardlink content digest (matching chunkSum(entries)).
+func backupStreamFileIndex(c *client, sessionID string, f io.Reader, rel string, result *BackupResult, logf func(string, ...interface{})) ([32]byte, error) {
+	var (
+		inline  []chunkfmt.DynamicEntry
+		tmpFile *os.File
+		didxW   *chunkfmt.DynamicIndexFileWriter
+		end     uint64
+		sumHash = sha256.New()
+		sumBuf  [8]byte
+	)
+	defer func() {
+		if tmpFile != nil {
+			name := tmpFile.Name()
+			tmpFile.Close()
+			os.Remove(name)
+		}
+	}()
+
+	addEntry := func(e chunkfmt.DynamicEntry) error {
+		binary.LittleEndian.PutUint64(sumBuf[:], e.EndOffset)
+		sumHash.Write(sumBuf[:])
+		sumHash.Write(e.Digest[:])
+
+		if didxW != nil {
+			return didxW.WriteEntry(e)
+		}
+		if len(inline) < inlineBackupIndexEntries {
+			inline = append(inline, e)
+			return nil
+		}
+		// Spill to a temp file so memory stays bounded for multi-TiB files.
+		tf, err := os.CreateTemp("", "ebs-didx-*")
+		if err != nil {
+			return err
+		}
+		w, err := chunkfmt.NewDynamicIndexFileWriter(tf)
+		if err != nil {
+			name := tf.Name()
+			tf.Close()
+			os.Remove(name)
+			return err
+		}
+		tmpFile, didxW = tf, w
+		for _, prev := range inline {
+			if err := didxW.WriteEntry(prev); err != nil {
+				return err
+			}
+		}
+		inline = nil
+		return didxW.WriteEntry(e)
+	}
+
+	var (
+		batch   = make([]byte, 0, uploadBatchBytes+4*avgChunkSize)
+		lens    []int
+		digests []string
+	)
+	flush := func() error {
+		if len(digests) == 0 {
+			return nil
+		}
+		missing, err := c.CheckChunks(sessionID, digests)
+		if err != nil {
+			return err
+		}
+		missingSet := make(map[string]bool, len(missing))
+		for _, m := range missing {
+			missingSet[m] = true
+		}
+		off := 0
+		for i, dig := range digests {
+			blob := batch[off : off+lens[i]]
+			off += lens[i]
+			if !missingSet[dig] {
+				continue
+			}
+			compressed, cerr := chunkfmt.CompressChunk(blob)
+			if cerr != nil {
+				return cerr
+			}
+			if uerr := c.UploadChunk(sessionID, dig, compressed); uerr != nil {
+				return uerr
+			}
+			result.ChunksPushed++
+		}
+		batch, lens, digests = batch[:0], lens[:0], digests[:0]
+		return nil
+	}
+
+	err := chunkfmt.NewChunker(avgChunkSize).ScanStream(f, func(info chunkfmt.ChunkInfo, data []byte) error {
+		end += uint64(info.Length)
+		if err := addEntry(chunkfmt.DynamicEntry{EndOffset: end, Digest: info.Digest}); err != nil {
+			return err
+		}
+		result.BytesRead += info.Length
+		result.ChunksTotal++
+		digests = append(digests, hex.EncodeToString(info.Digest[:]))
+		lens = append(lens, len(data))
+		batch = append(batch, data...)
+		if len(batch) >= uploadBatchBytes {
+			return flush()
+		}
+		return nil
+	})
+	if err != nil {
+		return [32]byte{}, err
+	}
+	if err := flush(); err != nil {
+		return [32]byte{}, err
+	}
+
+	if didxW != nil {
+		size, err := didxW.Finish()
+		if err != nil {
+			return [32]byte{}, err
+		}
+		if err := c.UploadFileReader(sessionID, "dynamic-index", encodeIndexName(rel), tmpFile, size); err != nil {
+			return [32]byte{}, err
+		}
+	} else {
+		didx, err := encodeDynamicIndex(inline)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		if err := c.UploadFile(sessionID, "dynamic-index", encodeIndexName(rel), didx); err != nil {
+			return [32]byte{}, err
+		}
+	}
+
+	var out [32]byte
+	copy(out[:], sumHash.Sum(nil))
+	return out, nil
 }
 
 // backupStreamIndex chunks one file's contents from r and uploads what the

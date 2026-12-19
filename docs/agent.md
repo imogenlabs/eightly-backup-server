@@ -287,7 +287,6 @@ Sealing is opt-in and off by default. Turn it on when you back up to a server yo
 - Agents older than this release refuse sealed backups and write nothing.
 - If you lose both your password and your sealing recovery key, nobody can read the backups.
 - The server holds what it needs to test password guesses offline, so use a long password that is used nowhere else (a passphrase of several random words); the 12-character minimum is a floor, not a goal.
-- A sealed backup holds at most 1,000,000 entries and about 1 TB of data. Split larger sources into separate runs with their own `-id`.
 
 ### Set up sealing
 
@@ -396,10 +395,8 @@ The exit codes keep the same meanings as [Did everything come back?](#did-everyt
 These sealed refusals exit `2` before the backup starts, without sending or writing data:
 
 - `seal-setup`: missing or already-existing `-recovery-key-out`, `-recovery-key-out` pointing to the same file as `-seal-config` (or the default `seal.json`), sealing already set up without `-replace`, a password under 12 characters, mismatched passwords at the prompt, or a missing or empty password file or `EBS_SEAL_PASSWORD`.
-- `backup -seal`: sealing not set up on this machine (or invalid or unproven settings), no password provided, a password that does not match this machine's sealing setup, or walked paths that exceed 1,000,000 entries or the size one sealed backup can hold (about 1 TB).
+- `backup -seal`: sealing not set up on this machine (or invalid or unproven settings), no password provided, or a password that does not match this machine's sealing setup.
 - `list`, `restore`, and `check`: opening a sealed backup without `-seal-password-file`, `-seal-recovery-key`, or `EBS_SEAL_PASSWORD`.
-
-Limits reached while streaming (for example, a Docker volume streamed through Docker that crosses 1,000,000 entries or the size limit, or a source that grows past the piece limit while being read) stop the backup, cancel the upload session, and exit `2`; some pieces may already have been sent, and nothing is published.
 
 A wrong password or wrong recovery key on `list`, `restore`, or `check` refuses before writing anything and exits `1`.
 

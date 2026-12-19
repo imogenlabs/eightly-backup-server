@@ -130,7 +130,7 @@ type BackupSession struct {
 	PathFormat int `json:"path_format,omitempty"`
 
 	mu         sync.Mutex
-	indexNames map[string]bool
+	inFlight   map[string]bool
 	lastAccess time.Time
 	chunks     int64
 	// finishing is set when Finish starts. From then on no upload is admitted,
@@ -252,25 +252,31 @@ func (s *BackupSession) Touch() {
 }
 
 // ReserveIndex claims an index file name for this session. It reports false when
-// the name was already taken, so a second upload under the same name is refused
-// instead of silently replacing the first (EBS-203).
+// the name is already being uploaded or already exists in the session's
+// snapshot folder, so a second upload under the same name is refused instead of
+// silently replacing the first (EBS-203), without keeping an unbounded map of
+// every uploaded filename in memory (EBS-248).
 func (s *BackupSession) ReserveIndex(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.indexNames[name] {
+	if s.inFlight[name] {
 		return false
 	}
-	if s.indexNames == nil {
-		s.indexNames = map[string]bool{}
+	if _, err := os.Lstat(filepath.Join(s.SnapDir, name)); err == nil {
+		return false
 	}
-	s.indexNames[name] = true
+	if s.inFlight == nil {
+		s.inFlight = map[string]bool{}
+	}
+	s.inFlight[name] = true
 	return true
 }
 
-// ReleaseIndex gives back a name whose upload failed.
+// ReleaseIndex releases an in-flight reservation once the upload finishes
+// (either committed to disk, where Lstat blocks duplicates, or failed).
 func (s *BackupSession) ReleaseIndex(name string) {
 	s.mu.Lock()
-	delete(s.indexNames, name)
+	delete(s.inFlight, name)
 	s.mu.Unlock()
 }
 
@@ -300,6 +306,10 @@ type SessionManager struct {
 	stop     chan struct{}
 	stopOnce sync.Once
 	done     chan struct{}
+
+	// finishFileSource, when non-nil (tests only), supplies the file entries
+	// streamed into index.json instead of scanning SnapDir on disk.
+	finishFileSource func(snapDir string) func(emit func(chunkfmt.ManifestFile) error) error
 }
 
 func NewSessionManager(stores *ds.Manager) *SessionManager {
@@ -469,11 +479,39 @@ func (sm *SessionManager) Get(sessionID string) *BackupSession {
 	return s
 }
 
+// finishReturnFilesLimit bounds how many ManifestFile entries Finish()
+// materializes into the returned *chunkfmt.Manifest. Larger snapshots keep
+// m.Files nil in memory while index.json on disk always holds every entry, and
+// HTTP callers use FinishStream to stream index.json directly from disk.
+const finishReturnFilesLimit = 4096
+
 // Finish writes the session's manifest. The session stays registered until the
 // manifest is on disk, so no second session for the same snapshot is admitted,
 // and GC and prune keep treating the folder as in flight. If Finish fails, the
 // folder is cleaned up as a cancel would (EBS-209).
-func (sm *SessionManager) Finish(sessionID string) (m *chunkfmt.Manifest, err error) {
+func (sm *SessionManager) Finish(sessionID string) (*chunkfmt.Manifest, error) {
+	snapDir, m, fileCount, err := sm.FinishStream(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if fileCount > 0 && fileCount <= finishReturnFilesLimit {
+		files := make([]chunkfmt.ManifestFile, 0, fileCount)
+		if _, _, rerr := chunkfmt.StreamManifest(snapDir, func(mf chunkfmt.ManifestFile) error {
+			files = append(files, mf)
+			return nil
+		}); rerr != nil {
+			return nil, fmt.Errorf("read back manifest: %w", rerr)
+		}
+		m.Files = files
+	}
+	return m, nil
+}
+
+// FinishStream builds, signs, and atomically writes the session's index.json in
+// a single streaming pass with O(1) RAM regardless of file count. It returns
+// the snapshot directory, the manifest summary (with Files left nil), and the
+// number of recorded files.
+func (sm *SessionManager) FinishStream(sessionID string) (snapDir string, m *chunkfmt.Manifest, fileCount int64, err error) {
 	// Look the session up and claim it under the manager lock, so a Cancel or
 	// idle expiry sees either no session or a finishing one, never one Finish
 	// is about to claim.
@@ -485,25 +523,25 @@ func (sm *SessionManager) Finish(sessionID string) (m *chunkfmt.Manifest, err er
 	started := s != nil && s.startFinishing()
 	sm.mu.RUnlock()
 	if s == nil {
-		return nil, fmt.Errorf("session not found")
+		return "", nil, 0, fmt.Errorf("session not found")
 	}
 	if !started {
 		if s.isRemoved() {
-			return nil, ErrSessionGone
+			return "", nil, 0, ErrSessionGone
 		}
-		return nil, ErrFinishing
+		return "", nil, 0, ErrFinishing
 	}
 	bkp.MarkChanged(s.StorePath)
 	// Wait for uploads already admitted, but not forever: one that stalls
 	// reopens the session so the client can retry or cancel.
 	if !s.waitWrites(finishWait) {
 		s.stopFinishing()
-		return nil, ErrUploadsBusy
+		return "", nil, 0, ErrUploadsBusy
 	}
-	if s.PathFormat == PathFormatSealed {
-		if verr := ValidateSealedDir(s.SnapDir); verr != nil {
+	if IsSealedPathFormat(s.PathFormat) {
+		if verr := ValidateSealedDirForFormat(s.SnapDir, s.PathFormat); verr != nil {
 			s.stopFinishing()
-			return nil, fmt.Errorf("%w: %v", ErrIncompleteSealed, verr)
+			return "", nil, 0, fmt.Errorf("%w: %v", ErrIncompleteSealed, verr)
 		}
 	}
 	defer func() {
@@ -519,42 +557,46 @@ func (sm *SessionManager) Finish(sessionID string) (m *chunkfmt.Manifest, err er
 	}
 	chunks := s.ChunkCount()
 
-	m, err = chunkfmt.BuildManifest(s.SnapDir, s.BackupType, s.BackupID, s.BackupTime, chunks)
-	if err != nil {
-		return nil, fmt.Errorf("build manifest: %w", err)
-	}
-	m.PathFormat = s.PathFormat
-
 	// Chunks were stored encrypted at rest (SA-004); mark the manifest so verify
 	// and restore know to decrypt, and sign it with the datastore's HMAC subkey
 	// — a key independent of the chunk-encryption key (SA-006). The signature is
 	// verified on every read/restore/verify and lets tampering be detected.
 	cfg := sm.stores.Get(s.Store)
 	if cfg == nil {
-		return nil, fmt.Errorf("datastore '%s' not found", s.Store)
+		return "", nil, 0, fmt.Errorf("datastore '%s' not found", s.Store)
 	}
 	mk, kerr := chunkfmt.LoadOrCreateMasterKey(cfg.Path)
 	if kerr != nil {
-		return nil, fmt.Errorf("load datastore key: %w", kerr)
+		return "", nil, 0, fmt.Errorf("load datastore key: %w", kerr)
 	}
-	m.Encrypted = true
 	hmacKey := mk.HMACKey()
-	if serr := chunkfmt.SignManifestStruct(m, hmacKey); serr != nil {
-		return nil, fmt.Errorf("sign manifest: %w", serr)
-	}
 
-	if werr := chunkfmt.WriteManifestNew(s.SnapDir, m); werr != nil {
-		if errors.Is(werr, chunkfmt.ErrManifestExists) {
-			return nil, ErrSnapshotExists
+	m = &chunkfmt.Manifest{
+		BackupType: s.BackupType,
+		BackupID:   s.BackupID,
+		BackupTime: s.BackupTime,
+		ChunkCount: chunks,
+		CreatedAt:  time.Now().UTC(),
+		Encrypted:  true,
+		PathFormat: s.PathFormat,
+	}
+	var iterFiles func(emit func(chunkfmt.ManifestFile) error) error
+	if sm.finishFileSource != nil {
+		iterFiles = sm.finishFileSource(s.SnapDir)
+	}
+	fileCount, err = chunkfmt.StreamBuildSignWriteManifest(s.SnapDir, m, &hmacKey, true, iterFiles)
+	if err != nil {
+		if errors.Is(err, chunkfmt.ErrManifestExists) {
+			return "", nil, 0, ErrSnapshotExists
 		}
-		return nil, fmt.Errorf("write manifest: %w", werr)
+		return "", nil, 0, fmt.Errorf("build and write manifest: %w", err)
 	}
 
 	// The server now knows it has this backup: cleanup pauses if it vanishes.
 	bkp.NoteSnapshotPublished(s.StorePath, s.SnapDir)
 
-	log.Printf("[backup] session %s finished: %d chunks, %d files", sessionID[:8], chunks, len(m.Files))
-	return m, nil
+	log.Printf("[backup] session %s finished: %d chunks, %d files", sessionID[:8], chunks, fileCount)
+	return s.SnapDir, m, fileCount, nil
 }
 
 func (sm *SessionManager) Cancel(sessionID string) error {

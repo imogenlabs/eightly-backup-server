@@ -1,11 +1,15 @@
 package chunkfmt
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"os"
 )
 
 // DynamicIndexMagic identifies an EBS .didx file.
@@ -124,4 +128,137 @@ func ParseDynamicIndex(data []byte) ([]DynamicEntry, error) {
 		entries = append(entries, e)
 	}
 	return entries, nil
+}
+
+// StreamDynamicIndex streams a .didx in either layout on disk (headered with
+// DynamicIndexMagic or bare 40-byte entries from Eight.ly OS, EOS-2453),
+// calling onEntry once per entry in O(1) RAM. A truncated header or trailing
+// partial entry returns an error so callers fail closed.
+func StreamDynamicIndex(r io.Reader, onEntry func(DynamicEntry) error) error {
+	br, ok := r.(*bufio.Reader)
+	if !ok {
+		br = bufio.NewReaderSize(r, 64<<10)
+	}
+
+	var head [8]byte
+	n, err := io.ReadFull(br, head[:])
+	if err != nil {
+		if err == io.EOF && n == 0 {
+			return nil
+		}
+		if err == io.ErrUnexpectedEOF {
+			return fmt.Errorf("didx is neither headered nor whole entries: %d bytes is not a multiple of %d", n, dynamicEntrySize)
+		}
+		return fmt.Errorf("read didx prefix: %w", err)
+	}
+
+	var entryBuf [dynamicEntrySize]byte
+	if head == DynamicIndexMagic {
+		if _, err := io.CopyN(io.Discard, br, dynamicIndexHeaderSize-int64(len(head))); err != nil {
+			return fmt.Errorf("read didx header: %w", err)
+		}
+	} else {
+		copy(entryBuf[:8], head[:])
+		if _, err := io.ReadFull(br, entryBuf[8:]); err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				return fmt.Errorf("didx is neither headered nor whole entries: truncated entry")
+			}
+			return fmt.Errorf("read didx entry: %w", err)
+		}
+		if onEntry != nil {
+			var e DynamicEntry
+			e.EndOffset = binary.LittleEndian.Uint64(entryBuf[0:8])
+			copy(e.Digest[:], entryBuf[8:40])
+			if err := onEntry(e); err != nil {
+				return err
+			}
+		}
+	}
+
+	for {
+		n, err := io.ReadFull(br, entryBuf[:])
+		if err != nil {
+			if err == io.EOF && n == 0 {
+				return nil
+			}
+			if err == io.ErrUnexpectedEOF {
+				return fmt.Errorf("didx truncated mid-entry (%d trailing bytes)", n)
+			}
+			return fmt.Errorf("read didx entry: %w", err)
+		}
+		if onEntry != nil {
+			var e DynamicEntry
+			e.EndOffset = binary.LittleEndian.Uint64(entryBuf[0:8])
+			copy(e.Digest[:], entryBuf[8:40])
+			if err := onEntry(e); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// DynamicIndexFileWriter writes a headered .didx directly to an *os.File in
+// O(1) RAM regardless of how many entries it holds.
+type DynamicIndexFileWriter struct {
+	f     *os.File
+	bw    *bufio.Writer
+	h     hash.Hash
+	buf   [dynamicEntrySize]byte
+	count int64
+}
+
+// NewDynamicIndexFileWriter prepares f (which must be writable and seekable)
+// for streaming .didx entries.
+func NewDynamicIndexFileWriter(f *os.File) (*DynamicIndexFileWriter, error) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("seek didx file: %w", err)
+	}
+	if err := f.Truncate(0); err != nil {
+		return nil, fmt.Errorf("truncate didx file: %w", err)
+	}
+	bw := bufio.NewWriterSize(f, 64<<10)
+	var zeros [dynamicIndexHeaderSize]byte
+	if _, err := bw.Write(zeros[:]); err != nil {
+		return nil, fmt.Errorf("write didx placeholder header: %w", err)
+	}
+	return &DynamicIndexFileWriter{
+		f:  f,
+		bw: bw,
+		h:  sha256.New(),
+	}, nil
+}
+
+// WriteEntry appends one entry to the .didx stream and folds it into the
+// header checksum.
+func (w *DynamicIndexFileWriter) WriteEntry(e DynamicEntry) error {
+	binary.LittleEndian.PutUint64(w.buf[0:8], e.EndOffset)
+	copy(w.buf[8:40], e.Digest[:])
+	w.h.Write(w.buf[:])
+	if _, err := w.bw.Write(w.buf[:]); err != nil {
+		return fmt.Errorf("write didx entry: %w", err)
+	}
+	w.count++
+	return nil
+}
+
+// Finish flushes all entries, writes the finalized 4096-byte header at offset
+// 0, rewinds f to offset 0 for reading, and returns the total file size.
+func (w *DynamicIndexFileWriter) Finish() (int64, error) {
+	if w == nil || w.f == nil {
+		return 0, errors.New("didx writer is closed")
+	}
+	if err := w.bw.Flush(); err != nil {
+		return 0, fmt.Errorf("flush didx entries: %w", err)
+	}
+	var header [dynamicIndexHeaderSize]byte
+	copy(header[0:8], DynamicIndexMagic[:])
+	binary.LittleEndian.PutUint32(header[8:12], 1)
+	copy(header[12:44], w.h.Sum(nil))
+	if _, err := w.f.WriteAt(header[:], 0); err != nil {
+		return 0, fmt.Errorf("write didx header: %w", err)
+	}
+	if _, err := w.f.Seek(0, io.SeekStart); err != nil {
+		return 0, fmt.Errorf("rewind didx file: %w", err)
+	}
+	return dynamicIndexHeaderSize + w.count*dynamicEntrySize, nil
 }

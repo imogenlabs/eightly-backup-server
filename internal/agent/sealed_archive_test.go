@@ -185,29 +185,36 @@ func TestDecodeSealedArchiveRefusals(t *testing.T) {
 		}
 	})
 
-	// Too many files.
-	t.Run("too many files", func(t *testing.T) {
+	// Removed total file cap: lowering maxSealedArchiveFiles must not refuse a valid archive.
+	t.Run("no total file cap", func(t *testing.T) {
 		old := maxSealedArchiveFiles
 		maxSealedArchiveFiles = 2
 		defer func() { maxSealedArchiveFiles = old }()
 		raw, err := encodeSealedArchive(makeValidSealedArchive())
-		if err == nil {
-			t.Error("encodeSealedArchive accepted too many files")
+		if err != nil {
+			t.Fatalf("encodeSealedArchive refused archive past old file cap: %v", err)
 		}
-		rawDirect, _ := json.Marshal(makeValidSealedArchive())
-		if _, _, err := decodeSealedArchive(rawDirect, "host", "workstation", "2026-12-14T22:00:00Z"); err == nil {
-			t.Errorf("decodeSealedArchive accepted too many files (raw=%d)", len(raw))
+		got, _, err := decodeSealedArchive(raw, "host", "workstation", "2026-12-14T22:00:00Z")
+		if err != nil {
+			t.Fatalf("decodeSealedArchive refused archive past old file cap: %v", err)
+		}
+		if len(got.Files) != 3 {
+			t.Fatalf("decoded files = %d, want 3", len(got.Files))
 		}
 	})
 
-	// Too many pieces.
-	t.Run("too many pieces", func(t *testing.T) {
+	// Removed total piece cap: lowering maxSealedArchivePieces must not refuse a valid archive.
+	t.Run("no total piece cap", func(t *testing.T) {
 		old := maxSealedArchivePieces
 		maxSealedArchivePieces = 1
 		defer func() { maxSealedArchivePieces = old }()
 		rawDirect, _ := json.Marshal(makeValidSealedArchive())
-		if _, _, err := decodeSealedArchive(rawDirect, "host", "workstation", "2026-12-14T22:00:00Z"); err == nil {
-			t.Error("decodeSealedArchive accepted too many pieces")
+		got, _, err := decodeSealedArchive(rawDirect, "host", "workstation", "2026-12-14T22:00:00Z")
+		if err != nil {
+			t.Fatalf("decodeSealedArchive refused archive past old piece cap: %v", err)
+		}
+		if len(got.Pieces) != 2 {
+			t.Fatalf("decoded pieces = %d, want 2", len(got.Pieces))
 		}
 	})
 

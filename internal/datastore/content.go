@@ -24,7 +24,7 @@ type BackupGroup struct {
 	// the stale-backup alert's threshold, so the page and the alert agree.
 	Overdue bool `json:"overdue"`
 	// Sealed is true when the newest finished backup in this group uses sealed
-	// path_format 3: the server cannot list or open its files.
+	// path formats 3 or 4: the server cannot list or open its files.
 	Sealed bool `json:"sealed,omitempty"`
 }
 
@@ -130,7 +130,7 @@ func scanGroupDir(groupPath string) (size int64, count int, last time.Time, seal
 	})
 	if newest != "" {
 		size = bkp.SnapshotDataSize(newest)
-		if m, merr := chunkfmt.ReadManifest(newest); merr == nil && m.PathFormat == chunkfmt.PathFormatSealed {
+		if m, _, merr := chunkfmt.StreamManifest(newest, nil); merr == nil && chunkfmt.IsSealedPathFormat(m.PathFormat) {
 			sealed = true
 		}
 	}

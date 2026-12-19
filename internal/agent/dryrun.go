@@ -1,12 +1,16 @@
 package agent
 
 import (
+	"bufio"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"math"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -107,77 +111,104 @@ type indexedFile struct {
 func DryRunRestore(src RestoreSource, opts DryRunOptions) (*DryRunResult, error) {
 	start := time.Now()
 
-	prep, err := prepareRestore(src, prepareOptions{
-		Datastore:  opts.Datastore,
-		BackupType: opts.BackupType,
-		BackupID:   opts.BackupID,
-		BackupTime: opts.BackupTime,
-		MasterKey:  opts.MasterKey,
-		RequireKey: true,
-		KeepLinks:  true,
-	})
+	typ := opts.BackupType
+	if typ == "" {
+		typ = "host"
+	}
+	manifest, ts, ms, err := streamAndClassifyManifest(src, opts.Datastore, typ, opts.BackupID, opts.BackupTime, "")
 	if err != nil {
 		return nil, err
 	}
+	spilled, err := spillAndValidateUnsealed(src, manifest, ms, typ, ts, prepareOptions{
+		Datastore:  opts.Datastore,
+		BackupType: typ,
+		BackupID:   opts.BackupID,
+		BackupTime: ts,
+		MasterKey:  opts.MasterKey,
+		RequireKey: true,
+		KeepLinks:  true,
+	}, "", false)
+	if err != nil {
+		return nil, err
+	}
+	defer spilled.Close()
 
-	files := append([]restoreFile(nil), prep.files...)
-	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
-
-	metaProblems := append([]string(nil), prep.metaProblems...)
 	var notes []string
-	for _, c := range findCaseFoldClashes(prep.plan) {
-		notes = append(notes, fmt.Sprintf("%q and %q differ only in case: they cannot both be restored onto a file system that ignores case", c.first, c.second))
+	var prevKey, prevFull string
+	havePrev := false
+	if err := spilled.clashSorter.Merge(func(key, full string, _ uint64) error {
+		if havePrev && key == prevKey {
+			if full == prevFull {
+				return nil
+			}
+			if len(notes) < MaxLeftOffPaths {
+				notes = append(notes, fmt.Sprintf("%q and %q differ only in case: they cannot both be restored onto a file system that ignores case", prevFull, full))
+			}
+			return nil
+		}
+		prevKey = key
+		prevFull = full
+		havePrev = true
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	result := &DryRunResult{
-		FilesTotal:      int64(len(files)),
-		MetadataEntries: len(prep.meta),
-		MetaProblems:    metaProblems,
+		FilesTotal:      spilled.fileCount,
+		MetadataEntries: int(spilled.metaEntryCount),
+		MetaProblems:    append([]string(nil), spilled.metaProblems...),
 		Notes:           notes,
-		hasMetadata:     prep.meta != nil,
+		hasMetadata:     spilled.hasMeta,
 	}
 
-	var toCheck []indexedFile
-	if opts.SampleOverBytes > 0 && opts.SampleFiles > 0 {
-		var (
-			valid         []indexedFile
-			realTotalSize int64
-			cachedCount   int
-		)
-		for _, f := range files {
-			entries, idxErr := getValidatedIndex(src, opts.Datastore, prep.backupType, opts.BackupID, prep.timestamp, f)
-			if idxErr != nil {
-				result.FilesChecked++
-				result.Failed = append(result.Failed, DryRunFailure{Path: f.rel, Reason: classifyDryRunError(idxErr)})
-				continue
+	// Build sorted file-offset table on disk so dry-run checks files in
+	// deterministic path order in O(1) RAM.
+	filesF, err := os.Open(spilled.filesPath)
+	if err != nil {
+		return nil, err
+	}
+	defer filesF.Close()
+
+	locSorter, err := newPathKindSorter(spilled.dir)
+	if err != nil {
+		return nil, err
+	}
+	defer locSorter.Close()
+	{
+		fbr := bufio.NewReaderSize(filesF, 64<<10)
+		var fScratch []byte
+		var curOff int64
+		for i := int64(0); i < spilled.fileCount; i++ {
+			rec, rerr := readSpilledUnsealedFileRec(fbr, &fScratch)
+			if rerr != nil {
+				return nil, rerr
 			}
-			size, serr := indexDataSize(entries)
-			if serr != nil {
-				result.FilesChecked++
-				result.Failed = append(result.Failed, DryRunFailure{Path: f.rel, Reason: classifyDryRunError(serr)})
-				continue
+			if err := locSorter.AddVal(rec.rel, 0, uint64(curOff)); err != nil {
+				return nil, err
 			}
-			realTotalSize = addDryRunSize(realTotalSize, size)
-			item := indexedFile{file: f, size: size}
-			if cachedCount+len(entries) <= maxCachedIndexEntries {
-				item.entries = entries
-				item.cached = true
-				cachedCount += len(entries)
-			}
-			valid = append(valid, item)
-		}
-		if realTotalSize > opts.SampleOverBytes && len(valid) > opts.SampleFiles {
-			result.Sample = true
-			toCheck = selectSampleFilesFrom(valid, opts.SampleFiles, opts.SampleSeed)
-		} else {
-			toCheck = valid
-		}
-	} else {
-		toCheck = make([]indexedFile, len(files))
-		for i, f := range files {
-			toCheck[i] = indexedFile{file: f}
+			curOff += int64(20 + len(rec.name) + len(rec.csum) + len(rec.rel))
 		}
 	}
+	sortedOffsPath := filepath.Join(spilled.dir, "sorted_ufile_offs.bin")
+	sortedOffsF, err := os.Create(sortedOffsPath)
+	if err != nil {
+		return nil, err
+	}
+	defer sortedOffsF.Close()
+	sbw := bufio.NewWriterSize(sortedOffsF, 64<<10)
+	if err := locSorter.Merge(func(_ string, _ byte, off uint64) error {
+		var b [8]byte
+		binary.LittleEndian.PutUint64(b[:], off)
+		_, werr := sbw.Write(b[:])
+		return werr
+	}); err != nil {
+		return nil, err
+	}
+	if err := sbw.Flush(); err != nil {
+		return nil, err
+	}
+	_ = locSorter.Close()
 
 	var lim *byteLimiter
 	if opts.ReadBytesPerSec > 0 {
@@ -194,50 +225,227 @@ func DryRunRestore(src RestoreSource, opts DryRunOptions) (*DryRunResult, error)
 		return data, nil
 	}
 
-	for _, item := range toCheck {
+	cachedIdx := map[int64][]chunkfmt.DynamicEntry{}
+	var fScratch []byte
+	verifyOne := func(ufileOff int64, preEntries []chunkfmt.DynamicEntry, preSize int64, hasPre bool) error {
+		rec, rerr := readSpilledUnsealedFileRecAt(filesF, ufileOff, &fScratch)
+		if rerr != nil {
+			return rerr
+		}
 		result.FilesChecked++
-		entries := item.entries
-		expectedSize := item.size
-		if !item.cached {
+		var idxStream *validatedIndexStream
+		expectedSize := preSize
+		if hasPre {
+			idxStream = &validatedIndexStream{inline: preEntries}
+		} else {
 			var idxErr error
-			entries, idxErr = getValidatedIndex(src, opts.Datastore, prep.backupType, opts.BackupID, prep.timestamp, item.file)
+			idxStream, idxErr = openValidatedIndexStream(src, opts.Datastore, spilled.backupType, opts.BackupID, spilled.timestamp, rec.asRestoreFile(), spilled.dir)
 			if idxErr != nil {
-				result.Failed = append(result.Failed, DryRunFailure{Path: item.file.rel, Reason: classifyDryRunError(idxErr)})
-				continue
+				result.Failed = append(result.Failed, DryRunFailure{Path: rec.rel, Reason: classifyDryRunError(idxErr)})
+				return nil
 			}
+			defer idxStream.Close()
 			var serr error
-			expectedSize, serr = indexDataSize(entries)
+			expectedSize, serr = idxStream.DataSize()
 			if serr != nil {
-				result.Failed = append(result.Failed, DryRunFailure{Path: item.file.rel, Reason: classifyDryRunError(serr)})
-				continue
+				result.Failed = append(result.Failed, DryRunFailure{Path: rec.rel, Reason: classifyDryRunError(serr)})
+				return nil
 			}
 		}
 
 		hasher := sha256.New()
-		oc := &chunkOffsetChecker{entries: entries}
-		written, werr := writeChunks(io.MultiWriter(io.Discard, hasher, oc), entries, fetch)
+		written, mismatch, werr := writeChunksStreamChecked(io.MultiWriter(io.Discard, hasher), idxStream, fetch)
 		if werr != nil {
-			result.Failed = append(result.Failed, DryRunFailure{Path: item.file.rel, Reason: classifyDryRunError(werr)})
-			continue
+			result.Failed = append(result.Failed, DryRunFailure{Path: rec.rel, Reason: classifyDryRunError(werr)})
+			return nil
 		}
 		_ = hasher.Sum(nil)
-		if written != expectedSize || oc.mismatch || oc.idx != len(entries) {
-			result.Failed = append(result.Failed, DryRunFailure{Path: item.file.rel, Reason: "size does not match"})
-			continue
+		if written != expectedSize || mismatch {
+			result.Failed = append(result.Failed, DryRunFailure{Path: rec.rel, Reason: "size does not match"})
+			return nil
 		}
 		result.BytesChecked += written
+		return nil
+	}
+
+	if _, err := sortedOffsF.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	sbr := bufio.NewReaderSize(sortedOffsF, 64<<10)
+
+	if opts.SampleOverBytes > 0 && opts.SampleFiles > 0 {
+		validPath := filepath.Join(spilled.dir, "valid_files.bin")
+		validF, err := os.Create(validPath)
+		if err != nil {
+			return nil, err
+		}
+		defer validF.Close()
+		vbw := bufio.NewWriterSize(validF, 64<<10)
+
+		var (
+			validCount    int64
+			largestPos    int64
+			largestSize   int64
+			realTotalSize int64
+			cachedCount   int
+			offBuf        [8]byte
+			valBuf        [24]byte
+		)
+		for i := int64(0); i < spilled.fileCount; i++ {
+			if _, rerr := io.ReadFull(sbr, offBuf[:]); rerr != nil {
+				return nil, rerr
+			}
+			ufileOff := int64(binary.LittleEndian.Uint64(offBuf[:]))
+			rec, rerr := readSpilledUnsealedFileRecAt(filesF, ufileOff, &fScratch)
+			if rerr != nil {
+				return nil, rerr
+			}
+			idxStream, idxErr := openValidatedIndexStream(src, opts.Datastore, spilled.backupType, opts.BackupID, spilled.timestamp, rec.asRestoreFile(), spilled.dir)
+			if idxErr != nil {
+				result.FilesChecked++
+				result.Failed = append(result.Failed, DryRunFailure{Path: rec.rel, Reason: classifyDryRunError(idxErr)})
+				continue
+			}
+			size, serr := idxStream.DataSize()
+			if serr != nil {
+				_ = idxStream.Close()
+				result.FilesChecked++
+				result.Failed = append(result.Failed, DryRunFailure{Path: rec.rel, Reason: classifyDryRunError(serr)})
+				continue
+			}
+			realTotalSize = addDryRunSize(realTotalSize, size)
+			if idxStream.IsInline() {
+				entries := idxStream.InlineEntries()
+				if cachedCount+len(entries) <= maxCachedIndexEntries {
+					cachedIdx[rec.idx] = entries
+					cachedCount += len(entries)
+				}
+			}
+			_ = idxStream.Close()
+			if validCount == 0 || size > largestSize {
+				largestPos = validCount
+				largestSize = size
+			}
+			binary.LittleEndian.PutUint64(valBuf[0:8], uint64(ufileOff))
+			binary.LittleEndian.PutUint64(valBuf[8:16], uint64(size))
+			binary.LittleEndian.PutUint64(valBuf[16:24], uint64(rec.idx))
+			if _, werr := vbw.Write(valBuf[:]); werr != nil {
+				return nil, werr
+			}
+			validCount++
+		}
+		if err := vbw.Flush(); err != nil {
+			return nil, err
+		}
+
+		if realTotalSize > opts.SampleOverBytes && validCount > int64(opts.SampleFiles) {
+			result.Sample = true
+			chosen := selectSamplePositions(validCount, largestPos, opts.SampleFiles, opts.SampleSeed)
+			for _, pos := range chosen {
+				if _, rerr := validF.ReadAt(valBuf[:], pos*24); rerr != nil {
+					return nil, rerr
+				}
+				ufileOff := int64(binary.LittleEndian.Uint64(valBuf[0:8]))
+				sz := int64(binary.LittleEndian.Uint64(valBuf[8:16]))
+				recIdx := int64(binary.LittleEndian.Uint64(valBuf[16:24]))
+				pre, hasPre := cachedIdx[recIdx]
+				if err := verifyOne(ufileOff, pre, sz, hasPre); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			if _, err := validF.Seek(0, io.SeekStart); err != nil {
+				return nil, err
+			}
+			vbr := bufio.NewReaderSize(validF, 64<<10)
+			for i := int64(0); i < validCount; i++ {
+				if _, rerr := io.ReadFull(vbr, valBuf[:]); rerr != nil {
+					return nil, rerr
+				}
+				ufileOff := int64(binary.LittleEndian.Uint64(valBuf[0:8]))
+				sz := int64(binary.LittleEndian.Uint64(valBuf[8:16]))
+				recIdx := int64(binary.LittleEndian.Uint64(valBuf[16:24]))
+				pre, hasPre := cachedIdx[recIdx]
+				if err := verifyOne(ufileOff, pre, sz, hasPre); err != nil {
+					return nil, err
+				}
+			}
+		}
+	} else {
+		var offBuf [8]byte
+		for i := int64(0); i < spilled.fileCount; i++ {
+			if _, rerr := io.ReadFull(sbr, offBuf[:]); rerr != nil {
+				return nil, rerr
+			}
+			ufileOff := int64(binary.LittleEndian.Uint64(offBuf[:]))
+			if err := verifyOne(ufileOff, nil, 0, false); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	result.Duration = time.Since(start)
 	switch {
 	case len(result.Failed) > 0:
 		result.Outcome = DryRunFailed
-	case len(result.MetaProblems) > 0:
+	case spilled.metaProblemCount > 0 || len(result.MetaProblems) > 0:
 		result.Outcome = DryRunLeftOff
 	default:
 		result.Outcome = DryRunAllCameBack
 	}
 	return result, nil
+}
+
+func selectSamplePositions(n, largest int64, k int, seed uint64) []int64 {
+	if k <= 0 {
+		return nil
+	}
+	if int64(k) >= n {
+		out := make([]int64, n)
+		for i := int64(0); i < n; i++ {
+			out[i] = i
+		}
+		return out
+	}
+	if k == 1 {
+		return []int64{largest}
+	}
+	var shift int64
+	if seed != 0 {
+		shift = 1 + int64(mixSampleSeed(seed)%uint64(n-1))
+	}
+	chosen := make([]int64, k)
+	hasLargest := false
+	for i := 0; i < k; i++ {
+		pos := ((int64(i)*(n-1))/int64(k-1) + shift) % n
+		chosen[i] = pos
+		if pos == largest {
+			hasLargest = true
+		}
+	}
+	if shift != 0 {
+		sort.Slice(chosen, func(i, j int) bool { return chosen[i] < chosen[j] })
+	}
+	if !hasLargest {
+		bestSlot := 0
+		bestDist := absInt64(chosen[0] - largest)
+		for i := 1; i < k; i++ {
+			if d := absInt64(chosen[i] - largest); d < bestDist {
+				bestDist = d
+				bestSlot = i
+			}
+		}
+		chosen[bestSlot] = largest
+		sort.Slice(chosen, func(i, j int) bool { return chosen[i] < chosen[j] })
+	}
+	return chosen
+}
+
+func absInt64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 // indexDataSize validates that EndOffsets in a dynamic index are non-decreasing

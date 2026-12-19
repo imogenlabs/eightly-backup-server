@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -126,16 +127,20 @@ func (r *RestoreResult) othersAreFollowers(root *os.Root, name string, fi os.Fil
 	}
 	seen[lead.base] = append(seen[lead.base], lead)
 	count := uint64(0)
-	for _, other := range r.groups[filepath.ToSlash(name)] {
+	checkOther := func(other string) bool {
 		// Only a name that was there when the restore started counts: one linked
 		// in meanwhile is not part of what was checked.
-		if r.before != nil && r.before[other] == nil {
-			continue
+		if r.stream != nil && r.stream.beforeHas != nil {
+			if !r.stream.beforeHas(other) {
+				return true
+			}
+		} else if r.before != nil && r.before[other] == nil {
+			return true
 		}
 		p := filepath.FromSlash(other)
 		ofi, err := root.Lstat(p)
 		if err != nil || !os.SameFile(ofi, fi) {
-			continue
+			return true
 		}
 		en, ok := entryOf(p)
 		if !ok {
@@ -148,9 +153,33 @@ func (r *RestoreResult) othersAreFollowers(root *os.Root, name string, fi os.Fil
 		}
 		seen[en.base] = append(seen[en.base], en)
 		count++
+		return true
+	}
+	if r.stream != nil && r.stream.forEachFollower != nil {
+		failed := false
+		if err := r.stream.forEachFollower(filepath.ToSlash(name), func(other string) error {
+			if !checkOther(other) {
+				failed = true
+				return errStopIter
+			}
+			return nil
+		}); err != nil && !errors.Is(err, errStopIter) {
+			return false
+		}
+		if failed {
+			return false
+		}
+		return count > 0 && count == links-1
+	}
+	for _, other := range r.groups[filepath.ToSlash(name)] {
+		if !checkOther(other) {
+			return false
+		}
 	}
 	return count > 0 && count == links-1
 }
+
+var errStopIter = errors.New("stop iteration")
 
 // inPlaceUnsafe reports whether an existing file that has several names must
 // not be written into: when a name of the same group has a different index,
@@ -159,7 +188,11 @@ func (r *RestoreResult) othersAreFollowers(root *os.Root, name string, fi os.Fil
 // restored from their own indexes.
 func (r *RestoreResult) inPlaceUnsafe(root *os.Root, rel, name string, entries []chunkfmt.DynamicEntry) (bool, error) {
 	_, follower := r.followerOf[rel]
-	if len(r.groups[rel]) == 0 && !follower {
+	if r.stream != nil && r.stream.isFollow {
+		follower = true
+	}
+	isLeader := len(r.groups[rel]) > 0 || (r.stream != nil && r.stream.isLeader != nil && r.stream.isLeader(rel))
+	if !isLeader && !follower {
 		return false, nil
 	}
 	// Never a blocking open: something else (a FIFO) may have taken the name
@@ -214,6 +247,9 @@ func (r *RestoreResult) publishedFile(root *os.Root, name string) (os.FileInfo, 
 	if err != nil || !cur.Mode().IsRegular() {
 		return nil, false
 	}
+	if r.stream != nil {
+		return r.publishedStreamFile(root, name, cur)
+	}
 	base := filepath.Base(name)
 	for _, p := range r.published[filepath.Dir(name)][foldName(base)] {
 		if p.name == base && sameItem(p.fi, cur) {
@@ -266,6 +302,30 @@ func restoreFollower(root *os.Root, rel, lead string, before os.FileInfo, own, l
 			me = &c
 		}
 		n, werr := writeRestoredFileFrom(root, rel, before, own, fetch, me, pol, overwrite, res)
+		return n, false, werr
+	}
+	return 0, false, err
+}
+
+func restoreFollowerStream(root *os.Root, rel, lead string, before os.FileInfo, sameContent bool, writeBody func(io.Writer) (int64, error), ownMe, leadMe *metaEntry, pol metaPolicy, overwrite bool, res *RestoreResult) (int64, bool, error) {
+	if !sameContent {
+		n, err := writeRestoredFileStream(root, rel, before, nil, writeBody, ownMe, pol, overwrite, res)
+		return n, false, err
+	}
+	err := linkToLeader(root, rel, lead, before, overwrite, res)
+	switch {
+	case err == nil:
+		return 0, true, nil
+	case errors.Is(err, errNoHardLink):
+		res.Unlinked++
+		res.leftOff(LeftHardLinks, rel)
+		me := leadMe
+		if leadMe != nil {
+			c := *leadMe
+			c.Path = rel
+			me = &c
+		}
+		n, werr := writeRestoredFileStream(root, rel, before, nil, writeBody, me, pol, overwrite, res)
 		return n, false, werr
 	}
 	return 0, false, err

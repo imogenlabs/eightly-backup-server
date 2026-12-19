@@ -42,24 +42,28 @@ func probeWinLists(root *os.Root, plan *restorePlan, meta map[string]metaEntry, 
 		if !winReplaces(&e, pol) {
 			continue
 		}
-		_, f, err := createRestoreTempPrivate(root, ".")
-		if errors.Is(err, errCannotKeepList) {
-			return err
-		}
-		if err != nil {
-			// The check could not be made here (the restore folder may not
-			// let this account add a file while the folder receiving one
-			// does): the restore goes on, and each item is still checked when
-			// it is made, before anything is written to it.
-			return nil
-		}
-		if err := discardWinHandle(windows.Handle(f.Fd())); err != nil {
-			f.Close()
-			return fmt.Errorf("could not remove the access list probe: %w", err)
-		}
-		return f.Close()
+		return probeWinListsOnce(root)
 	}
 	return nil
+}
+
+func probeWinListsOnce(root *os.Root) error {
+	_, f, err := createRestoreTempPrivate(root, ".")
+	if errors.Is(err, errCannotKeepList) {
+		return err
+	}
+	if err != nil {
+		// The check could not be made here (the restore folder may not
+		// let this account add a file while the folder receiving one
+		// does): the restore goes on, and each item is still checked when
+		// it is made, before anything is written to it.
+		return nil
+	}
+	if err := discardWinHandle(windows.Handle(f.Fd())); err != nil {
+		f.Close()
+		return fmt.Errorf("could not remove the access list probe: %w", err)
+	}
+	return f.Close()
 }
 
 func makeWinFolder(root *os.Root, d string, res *RestoreResult) error {

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -224,9 +225,10 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 		if beforeSnapshotVerify != nil {
 			beforeSnapshotVerify(snapPath)
 		}
-		// The manifest is read once: the hash that ties a record to this exact
-		// backup and the check of it are of the same bytes.
-		manifestData, rerr := os.ReadFile(manifestPath)
+		// Open index.json once so the hash that ties a record to this exact
+		// backup and the streaming verification read the same file descriptor
+		// in O(1) RAM.
+		manifestFile, rerr := os.Open(manifestPath)
 		if rerr != nil {
 			vs.remove(key)
 			if gone(snapPath) {
@@ -237,12 +239,23 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 			result.Errors = append(result.Errors, fmt.Sprintf("read manifest %s: %v", snapPath, rerr))
 			continue
 		}
-		sum := sha256.Sum256(manifestData)
-		manifestHash := hex.EncodeToString(sum[:])
+		manifestHash, herr := hashReaderSHA256(manifestFile)
+		if herr != nil {
+			manifestFile.Close()
+			vs.remove(key)
+			if gone(snapPath) {
+				result.SnapshotsSkipped++
+				continue
+			}
+			result.SnapshotsChecked++
+			result.Errors = append(result.Errors, fmt.Sprintf("read manifest %s: %v", snapPath, herr))
+			continue
+		}
 		if !opts.Full && opts.ReverifyAfter > 0 {
 			rec, ok := vs.get(key)
 			if ok && rec.ManifestSHA256 == manifestHash && verifyNow().Sub(rec.VerifiedAt) < opts.ReverifyAfter {
-				if problem, readable := indexFilesProblem(snapPath, manifestData); readable {
+				if problem, readable := indexFilesProblem(snapPath, manifestFile); readable {
+					manifestFile.Close()
 					if problem != "" {
 						vs.remove(key)
 						result.SnapshotsChecked++
@@ -257,7 +270,8 @@ func RunVerifyWithSessions(datastorePath string, repair RepairSource, active Act
 		}
 		snapStart := time.Now()
 		one := &VerifyResult{}
-		verifySnapshot(snapPath, manifestData, plainStore, encStore, keyed, hmacKey, one, verifiedChunks, repair)
+		verifySnapshot(snapPath, manifestFile, plainStore, encStore, keyed, hmacKey, one, verifiedChunks, repair)
+		manifestFile.Close()
 		if gone(snapPath) {
 			// Pruned while it was being read (prune removes a whole backup in
 			// one rename): what it reported is about a backup that no longer
@@ -325,13 +339,36 @@ func checkChunk(cs *ChunkStore, digest string, _ bool) error {
 	return cs.VerifyChunk(digest)
 }
 
+// hashReaderSHA256 computes the lowercase hex SHA-256 of r in O(1) RAM.
+func hashReaderSHA256(r io.Reader) (string, error) {
+	h := sha256.New()
+	if _, err := io.Copy(h, r); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// hashFileSHA256 computes the lowercase hex SHA-256 of the file at path in O(1) RAM.
+func hashFileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	return hashReaderSHA256(f)
+}
+
 // A chunk has one file, shared by every snapshot that uses it. With a key on
 // disk its canonical form is sealed with that key, which every reader here
 // uses; an older unencrypted snapshot also accepts that form, so a chunk once
 // re-sealed (by a pull or a repair) never flips back. Repairs always store the
 // canonical form.
-func verifySnapshot(snapPath string, manifestData []byte, plainStore, encStore *ChunkStore, keyed bool, hmacKey [32]byte, result *VerifyResult, verified map[string]bool, repair RepairSource) {
-	manifest, err := chunkfmt.ParseManifest(manifestData)
+func verifySnapshot(snapPath string, manifestFile *os.File, plainStore, encStore *ChunkStore, keyed bool, hmacKey [32]byte, result *VerifyResult, verified map[string]bool, repair RepairSource) {
+	if _, err := manifestFile.Seek(0, io.SeekStart); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("read manifest %s: %v", snapPath, err))
+		return
+	}
+	manifest, filesNonNull, err := chunkfmt.StreamManifestReader(manifestFile, nil)
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("read manifest %s: %v", snapPath, err))
 		return
@@ -341,7 +378,14 @@ func verifySnapshot(snapPath string, manifestData []byte, plainStore, encStore *
 	// does not verify is reported and the snapshot is not trusted further. In
 	// strict mode (require_signed_manifests, EBS-126) an unsigned legacy manifest
 	// is rejected here too (RR-06).
-	if verr := chunkfmt.EnforceManifestSignature(manifest, hmacKey, chunkfmt.RequireSignedManifests()); verr != nil {
+	iterFiles := func(emit func(chunkfmt.ManifestFile) error) error {
+		if _, serr := manifestFile.Seek(0, io.SeekStart); serr != nil {
+			return serr
+		}
+		_, _, rerr := chunkfmt.StreamManifestReader(manifestFile, emit)
+		return rerr
+	}
+	if verr := chunkfmt.EnforceManifestSignatureStream(manifest, filesNonNull, iterFiles, hmacKey, chunkfmt.RequireSignedManifests()); verr != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("manifest signature %s: %v", snapPath, verr))
 		return
 	}
@@ -354,37 +398,33 @@ func verifySnapshot(snapPath string, manifestData []byte, plainStore, encStore *
 		cs = encStore
 	}
 
-	for _, mf := range manifest.Files {
+	if _, err := manifestFile.Seek(0, io.SeekStart); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("read manifest %s: %v", snapPath, err))
+		return
+	}
+	_, _, streamErr := chunkfmt.StreamManifestReader(manifestFile, func(mf chunkfmt.ManifestFile) error {
 		filePath := filepath.Join(snapPath, mf.Filename)
 
-		data, err := os.ReadFile(filePath)
+		actualSum, err := hashFileSHA256(filePath)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("read file %s: %v", filePath, err))
-			continue
+			return nil
 		}
 
-		if mf.CSum != "" {
-			h := sha256.Sum256(data)
-			if actualSum := hex.EncodeToString(h[:]); actualSum != mf.CSum {
-				result.Errors = append(result.Errors,
-					fmt.Sprintf("checksum mismatch %s: expected %s, got %s", mf.Filename, mf.CSum[:12], actualSum[:12]))
-			}
+		if mf.CSum != "" && actualSum != mf.CSum {
+			result.Errors = append(result.Errors,
+				fmt.Sprintf("checksum mismatch %s: expected %s, got %s", mf.Filename, mf.CSum[:12], actualSum[:12]))
 		}
 
 		name := strings.ToLower(mf.Filename)
 		if !strings.HasSuffix(name, ".fidx") && !strings.HasSuffix(name, ".didx") {
-			continue
+			return nil
 		}
-		digests, derr := digestsFromIndexFile(filePath)
-		if derr != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("read index %s: %v", mf.Filename, derr))
-			continue
-		}
-		for _, dig := range digests {
+		derr := streamDigestsFromIndexFile(filePath, func(dig string) error {
 			if verified[dig] {
 				result.ChunksVerified++
 				result.ChunksOK++
-				continue
+				return nil
 			}
 			result.ChunksVerified++
 			cerr := checkChunk(cs, dig, encrypted)
@@ -394,7 +434,7 @@ func verifySnapshot(snapPath string, manifestData []byte, plainStore, encStore *
 			if cerr == nil {
 				result.ChunksOK++
 				verified[dig] = true
-				continue
+				return nil
 			}
 			missing := os.IsNotExist(cerr)
 
@@ -408,7 +448,7 @@ func verifySnapshot(snapPath string, manifestData []byte, plainStore, encStore *
 				result.ChunksOK++
 				verified[dig] = true
 				log.Printf("[verify] repaired chunk %s from remote", dig[:12])
-				continue
+				return nil
 			}
 
 			if missing {
@@ -424,7 +464,15 @@ func verifySnapshot(snapPath string, manifestData []byte, plainStore, encStore *
 			} else {
 				result.Errors = append(result.Errors, fmt.Sprintf("corrupt chunk %s: %v", dig[:12], cerr))
 			}
+			return nil
+		})
+		if derr != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("read index %s: %v", mf.Filename, derr))
 		}
+		return nil
+	})
+	if streamErr != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("read manifest %s: %v", snapPath, streamErr))
 	}
 }
 

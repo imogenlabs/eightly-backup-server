@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -383,22 +384,32 @@ func (v *verifiedState) save(datastorePath string) {
 // names that is gone or a different size, as when an array disk has failed. ok
 // is false when the manifest cannot be read, in which case the backup is
 // verified in full instead.
-func indexFilesProblem(snapPath string, manifestData []byte) (problem string, ok bool) {
-	m, err := chunkfmt.ParseManifest(manifestData)
-	if err != nil {
+func indexFilesProblem(snapPath string, manifestFile *os.File) (problem string, ok bool) {
+	if _, err := manifestFile.Seek(0, io.SeekStart); err != nil {
 		return "", false
 	}
-	for _, mf := range m.Files {
+	errProblem := errors.New("index problem")
+	var found string
+	_, _, err := chunkfmt.StreamManifestReader(manifestFile, func(mf chunkfmt.ManifestFile) error {
 		if strings.EqualFold(mf.Filename, "index.json") {
-			continue
+			return nil
 		}
-		fi, err := os.Stat(filepath.Join(snapPath, mf.Filename))
-		if err != nil {
-			return fmt.Sprintf("backup file %s of %s is no longer there: %v", mf.Filename, snapPath, err), true
+		fi, serr := os.Stat(filepath.Join(snapPath, mf.Filename))
+		if serr != nil {
+			found = fmt.Sprintf("backup file %s of %s is no longer there: %v", mf.Filename, snapPath, serr)
+			return errProblem
 		}
 		if fi.Size() != mf.Size {
-			return fmt.Sprintf("backup file %s of %s is %d bytes, the manifest says %d", mf.Filename, snapPath, fi.Size(), mf.Size), true
+			found = fmt.Sprintf("backup file %s of %s is %d bytes, the manifest says %d", mf.Filename, snapPath, fi.Size(), mf.Size)
+			return errProblem
 		}
+		return nil
+	})
+	if errors.Is(err, errProblem) {
+		return found, true
+	}
+	if err != nil {
+		return "", false
 	}
 	return "", true
 }

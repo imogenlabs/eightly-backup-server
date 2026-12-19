@@ -1,9 +1,11 @@
 package reader
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -210,7 +212,16 @@ func (h *Handler) handleListSnapshots(w http.ResponseWriter, storePath, backupTy
 }
 
 func (h *Handler) handleListSnapshot(w http.ResponseWriter, datastorePath, snapDir string) {
-	m, err := chunkfmt.ReadManifest(snapDir)
+	f, err := os.Open(filepath.Join(snapDir, "index.json"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "snapshot not found or missing manifest")
+		return
+	}
+	defer f.Close()
+
+	// Pass 1: parse and validate JSON structure without materializing Files in
+	// memory, so even a multi-million-file manifest uses O(1) RAM (EBS-248).
+	m, filesNonNull, err := chunkfmt.StreamManifestReader(bufio.NewReaderSize(f, 64<<10), nil)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "snapshot not found or missing manifest")
 		return
@@ -220,22 +231,37 @@ func (h *Handler) handleListSnapshot(w http.ResponseWriter, datastorePath, snapD
 	// (no signature) are served as-is for backward compatibility — UNLESS strict
 	// mode (require_signed_manifests, EBS-126) is on, in which case an unsigned
 	// manifest is rejected too (RR-06).
-	if err := verifyManifest(datastorePath, m); err != nil {
+	if err := verifyManifestStream(datastorePath, f, m, filesNonNull); err != nil {
 		writeErr(w, http.StatusConflict, "manifest integrity check failed")
 		return
 	}
-	writeOK(w, m)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not read manifest")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"success":true,"data":`))
+	_, _ = io.CopyBuffer(w, f, make([]byte, 64<<10))
+	_, _ = w.Write([]byte("}\n"))
 }
 
-// verifyManifest applies the read-time signature policy to a manifest, checking
-// its HMAC against the datastore's manifest subkey (HKDF-derived, separate from
-// the chunk-encryption key — SA-006) and honoring strict mode (EBS-126).
-func verifyManifest(datastorePath string, m *chunkfmt.Manifest) error {
+// verifyManifestStream applies the read-time signature policy to a manifest in
+// O(1) RAM, checking its HMAC against the datastore's manifest subkey
+// (HKDF-derived, separate from the chunk-encryption key — SA-006) and honoring
+// strict mode (EBS-126).
+func verifyManifestStream(datastorePath string, f *os.File, m *chunkfmt.Manifest, filesNonNull bool) error {
 	mk, err := chunkfmt.LoadOrCreateMasterKey(datastorePath)
 	if err != nil {
 		return err
 	}
-	return chunkfmt.EnforceManifestSignature(m, mk.HMACKey(), chunkfmt.RequireSignedManifests())
+	iterFiles := func(emit func(chunkfmt.ManifestFile) error) error {
+		if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+			return serr
+		}
+		_, _, rerr := chunkfmt.StreamManifestReader(bufio.NewReaderSize(f, 64<<10), emit)
+		return rerr
+	}
+	return chunkfmt.EnforceManifestSignatureStream(m, filesNonNull, iterFiles, mk.HMACKey(), chunkfmt.RequireSignedManifests())
 }
 
 func (h *Handler) handleDownloadFile(w http.ResponseWriter, r *http.Request, snapDir, filename string) {

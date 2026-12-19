@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -76,10 +75,12 @@ type preparedRestore struct {
 	plan         *restorePlan
 	metaProblems []string
 	// Optional sealed-backup hooks (nil for unsealed restores).
-	sealed    *openedSealedBackup
-	sealedSrc *sealedRestoreSource
-	fetch     func(digest string) ([]byte, error)
-	getIndex  func(f restoreFile) ([]chunkfmt.DynamicEntry, error)
+	sealed          *openedSealedBackup
+	sealedSrc       *sealedRestoreSource
+	fetch           func(digest string) ([]byte, error)
+	getIndex        func(f restoreFile) ([]chunkfmt.DynamicEntry, error)
+	streamWriteFile func(rel string, w io.Writer) (int64, error)
+	sameFileContent func(a, b string) bool
 }
 
 // prepareRestore loads and authenticates a backup's manifest and metadata list
@@ -233,29 +234,23 @@ func matchMetaAndFiles(files []restoreFile, meta map[string]metaEntry) []string 
 	return problems
 }
 
-// loadMeta downloads the metadata parts, checks each against the manifest,
-// and decodes them. A backup without them returns nil.
+// loadMeta lazily downloads metadata parts one at a time, checks each against
+// the manifest and per-part size bound, and decodes them. A backup without them
+// returns nil.
 func loadMeta(src RestoreSource, ds, typ, id, ts string, parts map[int]chunkfmt.ManifestFile) (metaHeader, map[string]metaEntry, error) {
 	if len(parts) == 0 {
 		return metaHeader{}, nil, nil
 	}
-	var readers []io.Reader
-	for i := 0; i < len(parts); i++ {
-		mf, ok := parts[i]
-		if !ok {
-			return metaHeader{}, nil, fmt.Errorf("part %d of %d is missing", i+1, len(parts))
+	pr, err := newMetaPartStreamReader(parts, func(filename string) ([]byte, error) {
+		if c, ok := src.(*client); ok {
+			return c.GetFileCapped(ds, typ, id, ts, filename, maxMetaPartDownload)
 		}
-		data, err := src.GetFile(ds, typ, id, ts, mf.Filename)
-		if err != nil {
-			return metaHeader{}, nil, fmt.Errorf("download %s: %w", mf.Filename, err)
-		}
-		sum := sha256.Sum256(data)
-		if mf.CSum == "" || !strings.EqualFold(hex.EncodeToString(sum[:]), mf.CSum) {
-			return metaHeader{}, nil, fmt.Errorf("%s does not match the backup's list of files", mf.Filename)
-		}
-		readers = append(readers, bytes.NewReader(data))
+		return src.GetFile(ds, typ, id, ts, filename)
+	})
+	if err != nil {
+		return metaHeader{}, nil, err
 	}
-	return decodeMeta(io.MultiReader(readers...))
+	return decodeMeta(pr)
 }
 
 var (

@@ -1,11 +1,12 @@
 package syncengine
 
 import (
-	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
+	"hash"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,14 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 	"github.com/imogenlabs/eightly-backup-server/internal/session"
 )
+
+// streamingPuller is optionally implemented by RemotePuller implementations
+// (including *Client) to stream manifests and arbitrarily large index/blob
+// files directly to disk in O(1) RAM.
+type streamingPuller interface {
+	StreamManifest(datastore, typ, id, ts string, onFile func(chunkfmt.ManifestFile) error) (*chunkfmt.Manifest, error)
+	GetFileTo(datastore, typ, id, ts, filename string, dst io.Writer) (int64, error)
+}
 
 // RemotePuller is the read surface the engine needs from a remote EBS. The
 // concrete *Client satisfies it; tests use a fake.
@@ -132,14 +141,14 @@ func RunSync(localPath string, puller RemotePuller, remoteDatastore string, onPr
 		// unreadable here and is pulled again, replacing it. pullSnapshot only
 		// replaces it if the remote's copy carries that same key, which proves
 		// the copy here came from this remote.
-		var old *chunkfmt.Manifest
-		if m, err := chunkfmt.ReadManifest(localSnapDir); err == nil {
+		heal := false
+		if m, _, err := chunkfmt.StreamManifest(localSnapDir, nil); err == nil {
 			if m.KeyFingerprint == "" || m.KeyFingerprint == localFP {
 				result.SnapshotsSkipped++
 				report(i+1, total, stage)
 				continue
 			}
-			old = m
+			heal = true
 		} else if _, serr := os.Lstat(localSnapDir); serr == nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: a snapshot is already here but its manifest cannot be read; left as it is", stage))
 			report(i+1, total, stage)
@@ -151,7 +160,7 @@ func RunSync(localPath string, puller RemotePuller, remoteDatastore string, onPr
 			}
 			return mk, nil
 		}
-		if err := pullSnapshot(localPath, cs, key, puller, remoteDatastore, s.typ, s.id, s.ts, old, checked, result); err != nil {
+		if err := pullSnapshot(localPath, cs, key, puller, remoteDatastore, s.typ, s.id, s.ts, heal, checked, result); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", stage, err))
 		} else {
 			result.SnapshotsPulled++
@@ -164,9 +173,9 @@ func RunSync(localPath string, puller RemotePuller, remoteDatastore string, onPr
 // pullSnapshot downloads one snapshot into a temp dir, verifies each file
 // against the manifest, pulls any missing chunks, then atomically moves the
 // snapshot into place. On any error the temp dir is removed.
-func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.MasterKey, error), puller RemotePuller, remoteDatastore, typ, id, ts string, old *chunkfmt.Manifest, checked map[string]bool, result *SyncResult) error {
-	heal := old != nil
+func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.MasterKey, error), puller RemotePuller, remoteDatastore, typ, id, ts string, heal bool, checked map[string]bool, result *SyncResult) error {
 	groupDir := filepath.Join(localPath, typ, id)
+	finalDir := filepath.Join(localPath, typ, id, ts)
 	// Nothing on the way to the snapshot may be a link: a link would let a
 	// pull, or a heal's delete, reach outside the datastore. Checked before
 	// any folder is made and again after.
@@ -198,33 +207,25 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 		}
 	}()
 
-	manifest, err := puller.GetManifest(remoteDatastore, typ, id, ts)
-	if err != nil {
-		return fmt.Errorf("fetch manifest: %w", err)
+	var (
+		oldHash [32]byte
+		oldSig  string
+	)
+	if heal {
+		var herr error
+		oldSig, oldHash, herr = hashLocalManifest(finalDir)
+		if herr != nil {
+			return fmt.Errorf("read local manifest: %w", herr)
+		}
+		if oldSig == "" {
+			return fmt.Errorf("the copy here was not pulled from this remote (it is not the remote's signed copy); left as it is")
+		}
 	}
 
-	// A copy is replaced only if it is the remote's own manifest, byte for
-	// byte signed the same: that is what a pull before EBS-216 left here.
-	if heal && (old.Signature == "" || !sameSignedManifest(old, manifest)) {
-		return fmt.Errorf("the copy here was not pulled from this remote (it is not the remote's signed copy); left as it is")
-	}
-
-	if manifest.PathFormat != 0 && manifest.PathFormat != chunkfmt.PathFormatEscaped && manifest.PathFormat != chunkfmt.PathFormatSealed {
-		return fmt.Errorf("unsupported snapshot path format %d", manifest.PathFormat)
-	}
-
-	// Download every file referenced by the manifest, verifying its checksum.
-	for _, f := range manifest.Files {
+	downloadOne := func(f chunkfmt.ManifestFile, sp streamingPuller) error {
 		base := filepath.Base(f.Filename)
 		if base == "index.json" || base == "." || base == ".." || base == "" {
 			return fmt.Errorf("invalid snapshot filename %q", f.Filename)
-		}
-		if manifest.PathFormat != chunkfmt.PathFormatSealed && chunkfmt.IsSealedLayoutName(base) {
-			return fmt.Errorf("unsealed snapshot contains sealed filename %q", f.Filename)
-		}
-		data, err := puller.GetFile(remoteDatastore, typ, id, ts, f.Filename)
-		if err != nil {
-			return fmt.Errorf("download %s: %w", f.Filename, err)
 		}
 		// The pulled manifest is signed here, so every file it lists must have
 		// been checked against the remote's checksum, the indexes that name the
@@ -232,17 +233,107 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 		if f.CSum == "" {
 			return fmt.Errorf("the remote lists %s without a checksum", f.Filename)
 		}
+		destPath := filepath.Join(tmpDir, base)
+		if sp != nil {
+			outF, cerr := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+			if cerr != nil {
+				return cerr
+			}
+			h := sha256.New()
+			_, gerr := sp.GetFileTo(remoteDatastore, typ, id, ts, f.Filename, io.MultiWriter(outF, h))
+			closeErr := outF.Close()
+			if gerr != nil {
+				return fmt.Errorf("download %s: %w", f.Filename, gerr)
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			if got := hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, f.CSum) {
+				return fmt.Errorf("checksum mismatch on %s", f.Filename)
+			}
+			return nil
+		}
+		data, gerr := puller.GetFile(remoteDatastore, typ, id, ts, f.Filename)
+		if gerr != nil {
+			return fmt.Errorf("download %s: %w", f.Filename, gerr)
+		}
 		sum := sha256.Sum256(data)
 		if got := hex.EncodeToString(sum[:]); !strings.EqualFold(got, f.CSum) {
 			return fmt.Errorf("checksum mismatch on %s", f.Filename)
 		}
-		if err := os.WriteFile(filepath.Join(tmpDir, base), data, 0o644); err != nil {
-			return err
+		return os.WriteFile(destPath, data, 0o644)
+	}
+
+	var manifest *chunkfmt.Manifest
+	if sp, ok := puller.(streamingPuller); ok {
+		if heal {
+			// Verify the remote's signed manifest matches local index.json byte
+			// for byte before downloading any snapshot files.
+			fh := sha256.New()
+			var fCount int64
+			rm, rerr := sp.StreamManifest(remoteDatastore, typ, id, ts, func(mf chunkfmt.ManifestFile) error {
+				hashManifestFile(fh, mf)
+				fCount++
+				return nil
+			})
+			if rerr != nil {
+				return fmt.Errorf("fetch manifest: %w", rerr)
+			}
+			remoteHash := finishManifestHash(rm, rm.Files != nil, fh, fCount)
+			if remoteHash != oldHash {
+				return fmt.Errorf("the copy here was not pulled from this remote (it is not the remote's signed copy); left as it is")
+			}
+		}
+		var sawSealedName string
+		manifest, err = sp.StreamManifest(remoteDatastore, typ, id, ts, func(f chunkfmt.ManifestFile) error {
+			base := filepath.Base(f.Filename)
+			if chunkfmt.IsSealedLayoutName(base) && sawSealedName == "" {
+				sawSealedName = f.Filename
+			}
+			return downloadOne(f, sp)
+		})
+		if err != nil {
+			return fmt.Errorf("fetch manifest: %w", err)
+		}
+		if manifest.PathFormat != 0 && manifest.PathFormat != chunkfmt.PathFormatEscaped && !chunkfmt.IsSealedPathFormat(manifest.PathFormat) {
+			return fmt.Errorf("unsupported snapshot path format %d", manifest.PathFormat)
+		}
+		if !chunkfmt.IsSealedPathFormat(manifest.PathFormat) && sawSealedName != "" {
+			return fmt.Errorf("unsealed snapshot contains sealed filename %q", sawSealedName)
+		}
+	} else {
+		manifest, err = puller.GetManifest(remoteDatastore, typ, id, ts)
+		if err != nil {
+			return fmt.Errorf("fetch manifest: %w", err)
+		}
+		// A copy is replaced only if it is the remote's own manifest, byte for
+		// byte signed the same: that is what a pull before EBS-216 left here.
+		if heal {
+			fh := sha256.New()
+			for _, mf := range manifest.Files {
+				hashManifestFile(fh, mf)
+			}
+			remoteHash := finishManifestHash(manifest, manifest.Files != nil, fh, int64(len(manifest.Files)))
+			if remoteHash != oldHash {
+				return fmt.Errorf("the copy here was not pulled from this remote (it is not the remote's signed copy); left as it is")
+			}
+		}
+		if manifest.PathFormat != 0 && manifest.PathFormat != chunkfmt.PathFormatEscaped && !chunkfmt.IsSealedPathFormat(manifest.PathFormat) {
+			return fmt.Errorf("unsupported snapshot path format %d", manifest.PathFormat)
+		}
+		for _, f := range manifest.Files {
+			base := filepath.Base(f.Filename)
+			if !chunkfmt.IsSealedPathFormat(manifest.PathFormat) && chunkfmt.IsSealedLayoutName(base) {
+				return fmt.Errorf("unsealed snapshot contains sealed filename %q", f.Filename)
+			}
+			if err := downloadOne(f, nil); err != nil {
+				return err
+			}
 		}
 	}
 
-	if manifest.PathFormat == chunkfmt.PathFormatSealed {
-		if err := session.ValidateSealedDir(tmpDir); err != nil {
+	if chunkfmt.IsSealedPathFormat(manifest.PathFormat) {
+		if err := session.ValidateSealedDirForFormat(tmpDir, manifest.PathFormat); err != nil {
 			return fmt.Errorf("invalid sealed snapshot layout: %w", err)
 		}
 	}
@@ -259,14 +350,21 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 	// PutChunk checks them again and seals them with this datastore's key. A
 	// snapshot being healed also replaces any local chunk this datastore
 	// cannot read (one an earlier pull copied sealed with the other key).
-	digests, err := digestsFromDir(tmpDir)
-	if err != nil {
-		return err
-	}
-	for _, dig := range digests {
+	snapSeen := map[[32]byte]struct{}{}
+	var uniqueChunks int64
+	if err := bkp.StreamSnapshotDigests(tmpDir, func(dig string) error {
+		var keyBytes [32]byte
+		if b, derr := hex.DecodeString(dig); derr == nil && len(b) == 32 {
+			copy(keyBytes[:], b)
+		}
+		if _, dup := snapSeen[keyBytes]; dup {
+			return nil
+		}
+		snapSeen[keyBytes] = struct{}{}
+		uniqueChunks++
 		if checked[dig] {
 			result.ChunksSkipped++
-			continue
+			return nil
 		}
 		// A chunk already here is reused only if it opens with this
 		// datastore's key, the one form every reader here uses. Anything else
@@ -278,7 +376,7 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 			if _, err := cs.GetChunkVerified(dig); err == nil {
 				checked[dig] = true
 				result.ChunksSkipped++
-				continue
+				return nil
 			}
 		}
 		// The replacement is downloaded and checked before anything here is
@@ -300,26 +398,29 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 		}
 		checked[dig] = true
 		result.ChunksPulled++
+		return nil
+	}); err != nil {
+		return err
 	}
 
 	// The manifest is rebuilt from the files just checked and signed with this
-	// datastore's key, so verify and a restore with this datastore's recovery
-	// key accept it.
-	local, err := chunkfmt.BuildManifest(tmpDir, typ, id, manifest.BackupTime, int64(len(digests)))
-	if err != nil {
-		return fmt.Errorf("build manifest: %w", err)
+	// datastore's key in a single streaming pass, so verify and a restore with
+	// this datastore's recovery key accept it.
+	hmacKey := mk.HMACKey()
+	local := &chunkfmt.Manifest{
+		BackupType: typ,
+		BackupID:   id,
+		BackupTime: manifest.BackupTime,
+		ChunkCount: uniqueChunks,
+		CreatedAt:  time.Now().UTC(),
+		Encrypted:  true,
+		PathFormat: manifest.PathFormat,
 	}
-	local.PathFormat = manifest.PathFormat
-	local.Encrypted = true
-	if err := chunkfmt.SignManifestStruct(local, mk.HMACKey()); err != nil {
-		return fmt.Errorf("sign manifest: %w", err)
-	}
-	if err := chunkfmt.WriteManifest(tmpDir, local); err != nil {
+	if _, err := chunkfmt.StreamBuildSignWriteManifest(tmpDir, local, &hmacKey, false, nil); err != nil {
 		return fmt.Errorf("write manifest: %w", err)
 	}
 
 	// Atomic publish.
-	finalDir := filepath.Join(localPath, typ, id, ts)
 	// A healed snapshot's old copy is moved aside, the new one put in its
 	// place, and only then the old one deleted: a failure in between never
 	// leaves neither.
@@ -333,18 +434,30 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 		// last. The snapshot's folder and its manifest are never absent, so no
 		// upload can claim the name meanwhile, and a reader sees either the old
 		// manifest or the new one over the same files.
-		entries, err := os.ReadDir(tmpDir)
+		d, err := os.Open(tmpDir)
 		if err != nil {
 			return err
 		}
-		for _, e := range entries {
-			if e.Name() == "index.json" {
-				continue
+		for {
+			entries, rerr := d.ReadDir(4096)
+			for _, e := range entries {
+				if e.Name() == "index.json" {
+					continue
+				}
+				if err := os.Rename(filepath.Join(tmpDir, e.Name()), filepath.Join(finalDir, e.Name())); err != nil {
+					d.Close()
+					return fmt.Errorf("replace %s: %w", e.Name(), err)
+				}
 			}
-			if err := os.Rename(filepath.Join(tmpDir, e.Name()), filepath.Join(finalDir, e.Name())); err != nil {
-				return fmt.Errorf("replace %s: %w", e.Name(), err)
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				d.Close()
+				return rerr
 			}
 		}
+		d.Close()
 		if err := os.Rename(filepath.Join(tmpDir, "index.json"), filepath.Join(finalDir, "index.json")); err != nil {
 			return fmt.Errorf("replace the manifest: %w", err)
 		}
@@ -366,50 +479,9 @@ func pullSnapshot(localPath string, cs *bkp.ChunkStore, key func() (chunkfmt.Mas
 }
 
 // digestsFromDir reads every .fidx/.didx in dir and returns the hex digests of
-// the chunks they reference.
+// the chunks they reference, streaming each index file in O(1) RAM.
 func digestsFromDir(dir string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	seen := map[string]bool{}
-	var out []string
-	add := func(d [32]byte) {
-		h := hex.EncodeToString(d[:])
-		if !seen[h] {
-			seen[h] = true
-			out = append(out, h)
-		}
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		name := strings.ToLower(e.Name())
-		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
-		if err != nil {
-			return nil, err
-		}
-		switch {
-		case strings.HasSuffix(name, ".fidx"):
-			_, digs, err := bkp.ReadFixedIndex(bytes.NewReader(data))
-			if err != nil {
-				return nil, fmt.Errorf("parse %s: %w", e.Name(), err)
-			}
-			for _, d := range digs {
-				add(d)
-			}
-		case strings.HasSuffix(name, ".didx"):
-			entries, err := chunkfmt.ParseDynamicIndex(data) // EOS-2453: both layouts
-			if err != nil {
-				return nil, fmt.Errorf("parse %s: %w", e.Name(), err)
-			}
-			for _, en := range entries {
-				add(en.Digest)
-			}
-		}
-	}
-	return out, nil
+	return bkp.SnapshotDigests(dir)
 }
 
 // FailedSnapshots turns the per-snapshot errors an engine reports alongside a
@@ -463,11 +535,63 @@ func lockPull(localPath string) func() {
 	return m.Unlock
 }
 
-// sameSignedManifest reports whether two manifests are the same document:
-// every field, file list and checksums included, and the same signature. A
-// signature string alone could be replayed over different contents.
-func sameSignedManifest(a, b *chunkfmt.Manifest) bool {
-	ja, err1 := json.Marshal(a)
-	jb, err2 := json.Marshal(b)
-	return err1 == nil && err2 == nil && bytes.Equal(ja, jb)
+func hashString(h hash.Hash, s string) {
+	var lenBuf [8]byte
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
+	h.Write(lenBuf[:])
+	h.Write([]byte(s))
+}
+
+func hashInt64(h hash.Hash, v int64) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(v))
+	h.Write(buf[:])
+}
+
+func hashManifestFile(h hash.Hash, mf chunkfmt.ManifestFile) {
+	hashString(h, mf.Filename)
+	hashInt64(h, mf.Size)
+	hashString(h, mf.CSum)
+}
+
+func finishManifestHash(m *chunkfmt.Manifest, filesNonNull bool, filesHash hash.Hash, fileCount int64) [32]byte {
+	h := sha256.New()
+	hashString(h, m.BackupType)
+	hashString(h, m.BackupID)
+	hashString(h, m.BackupTime.UTC().Format(time.RFC3339Nano))
+	if filesNonNull {
+		h.Write([]byte{1})
+	} else {
+		h.Write([]byte{0})
+	}
+	hashInt64(h, fileCount)
+	h.Write(filesHash.Sum(nil))
+	hashInt64(h, m.ChunkCount)
+	hashInt64(h, m.TotalSize)
+	hashString(h, m.CreatedAt.UTC().Format(time.RFC3339Nano))
+	hashString(h, m.Signature)
+	hashString(h, m.KeyFingerprint)
+	if m.Encrypted {
+		h.Write([]byte{1})
+	} else {
+		h.Write([]byte{0})
+	}
+	hashInt64(h, int64(m.PathFormat))
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func hashLocalManifest(snapDir string) (string, [32]byte, error) {
+	fh := sha256.New()
+	var count int64
+	m, filesNonNull, err := chunkfmt.StreamManifest(snapDir, func(mf chunkfmt.ManifestFile) error {
+		hashManifestFile(fh, mf)
+		count++
+		return nil
+	})
+	if err != nil {
+		return "", [32]byte{}, err
+	}
+	return m.Signature, finishManifestHash(m, filesNonNull, fh, count), nil
 }

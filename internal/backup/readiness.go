@@ -229,25 +229,24 @@ func scanGroupSnapshots(groupPath string) ([]readinessSnapshot, error) {
 		}
 		snapDir := filepath.Join(groupPath, e.Name())
 		manifestPath := filepath.Join(snapDir, "index.json")
-		data, err := os.ReadFile(manifestPath)
-		if err != nil {
-			if !errors.Is(err, fs.ErrNotExist) {
-				return nil, err
-			}
-			// No index.json. A folder written to within the time an upload may
-			// take is an upload in progress; an older one is a backup that lost
-			// its manifest and cannot be restored, so it still counts.
-			if time.Since(newestFileMtime(snapDir)) <= abandonedAfter {
-				continue
-			}
-			data = nil
-		}
-		// A published backup whose manifest is damaged is still a backup: it
-		// stays in the list, so it needs its own passing check like any other.
+		m, _, err := chunkfmt.StreamManifest(snapDir, nil)
 		pathFormat, damaged := 0, false
-		m, err := chunkfmt.ParseManifest(data)
 		if err != nil {
-			m, damaged = nil, true
+			if errors.Is(err, fs.ErrNotExist) {
+				// No index.json. A folder written to within the time an upload may
+				// take is an upload in progress; an older one is a backup that lost
+				// its manifest and cannot be restored, so it still counts.
+				if time.Since(newestFileMtime(snapDir)) <= abandonedAfter {
+					continue
+				}
+				m, damaged = nil, true
+			} else if _, serr := os.Stat(manifestPath); serr != nil && !errors.Is(serr, fs.ErrNotExist) {
+				return nil, serr
+			} else {
+				// A published backup whose manifest is damaged is still a backup: it
+				// stays in the list, so it needs its own passing check like any other.
+				m, damaged = nil, true
+			}
 		} else {
 			pathFormat = m.PathFormat
 		}
@@ -291,7 +290,7 @@ func evaluateMachineReadiness(
 	window time.Duration,
 ) MachineReadiness {
 	newest := g.snapshots[0]
-	sealed := newest.pathFormat == chunkfmt.PathFormatSealed
+	sealed := chunkfmt.IsSealedPathFormat(newest.pathFormat)
 	realSize := SnapshotDataSize(newest.dir)
 
 	snapTimeByName := make(map[string]time.Time, len(g.snapshots))
@@ -333,8 +332,8 @@ func evaluateMachineReadiness(
 			// still clears earlier failures on that same unsealed snapshot so
 			// switching to sealed backups does not resurrect them.
 			if sealed && rec.Outcome == CheckOutcomeAllCameBack &&
-				(snapFormatByName[rec.BackupTime] != chunkfmt.PathFormatSealed || rec.Reporter == "server") {
-				if snapFormatByName[rec.BackupTime] != chunkfmt.PathFormatSealed && isDecisiveFullRecoveryPass(rec) {
+				(!chunkfmt.IsSealedPathFormat(snapFormatByName[rec.BackupTime]) || rec.Reporter == "server") {
+				if !chunkfmt.IsSealedPathFormat(snapFormatByName[rec.BackupTime]) && isDecisiveFullRecoveryPass(rec) {
 					snapClearingRecovery[rec.BackupTime] = append(snapClearingRecovery[rec.BackupTime], rec)
 				}
 				continue
@@ -342,7 +341,7 @@ func evaluateMachineReadiness(
 			// Skip an earlier failure on an older unsealed snapshot that was
 			// already cleared by a later decisive full recovery pass on that
 			// same snapshot (records are sorted newest-first).
-			if sealed && snapFormatByName[rec.BackupTime] != chunkfmt.PathFormatSealed &&
+			if sealed && !chunkfmt.IsSealedPathFormat(snapFormatByName[rec.BackupTime]) &&
 				(rec.Outcome == CheckOutcomeFailed || rec.Outcome == CheckOutcomeLeftOff) &&
 				storageFailureClearedByRecovery(rec, snapClearingRecovery[rec.BackupTime]) {
 				continue

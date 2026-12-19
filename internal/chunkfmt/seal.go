@@ -11,17 +11,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 )
 
 const (
-	// PathFormatSealed marks a client-side sealed backup snapshot (EBS-238).
+	// PathFormatSealed marks a v0.6.0 client-side sealed backup snapshot (EBS-238).
 	PathFormatSealed = 3
+
+	// PathFormatSealedStream marks a streaming sealed backup snapshot with no
+	// fixed limit on files, pieces, or archive parts (EBS-248).
+	PathFormatSealedStream = 4
 
 	// SealHeaderFile is the cleartext JSON header of a sealed snapshot.
 	SealHeaderFile = "seal.blob"
 
-	// SealIndexFile lists every sealed piece used by a sealed snapshot.
+	// SealIndexFile lists every sealed piece used by a format-3 sealed snapshot.
 	// The backslash is intentional: older agents refuse filenames with \ or /.
 	SealIndexFile = `seal\pieces.didx`
 
@@ -31,7 +36,8 @@ const (
 
 	sealArchivePartPrefix = "seal-archive-"
 	sealArchivePartSuffix = ".blob"
-	sealArchiveMaxParts   = 1000
+	sealIndexPartPrefix   = `seal\pieces-`
+	sealIndexPartSuffix   = ".didx"
 
 	sealSaltSize      = 32
 	sealMinIterations = 600_000
@@ -42,39 +48,78 @@ const (
 	sealInfoFingerprint = "ebs-seal-fingerprint-v1"
 )
 
+// IsSealedPathFormat reports whether pf is a client-side sealed snapshot format
+// (v0.6.0 format 3 or streaming format 4).
+func IsSealedPathFormat(pf int) bool {
+	return pf == PathFormatSealed || pf == PathFormatSealedStream
+}
+
 // SealArchivePartName returns the manifest filename for 1-based archive part i.
 func SealArchivePartName(i int) string {
 	return fmt.Sprintf("%s%04d%s", sealArchivePartPrefix, i, sealArchivePartSuffix)
 }
 
-// SealArchivePartIndex parses a sealed archive part filename and returns its
-// 1-based part number in 1..1000. Anything else returns 0, false.
-func SealArchivePartIndex(name string) (int, bool) {
-	if !strings.HasPrefix(name, sealArchivePartPrefix) || !strings.HasSuffix(name, sealArchivePartSuffix) {
+// parseCanonicalPartNumber parses a canonical 1-based part number with at least
+// four ASCII digits: 0001..9999 for 4 digits, or 10000+ with no leading zero.
+func parseCanonicalPartNumber(mid string) (int, bool) {
+	if len(mid) < 4 {
 		return 0, false
 	}
-	mid := name[len(sealArchivePartPrefix) : len(name)-len(sealArchivePartSuffix)]
-	if len(mid) != 4 {
+	if len(mid) > 4 && mid[0] == '0' {
 		return 0, false
 	}
-	n := 0
-	for i := 0; i < 4; i++ {
-		c := mid[i]
-		if c < '0' || c > '9' {
+	for i := 0; i < len(mid); i++ {
+		if mid[i] < '0' || mid[i] > '9' {
 			return 0, false
 		}
-		n = n*10 + int(c-'0')
 	}
-	if n < 1 || n > sealArchiveMaxParts {
+	n, err := strconv.Atoi(mid)
+	if err != nil || n < 1 {
 		return 0, false
 	}
 	return n, true
 }
 
+// SealArchivePartIndex parses a sealed archive part filename and returns its
+// 1-based positive part number. Anything else returns 0, false.
+func SealArchivePartIndex(name string) (int, bool) {
+	if !strings.HasPrefix(name, sealArchivePartPrefix) || !strings.HasSuffix(name, sealArchivePartSuffix) {
+		return 0, false
+	}
+	mid := name[len(sealArchivePartPrefix) : len(name)-len(sealArchivePartSuffix)]
+	return parseCanonicalPartNumber(mid)
+}
+
+// SealIndexPartName returns the manifest filename for 1-based format-4 piece
+// index part i (seal\pieces-0001.didx, ..., seal\pieces-10000.didx, ...).
+func SealIndexPartName(i int) string {
+	return fmt.Sprintf("%s%04d%s", sealIndexPartPrefix, i, sealIndexPartSuffix)
+}
+
+// SealIndexPartIndex parses a format-4 sealed piece index part filename and
+// returns its 1-based positive part number. Anything else returns 0, false.
+func SealIndexPartIndex(name string) (int, bool) {
+	if !strings.HasPrefix(name, sealIndexPartPrefix) || !strings.HasSuffix(name, sealIndexPartSuffix) {
+		return 0, false
+	}
+	mid := name[len(sealIndexPartPrefix) : len(name)-len(sealIndexPartSuffix)]
+	return parseCanonicalPartNumber(mid)
+}
+
+// IsSealedIndexName reports whether name is a valid sealed piece index filename
+// (either format-3 seal\pieces.didx or format-4 seal\pieces-NNNN.didx).
+func IsSealedIndexName(name string) bool {
+	if name == SealIndexFile {
+		return true
+	}
+	_, ok := SealIndexPartIndex(name)
+	return ok
+}
+
 // IsSealedLayoutName reports whether name belongs to the sealed snapshot layout
-// (seal.blob, seal\pieces.didx, or a valid seal-archive-0001.blob..1000.blob part).
+// (seal.blob, a sealed piece index, or a valid seal-archive-NNNN.blob part).
 func IsSealedLayoutName(name string) bool {
-	if name == SealHeaderFile || name == SealIndexFile {
+	if name == SealHeaderFile || IsSealedIndexName(name) {
 		return true
 	}
 	_, ok := SealArchivePartIndex(name)

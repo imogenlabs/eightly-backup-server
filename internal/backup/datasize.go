@@ -34,28 +34,39 @@ func SnapshotDataSize(snapDir string) int64 {
 			return e.size
 		}
 	}
-	entries, err := os.ReadDir(snapDir)
+	d, err := os.Open(snapDir)
 	if err != nil {
 		return 0
 	}
+	defer d.Close()
+
 	var total int64
 	complete := true
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
+	for {
+		entries, rerr := d.ReadDir(4096)
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := strings.ToLower(e.Name())
+			path := filepath.Join(snapDir, e.Name())
+			var size int64
+			ok := true
+			switch {
+			case strings.HasSuffix(name, ".fidx"):
+				size, ok = fixedIndexDataSize(path)
+			case strings.HasSuffix(name, ".didx"):
+				size, ok = dynamicIndexDataSize(path)
+			}
+			complete = complete && ok
+			total = AddSizes(total, size)
 		}
-		name := strings.ToLower(e.Name())
-		path := filepath.Join(snapDir, e.Name())
-		var size int64
-		ok := true
-		switch {
-		case strings.HasSuffix(name, ".fidx"):
-			size, ok = fixedIndexDataSize(path)
-		case strings.HasSuffix(name, ".didx"):
-			size, ok = dynamicIndexDataSize(path)
+		if rerr == io.EOF {
+			break
 		}
-		complete = complete && ok
-		total = AddSizes(total, size)
+		if rerr != nil {
+			return 0
+		}
 	}
 	// A read that failed may succeed next time, so only a full answer is kept.
 	if complete {

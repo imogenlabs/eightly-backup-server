@@ -85,8 +85,8 @@ func validateSealHeader(h SealHeader) error {
 	if len(h.CheckPublicKey) != ed25519.PublicKeySize {
 		return fmt.Errorf("seal header check_public_key must be %d bytes, got %d", ed25519.PublicKeySize, len(h.CheckPublicKey))
 	}
-	if h.ArchiveParts < 1 || h.ArchiveParts > sealArchiveMaxParts {
-		return fmt.Errorf("seal header archive_parts %d outside allowed range 1..%d", h.ArchiveParts, sealArchiveMaxParts)
+	if h.ArchiveParts < 1 {
+		return fmt.Errorf("seal header archive_parts %d must be at least 1", h.ArchiveParts)
 	}
 	return nil
 }
@@ -131,9 +131,6 @@ func SealArchive(k SealKey, salt []byte, iterations int, plaintext []byte) (head
 	}
 	if len(rawParts) == 0 {
 		rawParts = [][]byte{{}}
-	}
-	if len(rawParts) > sealArchiveMaxParts {
-		return nil, nil, fmt.Errorf("sealed archive requires %d parts, maximum is %d", len(rawParts), sealArchiveMaxParts)
 	}
 
 	archiveSalt, err := NewSealSalt()

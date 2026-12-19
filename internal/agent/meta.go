@@ -1,9 +1,6 @@
 package agent
 
 import (
-	"bufio"
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,8 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/klauspost/compress/zstd"
 )
 
 // A backup keeps, beside each file's contents, what a restore needs to rebuild
@@ -27,20 +22,23 @@ import (
 // which restore only .didx files, ignore them.
 
 const (
-	metaVersion  = 1
-	metaPrefix   = "ebs-meta-"
-	metaSuffix   = ".blob"
-	metaPartSize = 64 << 20 // each part well under the server's 128 MiB blob limit
+	metaVersion = 1
+	metaPrefix  = "ebs-meta-"
+	metaSuffix  = ".blob"
 
-	// Limits on what a restore will read from a server it may not trust.
-	maxMetaBytes     = 2 << 30 // decompressed
+	// Per-record limits on what a restore will read from a server it may not
+	// trust. Total entry count, total part count, and total stream bytes are
+	// unbounded because metadata is streamed.
 	maxMetaLine      = 8 << 20 // one entry, extended attributes included
-	maxMetaEntries   = 20_000_000
-	maxMetaParts     = 9999
 	maxLinkTarget    = 4096
 	maxXattrsPerItem = 1 << 20
 	maxMacACL        = 64 << 10 // one macOS access list, as text
 )
+
+// metaPartSize is the compressed byte target per ebs-meta-NNNN.blob part,
+// well under the server's 128 MiB per-blob limit. Package var so tests can
+// lower it to exercise multi-part streaming.
+var metaPartSize = 64 << 20
 
 // metaHeader is the first line of the metadata. OS is where the backup was
 // made: extended attribute names only mean something on the same system.
@@ -191,42 +189,28 @@ type metaRecorder struct {
 	// soon as the entry cap is passed.
 	maxEntries int
 	limitErr   error
+	// onEntry, when non-nil, streams cleaned entries straight to a caller sink
+	// instead of buffering entries and seen in RAM.
+	onEntry func(metaEntry) error
 }
 
-// add records an entry once: two sources with the same folder name share it.
-// Two sources that put anything else at one path (a folder and a file, two
-// links) are a conflict. Attributes over the per-item limit a restore accepts
-// are left out and counted, so a backup never holds something no restore
-// would accept.
-func (r *metaRecorder) add(e metaEntry) {
-	if r == nil {
-		return
-	}
-	if r.seen == nil {
-		r.seen = map[string]string{}
-	}
-	if k, ok := r.seen[e.Path]; ok {
-		if (k != kindDir || e.Kind != kindDir) && r.conflict == nil {
-			r.conflict = fmt.Errorf("two sources both hold %s (as a %s and a %s); back them up in separate runs, each with its own -id", e.Path, kindName(k), kindName(e.Kind))
-		}
-		return
-	}
-	if r.maxEntries > 0 && len(r.entries) >= r.maxEntries {
-		if r.limitErr == nil {
-			r.limitErr = usageErr("source has more than %d entries; split this into several backups with their own -id", r.maxEntries)
-		}
-		return
-	}
-	r.seen[e.Path] = e.Kind
+// sanitizeMeta drops invalid or oversized Windows fields, macOS ACLs, and
+// extended attributes from e, incrementing rec.droppedAttrs for each dropped
+// attribute when rec is non-nil.
+func sanitizeMeta(e metaEntry, rec *metaRecorder) metaEntry {
 	e.filterWinFields()
 	if e.ACL != nil && (len(*e.ACL) > maxMacACL || strings.ContainsRune(*e.ACL, 0) || !utf8.ValidString(*e.ACL)) {
 		e.ACL = nil
-		r.droppedAttrs++
+		if rec != nil {
+			rec.droppedAttrs++
+		}
 	}
 	for k := range e.Xattrs {
 		if !utf8.ValidString(k) {
 			delete(e.Xattrs, k)
-			r.droppedAttrs++
+			if rec != nil {
+				rec.droppedAttrs++
+			}
 		}
 	}
 	if len(e.Xattrs) > 0 {
@@ -240,15 +224,53 @@ func (r *metaRecorder) add(e metaEntry) {
 			size += len(k) + len(e.Xattrs[k])
 			if size > maxXattrsPerItem {
 				delete(e.Xattrs, k)
-				r.droppedAttrs++
+				if rec != nil {
+					rec.droppedAttrs++
+				}
 			}
 		}
 	}
+	return e
+}
+
+// Two sources that put anything else at one path (a folder and a file, two
+// links) are a conflict. Attributes over the per-item limit a restore accepts
+// are left out and counted, so a backup never holds something no restore
+// would accept.
+func (r *metaRecorder) add(e metaEntry) {
+	if r == nil {
+		return
+	}
+	if r.onEntry == nil {
+		if r.seen == nil {
+			r.seen = map[string]string{}
+		}
+		if k, ok := r.seen[e.Path]; ok {
+			if (k != kindDir || e.Kind != kindDir) && r.conflict == nil {
+				r.conflict = fmt.Errorf("two sources both hold %s (as a %s and a %s); back them up in separate runs, each with its own -id", e.Path, kindName(k), kindName(e.Kind))
+			}
+			return
+		}
+		if r.maxEntries > 0 && len(r.entries) >= r.maxEntries {
+			if r.limitErr == nil {
+				r.limitErr = usageErr("source has more than %d entries; split this into several backups with their own -id", r.maxEntries)
+			}
+			return
+		}
+		r.seen[e.Path] = e.Kind
+	}
+	e = sanitizeMeta(e, r)
 	switch e.Kind {
 	case kindLink:
 		r.links++
 	case kindDir:
 		r.dirs++
+	}
+	if r.onEntry != nil {
+		if err := r.onEntry(e); err != nil && r.conflict == nil {
+			r.conflict = err
+		}
+		return
 	}
 	r.entries = append(r.entries, e)
 }
@@ -270,12 +292,26 @@ func infoEntry(p, kind string, fi os.FileInfo) metaEntry {
 func metaPartName(i int) string { return fmt.Sprintf("%s%04d%s", metaPrefix, i+1, metaSuffix) }
 
 // metaPartIndex reports which part a manifest file is, counting from 0.
+// Canonical names are ebs-meta-0001.blob..ebs-meta-9999.blob and
+// ebs-meta-10000.blob+ (no leading zero past 4 digits), with no upper cap.
 func metaPartIndex(name string) (int, bool) {
 	if !strings.HasPrefix(name, metaPrefix) || !strings.HasSuffix(name, metaSuffix) {
 		return 0, false
 	}
-	n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, metaPrefix), metaSuffix))
-	if err != nil || n < 1 || n > maxMetaParts {
+	mid := name[len(metaPrefix) : len(name)-len(metaSuffix)]
+	if len(mid) < 4 {
+		return 0, false
+	}
+	if len(mid) > 4 && mid[0] == '0' {
+		return 0, false
+	}
+	for i := 0; i < len(mid); i++ {
+		if mid[i] < '0' || mid[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(mid)
+	if err != nil || n < 1 {
 		return 0, false
 	}
 	return n - 1, true
@@ -285,18 +321,6 @@ func metaPartIndex(name string) (int, bool) {
 // what a restore will read, so the backup stops rather than store it.
 var errMetaTooLarge = errors.New("the list of folders, links and permissions is too large to store; back up fewer items per run")
 
-// countingWriter counts what passes through it.
-type countingWriter struct {
-	w io.Writer
-	n int64
-}
-
-func (c *countingWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	c.n += int64(n)
-	return n, err
-}
-
 // encodeMeta writes the entries as compressed JSON lines, split into parts. It
 // enforces the limits decodeMeta applies, so a backup never stores metadata a
 // restore would refuse.
@@ -305,93 +329,38 @@ func encodeMeta(goos string, entries []metaEntry) ([][]byte, error) {
 }
 
 func encodeMetaWith(h metaHeader, entries []metaEntry) ([][]byte, error) {
-	h.V = metaVersion
-	if len(entries) > maxMetaEntries {
-		return nil, errMetaTooLarge
-	}
-	var buf bytes.Buffer
-	zw, err := zstd.NewWriter(&buf, zstd.WithEncoderLevel(zstd.SpeedDefault))
+	var parts [][]byte
+	w, err := newMetaStreamWriter(h, func(_ int, partData []byte) error {
+		parts = append(parts, append([]byte(nil), partData...))
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	cw := &countingWriter{w: zw}
-	enc := json.NewEncoder(cw)
-	if err := enc.Encode(h); err != nil {
-		return nil, err
-	}
 	for _, e := range entries {
-		before := cw.n
-		if err := enc.Encode(e.toWire()); err != nil {
+		if err := w.WriteEntry(e); err != nil {
+			w.Abort()
 			return nil, err
 		}
-		if cw.n-before > maxMetaLine || cw.n > maxMetaBytes {
-			return nil, errMetaTooLarge
-		}
 	}
-	if err := zw.Close(); err != nil {
+	if err := w.Close(); err != nil {
 		return nil, err
-	}
-	all := buf.Bytes()
-	var parts [][]byte
-	for len(all) > 0 {
-		n := min(len(all), metaPartSize)
-		parts = append(parts, all[:n])
-		all = all[n:]
-	}
-	if len(parts) > maxMetaParts {
-		return nil, fmt.Errorf("the list of folders, links and permissions is too large to store (%d parts)", len(parts))
 	}
 	return parts, nil
 }
 
-// decodeMeta reads compressed JSON lines, refusing anything over the limits or
-// any entry whose path or target is unsafe.
+// decodeMeta reads compressed JSON lines into a map, enforcing per-record
+// bounds (maxMetaLine and zstd decoder window) with no total byte or entry cap.
 func decodeMeta(r io.Reader) (metaHeader, map[string]metaEntry, error) {
-	var h metaHeader
-	zr, err := zstd.NewReader(r, zstd.WithDecoderMaxMemory(64<<20))
-	if err != nil {
-		return h, nil, err
-	}
-	defer zr.Close()
-	sc := bufio.NewScanner(&capReader{r: zr, left: maxMetaBytes})
-	sc.Buffer(make([]byte, 64<<10), maxMetaLine)
-	if !sc.Scan() {
-		if err := sc.Err(); err != nil {
-			return h, nil, err
-		}
-		return h, nil, errors.New("empty")
-	}
-	if err := json.Unmarshal(sc.Bytes(), &h); err != nil {
-		return h, nil, fmt.Errorf("header: %w", err)
-	}
-	if h.V != metaVersion {
-		return h, nil, fmt.Errorf("version %d is newer than this agent understands", h.V)
-	}
 	out := map[string]metaEntry{}
-	for sc.Scan() {
-		if len(out) >= maxMetaEntries {
-			return h, nil, errors.New("too many entries")
-		}
-		var e metaEntry
-		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
-			return h, nil, err
-		}
-		e = e.fromWire()
-		e.filterWinFields()
-		if err := checkMetaEntry(e); err != nil {
-			if e.Kind == kindLink && runtime.GOOS == "windows" {
-				h.SkippedLinks++
-				h.SkippedLinkPaths = append(h.SkippedLinkPaths, e.Path)
-				continue
-			}
-			return h, nil, err
-		}
+	h, err := decodeMetaStreamForOS(r, runtime.GOOS, func(e metaEntry) error {
 		if _, dup := out[e.Path]; dup {
-			return h, nil, fmt.Errorf("%q is listed twice", e.Path)
+			return fmt.Errorf("%q is listed twice", e.Path)
 		}
 		out[e.Path] = e
-	}
-	if err := sc.Err(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return h, nil, err
 	}
 	return h, out, nil
@@ -400,8 +369,9 @@ func decodeMeta(r io.Reader) (metaHeader, map[string]metaEntry, error) {
 // capReader reads at most left bytes and then fails, so data over the limit is
 // an error rather than a stream that seems to end early.
 type capReader struct {
-	r    io.Reader
-	left int64
+	r        io.Reader
+	left     int64
+	hitLimit bool
 }
 
 func (c *capReader) Read(p []byte) (int, error) {
@@ -409,12 +379,13 @@ func (c *capReader) Read(p []byte) (int, error) {
 		var one [1]byte
 		n, err := c.r.Read(one[:])
 		if n > 0 {
+			c.hitLimit = true
 			return 0, errMetaTooLarge
 		}
-		if err != nil && err != io.EOF {
+		if err != nil {
 			return 0, err
 		}
-		return 0, io.EOF
+		return 0, nil
 	}
 	if int64(len(p)) > c.left {
 		p = p[:c.left]
@@ -422,6 +393,44 @@ func (c *capReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.left -= int64(n)
 	return n, err
+}
+
+// canSkipWindowsLink reports whether a symlink entry that failed Windows path
+// or link-target checks may be safely skipped on Windows rather than failing
+// the restore. It still refuses unsafe/traversal paths, NUL bytes, oversized
+// link targets, and malformed metadata fields.
+func canSkipWindowsLink(e metaEntry) bool {
+	if e.Kind != kindLink || !validRestorePathForOS(e.Path, "linux") {
+		return false
+	}
+	if e.Target != "" && (len(e.Target) > maxLinkTarget || strings.ContainsRune(e.Target, 0)) {
+		return false
+	}
+	if e.Hard != "" {
+		return false
+	}
+	if e.Mode != nil && *e.Mode&^0o7777 != 0 {
+		return false
+	}
+	if (e.UID != nil && *e.UID < 0) || (e.GID != nil && *e.GID < 0) {
+		return false
+	}
+	if len(e.SD) > 0 {
+		if err := checkSD(e.SD); err != nil {
+			return false
+		}
+	}
+	if e.ACL != nil && (len(*e.ACL) > maxMacACL || strings.ContainsRune(*e.ACL, 0)) {
+		return false
+	}
+	size := 0
+	for k, v := range e.Xattrs {
+		size += len(k) + len(v)
+		if k == "" || strings.ContainsRune(k, 0) {
+			return false
+		}
+	}
+	return size <= maxXattrsPerItem
 }
 
 func checkMetaEntry(e metaEntry) error {

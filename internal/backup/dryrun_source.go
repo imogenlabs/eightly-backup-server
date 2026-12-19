@@ -3,6 +3,7 @@ package backup
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -79,6 +80,43 @@ func (s *DryRunSource) GetManifest(_, typ, id, ts string) (*chunkfmt.Manifest, e
 	return m, nil
 }
 
+// StreamManifest streams a snapshot's index.json one ManifestFile at a time
+// without holding the full file list in memory, checking the HMAC signature
+// when a datastore master key is present.
+func (s *DryRunSource) StreamManifest(_, typ, id, ts string, onFile func(chunkfmt.ManifestFile) error) (*chunkfmt.Manifest, error) {
+	snapDir, err := s.snapshotDir(typ, id, ts)
+	if err != nil {
+		return nil, err
+	}
+	mk, hasKey, err := s.masterKey()
+	if err != nil {
+		return nil, fmt.Errorf("load datastore key: %w", err)
+	}
+	if hasKey {
+		// Pass 1: read header fields without emitting to caller yet, then verify
+		// the HMAC by streaming index.json directly from disk in O(1) RAM.
+		hdr, filesNonNull, err := chunkfmt.StreamManifest(snapDir, nil)
+		if err != nil {
+			return nil, fmt.Errorf("read manifest: %w", err)
+		}
+		iter := func(emit func(chunkfmt.ManifestFile) error) error {
+			_, _, serr := chunkfmt.StreamManifest(snapDir, emit)
+			return serr
+		}
+		if err := chunkfmt.EnforceManifestSignatureStream(hdr, filesNonNull, iter, mk.HMACKey(), chunkfmt.RequireSignedManifests()); err != nil {
+			return nil, fmt.Errorf("manifest integrity check failed: %w", err)
+		}
+	}
+	m, filesNonNull, err := chunkfmt.StreamManifest(snapDir, onFile)
+	if err != nil {
+		return nil, fmt.Errorf("read manifest: %w", err)
+	}
+	if filesNonNull {
+		m.Files = []chunkfmt.ManifestFile{}
+	}
+	return m, nil
+}
+
 // GetFile reads one index or metadata file from a snapshot directory.
 func (s *DryRunSource) GetFile(_, typ, id, ts, filename string) ([]byte, error) {
 	snapDir, err := s.snapshotDir(typ, id, ts)
@@ -94,6 +132,42 @@ func (s *DryRunSource) GetFile(_, typ, id, ts, filename string) ([]byte, error) 
 	}
 	defer root.Close()
 	return root.ReadFile(filename)
+}
+
+type rootFileCloser struct {
+	*os.File
+	root *os.Root
+}
+
+func (r *rootFileCloser) Close() error {
+	ferr := r.File.Close()
+	rerr := r.root.Close()
+	if ferr != nil {
+		return ferr
+	}
+	return rerr
+}
+
+// GetFileStream opens one index or metadata file from a snapshot directory for
+// streaming without buffering the entire file in memory.
+func (s *DryRunSource) GetFileStream(_, typ, id, ts, filename string) (io.ReadCloser, error) {
+	snapDir, err := s.snapshotDir(typ, id, ts)
+	if err != nil {
+		return nil, err
+	}
+	if filename == "" || filepath.Base(filename) != filename || strings.Contains(filename, "..") || strings.ContainsAny(filename, `/\`) {
+		return nil, fmt.Errorf("invalid filename %q", filename)
+	}
+	root, err := os.OpenRoot(snapDir)
+	if err != nil {
+		return nil, err
+	}
+	f, err := root.Open(filename)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	return &rootFileCloser{File: f, root: root}, nil
 }
 
 // GetChunk opens (decrypting and decompressing) and SHA-256 verifies a chunk

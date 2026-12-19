@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -129,4 +130,54 @@ func ReadFixedIndex(r io.Reader) (FixedIndexHeader, [][32]byte, error) {
 	}
 
 	return header, digests, nil
+}
+
+// StreamFixedIndex streams an EBS .fidx binary index in O(1) RAM without
+// capping the number of chunks. Because no slice is allocated up front, a
+// crafted header claiming an enormous chunk count without matching payload
+// fails immediately on the first short read without exhausting memory.
+func StreamFixedIndex(r io.Reader, onDigest func([32]byte) error) (FixedIndexHeader, error) {
+	br, ok := r.(*bufio.Reader)
+	if !ok {
+		br = bufio.NewReaderSize(r, 64<<10)
+	}
+
+	var buf [fixedIndexHeaderSize]byte
+	if _, err := io.ReadFull(br, buf[:]); err != nil {
+		return FixedIndexHeader{}, fmt.Errorf("read fidx header: %w", err)
+	}
+
+	var header FixedIndexHeader
+	copy(header.Magic[:], buf[0:8])
+	header.Version = binary.LittleEndian.Uint32(buf[8:12])
+	header.ChunkSize = binary.LittleEndian.Uint64(buf[12:20])
+	header.TotalSize = binary.LittleEndian.Uint64(buf[20:28])
+	copy(header.IndexCsum[:], buf[28:60])
+	copy(header.UUID[:], buf[60:76])
+	header.Ctime = int64(binary.LittleEndian.Uint64(buf[76:84]))
+
+	if header.Magic != FixedIndexMagic {
+		return header, fmt.Errorf("invalid fidx magic: %x", header.Magic)
+	}
+	if header.ChunkSize == 0 {
+		return header, fmt.Errorf("fidx chunk size is zero")
+	}
+
+	numChunks := header.TotalSize / header.ChunkSize
+	if header.TotalSize%header.ChunkSize != 0 {
+		numChunks++
+	}
+
+	var d [32]byte
+	for i := uint64(0); i < numChunks; i++ {
+		if _, err := io.ReadFull(br, d[:]); err != nil {
+			return header, fmt.Errorf("read fidx digest %d: %w", i, err)
+		}
+		if onDigest != nil {
+			if err := onDigest(d); err != nil {
+				return header, err
+			}
+		}
+	}
+	return header, nil
 }

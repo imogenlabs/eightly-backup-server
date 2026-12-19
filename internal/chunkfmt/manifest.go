@@ -1,13 +1,16 @@
 package chunkfmt
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"time"
 )
@@ -165,15 +168,23 @@ func BuildManifest(snapDir string, backupType, backupID string, backupTime time.
 		if err != nil {
 			return nil, err
 		}
-		data, err := os.ReadFile(filepath.Join(snapDir, e.Name()))
+		f, err := os.Open(filepath.Join(snapDir, e.Name()))
 		if err != nil {
 			return nil, err
 		}
-		h := sha256.Sum256(data)
+		h := sha256.New()
+		_, copyErr := io.Copy(h, f)
+		closeErr := f.Close()
+		if copyErr != nil {
+			return nil, copyErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
 		m.Files = append(m.Files, ManifestFile{
 			Filename: e.Name(),
 			Size:     info.Size(),
-			CSum:     hex.EncodeToString(h[:]),
+			CSum:     hex.EncodeToString(h.Sum(nil)),
 		})
 		m.TotalSize += info.Size()
 	}
@@ -258,4 +269,283 @@ func VerifyManifestSignature(m *Manifest, key [32]byte) error {
 	}
 
 	return nil
+}
+
+// EnforceManifestSignatureStream is the O(1)-RAM streaming equivalent of
+// EnforceManifestSignature. It computes the exact HMAC-SHA256 of json.Marshal(m)
+// (with Signature and KeyFingerprint cleared) by streaming ManifestFile entries
+// from iterFiles instead of holding m.Files in memory.
+func EnforceManifestSignatureStream(m *Manifest, filesNonNull bool, iterFiles func(emit func(ManifestFile) error) error, key [32]byte, requireSigned bool) error {
+	if m.Signature == "" {
+		if requireSigned {
+			return ErrManifestUnsigned
+		}
+		return nil
+	}
+	return VerifyManifestSignatureStream(m, filesNonNull, iterFiles, key)
+}
+
+// VerifyManifestSignatureStream verifies the HMAC-SHA256 signature on m while
+// streaming its Files slice from iterFiles in O(1) RAM.
+func VerifyManifestSignatureStream(m *Manifest, filesNonNull bool, iterFiles func(emit func(ManifestFile) error) error, key [32]byte) error {
+	if m.Signature == "" {
+		return fmt.Errorf("manifest has no signature")
+	}
+	mac := hmac.New(sha256.New, key[:])
+	if err := writeManifestForSigning(mac, m, filesNonNull, iterFiles); err != nil {
+		return fmt.Errorf("marshal manifest for verification: %w", err)
+	}
+	expected := hex.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(expected), []byte(m.Signature)) {
+		return fmt.Errorf("manifest signature verification failed")
+	}
+	expectedFP := KeyFingerprint(key)
+	if m.KeyFingerprint != "" && m.KeyFingerprint != expectedFP {
+		return fmt.Errorf("key fingerprint mismatch: manifest has %s, current key is %s", m.KeyFingerprint, expectedFP)
+	}
+	return nil
+}
+
+func isSimpleJSONASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' || b == '<' || b == '>' || b == '&' {
+			return false
+		}
+	}
+	return true
+}
+
+func appendJSONString(dst []byte, s string) ([]byte, error) {
+	if isSimpleJSONASCII(s) {
+		dst = append(dst, '"')
+		dst = append(dst, s...)
+		dst = append(dst, '"')
+		return dst, nil
+	}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
+	return append(dst, raw...), nil
+}
+
+func writeManifestForSigning(w io.Writer, m *Manifest, filesNonNull bool, iterFiles func(emit func(ManifestFile) error) error) error {
+	btJSON, err := json.Marshal(m.BackupType)
+	if err != nil {
+		return err
+	}
+	idJSON, err := json.Marshal(m.BackupID)
+	if err != nil {
+		return err
+	}
+	timeJSON, err := json.Marshal(m.BackupTime)
+	if err != nil {
+		return err
+	}
+	createdJSON, err := json.Marshal(m.CreatedAt)
+	if err != nil {
+		return err
+	}
+
+	buf := make([]byte, 0, 64<<10)
+	flush := func() error {
+		if len(buf) == 0 {
+			return nil
+		}
+		_, werr := w.Write(buf)
+		buf = buf[:0]
+		return werr
+	}
+
+	buf = append(buf, `{"backup_type":`...)
+	buf = append(buf, btJSON...)
+	buf = append(buf, `,"backup_id":`...)
+	buf = append(buf, idJSON...)
+	buf = append(buf, `,"backup_time":`...)
+	buf = append(buf, timeJSON...)
+	buf = append(buf, `,"files":`...)
+
+	if !filesNonNull {
+		buf = append(buf, "null"...)
+	} else {
+		buf = append(buf, '[')
+		first := true
+		if iterFiles != nil {
+			if err := iterFiles(func(mf ManifestFile) error {
+				if !first {
+					buf = append(buf, ',')
+				}
+				first = false
+				buf = append(buf, `{"filename":`...)
+				var aerr error
+				buf, aerr = appendJSONString(buf, mf.Filename)
+				if aerr != nil {
+					return aerr
+				}
+				buf = append(buf, `,"size":`...)
+				buf = strconv.AppendInt(buf, mf.Size, 10)
+				buf = append(buf, `,"csum":`...)
+				buf, aerr = appendJSONString(buf, mf.CSum)
+				if aerr != nil {
+					return aerr
+				}
+				buf = append(buf, '}')
+				if len(buf) >= 32<<10 {
+					return flush()
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		buf = append(buf, ']')
+	}
+
+	buf = append(buf, `,"chunk_count":`...)
+	buf = strconv.AppendInt(buf, m.ChunkCount, 10)
+	buf = append(buf, `,"total_size":`...)
+	buf = strconv.AppendInt(buf, m.TotalSize, 10)
+	buf = append(buf, `,"created_at":`...)
+	buf = append(buf, createdJSON...)
+	buf = append(buf, `,"encrypted":`...)
+	if m.Encrypted {
+		buf = append(buf, "true"...)
+	} else {
+		buf = append(buf, "false"...)
+	}
+	if m.PathFormat != 0 {
+		buf = append(buf, `,"path_format":`...)
+		buf = strconv.AppendInt(buf, int64(m.PathFormat), 10)
+	}
+	buf = append(buf, '}')
+	return flush()
+}
+
+// StreamManifest opens dir/index.json and streams its ManifestFile entries one
+// at a time to onFile without materializing Manifest.Files in memory. It
+// returns the Manifest metadata (with Files left empty) and whether the JSON
+// "files" field was a non-null array.
+func StreamManifest(dir string, onFile func(ManifestFile) error) (*Manifest, bool, error) {
+	f, err := os.Open(filepath.Join(dir, "index.json"))
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	return StreamManifestReader(f, onFile)
+}
+
+// StreamManifestReader decodes a raw manifest JSON object from r one
+// ManifestFile at a time without materializing Manifest.Files in memory.
+func StreamManifestReader(r io.Reader, onFile func(ManifestFile) error) (*Manifest, bool, error) {
+	dec := json.NewDecoder(r)
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false, err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return nil, false, fmt.Errorf("parse manifest: expected JSON object")
+	}
+	var (
+		m            Manifest
+		filesNonNull bool
+	)
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			return nil, false, err
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			return nil, false, fmt.Errorf("parse manifest: expected object key")
+		}
+		switch key {
+		case "backup_type":
+			if err := dec.Decode(&m.BackupType); err != nil {
+				return nil, false, err
+			}
+		case "backup_id":
+			if err := dec.Decode(&m.BackupID); err != nil {
+				return nil, false, err
+			}
+		case "backup_time":
+			var bt time.Time
+			if err := dec.Decode(&bt); err != nil {
+				return nil, false, err
+			}
+			m.BackupTime = bt
+		case "files":
+			ftok, err := dec.Token()
+			if err != nil {
+				return nil, false, err
+			}
+			if ftok == nil {
+				filesNonNull = false
+				continue
+			}
+			if d, ok := ftok.(json.Delim); !ok || d != '[' {
+				return nil, false, fmt.Errorf("parse manifest: expected files array")
+			}
+			filesNonNull = true
+			for dec.More() {
+				var mf ManifestFile
+				if err := dec.Decode(&mf); err != nil {
+					return nil, false, err
+				}
+				if onFile != nil {
+					if err := onFile(mf); err != nil {
+						return nil, false, err
+					}
+				}
+			}
+			if _, err := dec.Token(); err != nil { // closing ']'
+				return nil, false, err
+			}
+		case "chunk_count":
+			if err := dec.Decode(&m.ChunkCount); err != nil {
+				return nil, false, err
+			}
+		case "total_size":
+			if err := dec.Decode(&m.TotalSize); err != nil {
+				return nil, false, err
+			}
+		case "created_at":
+			var ct time.Time
+			if err := dec.Decode(&ct); err != nil {
+				return nil, false, err
+			}
+			m.CreatedAt = ct
+		case "signature":
+			if err := dec.Decode(&m.Signature); err != nil {
+				return nil, false, err
+			}
+		case "key_fingerprint":
+			if err := dec.Decode(&m.KeyFingerprint); err != nil {
+				return nil, false, err
+			}
+		case "encrypted":
+			if err := dec.Decode(&m.Encrypted); err != nil {
+				return nil, false, err
+			}
+		case "path_format":
+			if err := dec.Decode(&m.PathFormat); err != nil {
+				return nil, false, err
+			}
+		default:
+			var discard json.RawMessage
+			if err := dec.Decode(&discard); err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil { // closing '}'
+		return nil, false, err
+	}
+	if tok, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return nil, false, fmt.Errorf("parse manifest: unexpected trailing token %v", tok)
+		}
+		return nil, false, err
+	}
+	return &m, filesNonNull, nil
 }

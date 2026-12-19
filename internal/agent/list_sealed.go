@@ -30,40 +30,62 @@ func (e SealedFileEntry) MarshalJSON() ([]byte, error) {
 	return json.Marshal(w)
 }
 
-// List opens a sealed backup (path_format 3) with the caller's sealing password
-// or recovery key and returns every file in the backup, sorted by path.
-// On an unsealed backup it refuses and directs the owner to the dashboard's
-// file list; on a sealed backup without a key source it returns ErrSealKeyRequired.
+// List opens a sealed backup (path_format 3 or 4) with the caller's sealing
+// password or recovery key and returns every file in the backup, sorted by
+// path. For very large backups, prefer ListStream to avoid buffering all file
+// entries in memory.
 func List(cfg Config, timestamp string) ([]SealedFileEntry, error) {
+	var out []SealedFileEntry
+	if err := ListStream(cfg, timestamp, func(e SealedFileEntry) error {
+		out = append(out, e)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []SealedFileEntry{}
+	}
+	return out, nil
+}
+
+// ListStream opens a sealed backup (path_format 3 or 4) with the caller's
+// sealing password or recovery key and streams every file entry in sorted path
+// order to emit. On an unsealed backup it refuses and directs the owner to the
+// dashboard's file list; without a key source it returns ErrSealKeyRequired.
+func ListStream(cfg Config, timestamp string, emit func(SealedFileEntry) error) error {
 	id := cfg.BackupID
 	if id == "" {
 		id = hostname()
 	}
 	c := newRestoreClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
-	manifest, ts, err := resolveSnapshotManifest(c, cfg.Datastore, "host", id, timestamp)
+	manifest, ts, err := resolveSnapshotManifestForSealed(c, cfg.Datastore, "host", id, timestamp, true)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	if manifest.PathFormat != chunkfmt.PathFormatSealed {
+	if !chunkfmt.IsSealedPathFormat(manifest.PathFormat) {
 		for _, mf := range manifest.Files {
 			if chunkfmt.IsSealedLayoutName(mf.Filename) {
-				return nil, fmt.Errorf("refusing to list: manifest contains sealed backup file %q under path format %d", mf.Filename, manifest.PathFormat)
+				return fmt.Errorf("refusing to list: manifest contains sealed backup file %q under path format %d", mf.Filename, manifest.PathFormat)
 			}
 		}
 		if hasSealKeySource(cfg) {
-			return nil, unsealedBackupWithKeyErr(cfg, "list")
+			return unsealedBackupWithKeyErr(cfg, "list")
 		}
-		return nil, errors.New("this backup is not sealed; use the dashboard's file list")
+		return errors.New("this backup is not sealed; use the dashboard's file list")
 	}
 
 	if !hasSealKeySource(cfg) {
-		return nil, ErrSealKeyRequired
+		return ErrSealKeyRequired
+	}
+
+	if manifest.PathFormat == chunkfmt.PathFormatSealedStream {
+		return listSealedStream(c, cfg, "host", id, ts, manifest, emit)
 	}
 
 	opened, err := openSealedBackup(c, cfg, "host", id, ts, manifest)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	// Run the same restore-plan validation so a tampered archive is refused on list too.
@@ -72,13 +94,16 @@ func List(cfg Config, timestamp string) ([]SealedFileEntry, error) {
 		allFiles[i] = restoreFile{rel: f.Path}
 	}
 	if _, err := planRestore(allFiles, opened.meta, runtime.GOOS != "windows"); err != nil {
-		return nil, fmt.Errorf("refusing to list: %w", err)
+		return fmt.Errorf("refusing to list: %w", err)
 	}
 
 	sorted := sortedSealedFiles(opened.archive.Files)
-	out := make([]SealedFileEntry, len(sorted))
-	for i, f := range sorted {
-		out[i] = SealedFileEntry{Path: f.Path, Size: f.Size}
+	for _, f := range sorted {
+		if emit != nil {
+			if err := emit(SealedFileEntry{Path: f.Path, Size: f.Size}); err != nil {
+				return err
+			}
+		}
 	}
-	return out, nil
+	return nil
 }

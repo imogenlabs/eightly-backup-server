@@ -3,6 +3,8 @@ package agent
 import (
 	"archive/tar"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -20,18 +22,17 @@ func TestBackupSealed_StreamedVolumeDirsAndLinksStopAtEntryCap(t *testing.T) {
 	const password = "volume-entry-cap-password"
 	cfgFile, pwFile, _ := setupSealForTest(t, password)
 
-	runCase := func(t *testing.T, headers []*tar.Header) {
+	runCase := func(t *testing.T, headers []*tar.Header, wantFolders, wantLinks int) {
 		t.Helper()
 		srv, cfg := newFakeSealedServer(t)
 		cfg.SealConfigFile = cfgFile
 		cfg.SealPasswordFile = pwFile
 
 		oldCap := maxSealedEntries
-		maxSealedEntries = 5
+		maxSealedEntries = 5 // old entry cap is no longer enforced
 		defer func() { maxSealedEntries = oldCap }()
 
 		volTar := tarOf(t, headers...)
-		totalLen := int64(volTar.Len())
 		cr := &countingReader{r: volTar}
 
 		savedCollect := collectVolumeFn
@@ -50,20 +51,16 @@ func TestBackupSealed_StreamedVolumeDirsAndLinksStopAtEntryCap(t *testing.T) {
 		}
 
 		cfg.Volumes = []string{"many_entries"}
-		_, err := Backup(cfg, nil)
-		if err == nil || !errors.Is(err, ErrUsage) {
-			t.Fatalf("over entry cap: want ErrUsage, got %v", err)
+		res, err := Backup(cfg, nil)
+		if err != nil {
+			t.Fatalf("streamed volume over old entry cap failed: %v", err)
 		}
-		if !strings.Contains(err.Error(), "split this into several backups with their own -id") {
-			t.Fatalf("over entry cap error = %q", err.Error())
+		if res.Folders != wantFolders || res.Links != wantLinks {
+			t.Fatalf("result = %+v, want folders=%d links=%d", res, wantFolders, wantLinks)
 		}
 		sess := srv.lastSession()
-		if sess == nil || sess.Finished || !sess.Canceled {
-			t.Fatalf("expected canceled unfinished session, got %+v", sess)
-		}
-		// Must stop as soon as the 5-entry cap is passed instead of reading the whole stream.
-		if cr.read >= totalLen/2 {
-			t.Fatalf("stream kept reading past entry cap: read %d of %d bytes", cr.read, totalLen)
+		if sess == nil || !sess.Finished || sess.Canceled || sess.PathFormat != chunkfmt.PathFormatSealedStream {
+			t.Fatalf("expected finished format-4 session, got %+v", sess)
 		}
 	}
 
@@ -76,7 +73,7 @@ func TestBackupSealed_StreamedVolumeDirsAndLinksStopAtEntryCap(t *testing.T) {
 				Mode:     0o755,
 			})
 		}
-		runCase(t, headers)
+		runCase(t, headers, 61, 0)
 	})
 
 	t.Run("symlinks and hard-linked symlinks", func(t *testing.T) {
@@ -99,7 +96,7 @@ func TestBackupSealed_StreamedVolumeDirsAndLinksStopAtEntryCap(t *testing.T) {
 				})
 			}
 		}
-		runCase(t, headers)
+		runCase(t, headers, 1, 61)
 	})
 }
 
@@ -224,7 +221,7 @@ func TestHelperFileReader_EarlyCloseStopsHelperProcess(t *testing.T) {
 
 func TestSealedPieceStream_EmitPieceCapReturnsUsageError(t *testing.T) {
 	oldCap := maxSealedArchivePieces
-	maxSealedArchivePieces = 1
+	maxSealedArchivePieces = 1 // old total piece cap is no longer enforced
 	defer func() { maxSealedArchivePieces = oldCap }()
 
 	var key chunkfmt.SealKey
@@ -239,13 +236,16 @@ func TestSealedPieceStream_EmitPieceCapReturnsUsageError(t *testing.T) {
 	if err := s.emitPiece([]byte("first piece")); err != nil {
 		t.Fatalf("first emitPiece: %v", err)
 	}
-	err := s.emitPiece([]byte("second piece exceeds cap"))
-	if err == nil || !errors.Is(err, ErrUsage) {
-		t.Fatalf("second emitPiece err = %v, want ErrUsage", err)
+	if err := s.emitPiece([]byte("second piece past old total cap")); err != nil {
+		t.Fatalf("second emitPiece refused past old cap: %v", err)
 	}
-	if !strings.Contains(err.Error(), "larger than one sealed backup can hold (about 1 TB)") ||
-		!strings.Contains(err.Error(), "split it into several backups with their own -id") {
-		t.Fatalf("second emitPiece err = %q, want size-refusal wording with split-by-id advice", err.Error())
+	if s.chunksTotal != 2 || len(s.archivePieces) != 2 {
+		t.Fatalf("got chunksTotal=%d archivePieces=%d, want 2 and 2", s.chunksTotal, len(s.archivePieces))
+	}
+
+	// The per-piece plaintext bound must still be enforced.
+	if err := s.emitPiece(make([]byte, chunkfmt.MaxSealedPiecePlaintext+1)); err == nil {
+		t.Fatal("emitPiece accepted plaintext larger than MaxSealedPiecePlaintext")
 	}
 }
 
@@ -312,24 +312,15 @@ func TestBackupSealed_StreamedVolumeHardLink(t *testing.T) {
 	}
 
 	sess := srv.lastSession()
-	if sess == nil || !sess.Finished {
-		t.Fatalf("session not finished: %+v", sess)
+	if sess == nil || !sess.Finished || sess.PathFormat != chunkfmt.PathFormatSealedStream {
+		t.Fatalf("session not finished as format 4: %+v", sess)
 	}
 	rkRaw, _ := os.ReadFile(rkFile)
 	rk, err := chunkfmt.ParseSealRecoveryKey(string(rkRaw))
 	if err != nil {
 		t.Fatal(err)
 	}
-	plainArchive, err := chunkfmt.OpenArchive(rk, sess.Files[chunkfmt.SealHeaderFile], func(i int) ([]byte, error) {
-		return sess.Files[chunkfmt.SealArchivePartName(i)], nil
-	})
-	if err != nil {
-		t.Fatalf("OpenArchive: %v", err)
-	}
-	arch, meta, err := decodeSealedArchive(plainArchive, sess.BackupType, sess.BackupID, sess.BackupTime)
-	if err != nil {
-		t.Fatalf("decodeSealedArchive: %v", err)
-	}
+	arch, meta := openSealedStreamForTest(t, rk, sess)
 	if len(arch.Files) != 2 {
 		t.Fatalf("archive files = %+v, want 2", arch.Files)
 	}
@@ -338,5 +329,64 @@ func TestBackupSealed_StreamedVolumeHardLink(t *testing.T) {
 	}
 	if aliasMeta, ok := meta["volume/hlvol/alias.txt"]; !ok || aliasMeta.Hard != "volume/hlvol/orig.txt" {
 		t.Fatalf("alias metadata = %+v (ok=%v), want Hard=volume/hlvol/orig.txt", aliasMeta, ok)
+	}
+
+	// Restore the format-4 backup and prove the streamed Docker volume hard link
+	// comes back as a real hard link with the original contents.
+	bt, err := time.Parse(time.RFC3339, sess.BackupTime)
+	if err != nil {
+		t.Fatalf("backup time %q: %v", sess.BackupTime, err)
+	}
+	manifest := &chunkfmt.Manifest{
+		BackupType: sess.BackupType,
+		BackupID:   sess.BackupID,
+		BackupTime: bt,
+		PathFormat: chunkfmt.PathFormatSealedStream,
+	}
+	for name, data := range sess.Files {
+		sum := sha256.Sum256(data)
+		manifest.Files = append(manifest.Files, chunkfmt.ManifestFile{
+			Filename: name,
+			Size:     int64(len(data)),
+			CSum:     hex.EncodeToString(sum[:]),
+		})
+	}
+	fx := &sealedFixture{
+		datastore:  cfg.Datastore,
+		backupType: sess.BackupType,
+		backupID:   sess.BackupID,
+		backupTime: sess.BackupTime,
+		manifest:   manifest,
+		files:      sess.Files,
+		chunks:     srv.chunks,
+		pieceHits:  map[string]int{},
+	}
+	rcfg, _ := fx.serve(t)
+	rcfg.SealPasswordFile = pwFile
+	dest := filepath.Join(t.TempDir(), "restored")
+	rres, err := RestoreWithOptions(rcfg, RestoreOptions{Dest: dest}, nil)
+	if err != nil {
+		t.Fatalf("format-4 restore of streamed volume hard link: %v", err)
+	}
+	origPath := filepath.Join(dest, "volume", "hlvol", "orig.txt")
+	aliasPath := filepath.Join(dest, "volume", "hlvol", "alias.txt")
+	gotOrig, err := os.ReadFile(origPath)
+	if err != nil || !bytes.Equal(gotOrig, body) {
+		t.Fatalf("restored orig.txt = (%q, %v), want %q", gotOrig, err, body)
+	}
+	gotAlias, err := os.ReadFile(aliasPath)
+	if err != nil || !bytes.Equal(gotAlias, body) {
+		t.Fatalf("restored alias.txt = (%q, %v), want %q", gotAlias, err, body)
+	}
+	fiOrig, err := os.Lstat(origPath)
+	if err != nil {
+		t.Fatalf("Lstat orig.txt: %v", err)
+	}
+	fiAlias, err := os.Lstat(aliasPath)
+	if err != nil {
+		t.Fatalf("Lstat alias.txt: %v", err)
+	}
+	if !os.SameFile(fiOrig, fiAlias) || rres.HardLinks != 1 {
+		t.Fatalf("streamed volume hard link did not restore as hard link (SameFile=%v, HardLinks=%d)", os.SameFile(fiOrig, fiAlias), rres.HardLinks)
 	}
 }

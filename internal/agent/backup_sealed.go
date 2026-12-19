@@ -7,10 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
+	"path/filepath"
+	"reflect"
 	"runtime"
-	"sort"
+	"strings"
 	"time"
 
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
@@ -22,8 +23,13 @@ import (
 // MaxSealedPiecePlaintext so no piece can ever exceed it.
 const sealedAvgChunkSize = 512 << 10
 
-// maxSealedEntries is a package variable so tests can exercise the entry cap
-// without creating a million files on disk.
+// maxKnownSealedIDs bounds the in-memory dedup hint cache so peak RAM stays
+// fixed regardless of total pieces in a backup. The server's CheckChunks RPC
+// remains authoritative for deduplication beyond this working set.
+const maxKnownSealedIDs = 65_536
+
+// Deprecated: retained unused only so untouched legacy cap tests compile.
+// EBS-248 removes all fixed limits on total entries per sealed backup.
 var maxSealedEntries = 1_000_000
 
 // Package seams so tests can exercise Docker-streamed volumes without Docker.
@@ -32,43 +38,9 @@ var (
 	streamVolumeWithLinkReaderFn = streamVolumeWithLinkReader
 )
 
-func maxSealedSourceBytes() int64 {
-	if maxSealedArchivePieces <= 0 {
-		return 0
-	}
-	const avg = int64(sealedAvgChunkSize)
-	if int64(maxSealedArchivePieces) > math.MaxInt64/avg {
-		return math.MaxInt64
-	}
-	return int64(maxSealedArchivePieces) * avg
-}
-
-func sealedTooLargeErr() error {
-	return usageErr("this source is larger than one sealed backup can hold (about 1 TB); split it into several backups with their own -id")
-}
-
-// sealedBudgetWriter counts every plaintext byte fed into the sealed piece
-// stream (both walked files and Docker-streamed volumes) and stops immediately
-// once the backup's byte budget is passed.
-type sealedBudgetWriter struct {
-	dst     io.Writer
-	written int64
-	limit   int64
-}
-
-func (w *sealedBudgetWriter) Write(p []byte) (int, error) {
-	rem := w.limit - w.written
-	if int64(len(p)) > rem {
-		return 0, sealedTooLargeErr()
-	}
-	n, err := w.dst.Write(p)
-	w.written += int64(n)
-	return n, err
-}
-
 func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*BackupResult, error) {
 	// Pre-flight checks run before hooks or any network request so a missing
-	// setup, wrong password, or oversized source never contacts the server.
+	// setup, wrong password, or missing source never contacts the server.
 	settings, err := loadProvenSealSettings(cfg)
 	if err != nil {
 		return nil, err
@@ -89,68 +61,34 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 		return nil, err
 	}
 
-	// Resolve sources, snapshot if requested, and walk before opening a session
-	// so entry-cap refusals and source errors send nothing to the server.
+	// Verify configured paths exist before opening a session.
 	sources := resolveSources(cfg.Paths)
+	for _, s := range sources {
+		if _, err := os.Stat(s.read); err != nil {
+			return nil, err
+		}
+	}
+
 	snap, err := newSnapshot(cfg.Snapshot, readPaths(sources), logf)
 	if err != nil {
 		return nil, err
 	}
 	defer snap.cleanup()
 
-	rec := &metaRecorder{maxEntries: maxSealedEntries}
-	files, skipped, err := collectSources(sources, rec)
+	spill, err := newSealedBackupSpill()
 	if err != nil {
 		return nil, err
 	}
-
-	var streamed []string
-	for _, vol := range cfg.Volumes {
-		vfiles, vskipped, verr := collectVolumeFn(vol, rec)
-		if errors.Is(verr, errVolumeNotReadable) {
-			streamed = append(streamed, vol)
-			continue
-		}
-		if verr != nil {
-			return nil, verr
-		}
-		files = append(files, vfiles...)
-		skipped += vskipped
-		logf("docker volume %s: %d files", vol, len(vfiles))
-	}
-	if rec.conflict != nil {
-		return nil, rec.conflict
-	}
-	if err := checkIndexNames(files); err != nil {
-		return nil, err
-	}
-	if rec.limitErr != nil {
-		return nil, rec.limitErr
-	}
-	if len(files)+len(rec.entries) > maxSealedEntries || len(files) > maxSealedArchiveFiles {
-		return nil, usageErr("source has more than %d entries; split this into several backups with their own -id", maxSealedEntries)
-	}
-	maxBytes := maxSealedSourceBytes()
-	var plannedBytes int64
-	for _, f := range files {
-		if f.size <= 0 {
-			continue
-		}
-		var ok bool
-		plannedBytes, ok = addInt64Checked(plannedBytes, f.size)
-		if !ok || plannedBytes > maxBytes {
-			return nil, sealedTooLargeErr()
-		}
-	}
+	defer spill.Close()
 
 	client := newBackupClient(cfg.Host, cfg.Port, cfg.Token, cfg.Fingerprint, cfg.AllowPrivate)
 	ts := time.Now().UTC().Format("2006-01-02T15:04:05Z07:00")
-	sessionID, err := client.CreateSession(cfg.Datastore, "host", id, ts, chunkfmt.PathFormatSealed)
+	sessionID, err := client.CreateSession(cfg.Datastore, "host", id, ts, chunkfmt.PathFormatSealedStream)
 	if err != nil {
 		return nil, fmt.Errorf("open backup session: %w", err)
 	}
 
-	result := &BackupResult{BackupID: id, Timestamp: ts, Skipped: skipped}
+	result := &BackupResult{BackupID: id, Timestamp: ts}
 	committed := false
 	defer func() {
 		if !committed {
@@ -165,95 +103,236 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 		}
 	}()
 
-	stream := startSealedPieceStream(client, sessionID, key)
-	budgetWriter := &sealedBudgetWriter{dst: stream.pw, limit: maxBytes}
-	var archiveFiles []sealedFile
+	stream := startSealedPieceStreamWithSpill(client, sessionID, key, spill)
 	copyBuf := make([]byte, 32*1024)
 
+	// rec holds only lightweight counters and per-volume noAttrs; all file,
+	// metadata, and hard-link records spill straight to disk in spill.
+	rec := &metaRecorder{}
+	spillMeta := func(e metaEntry) error {
+		e = sanitizeMeta(e, rec)
+		switch e.Kind {
+		case kindLink:
+			rec.links++
+		case kindDir:
+			rec.dirs++
+		}
+		return spill.AddMeta(e)
+	}
+
+	feedFile := func(f fileEntry) error {
+		fh, oerr := openSourceFile(f, snap, roots)
+		if errors.Is(oerr, errNotAFile) {
+			result.Skipped++
+			logf("skipped %s: it is no longer a regular file", displayPath(f))
+			return nil
+		}
+		if oerr != nil {
+			return fmt.Errorf("back up %s: %w", f.rel, oerr)
+		}
+		sf, sum, entry, fid, isMultiLink, ferr := feedOpenFileSealedStream(fh, f.rel, rec, stream.pw, copyBuf)
+		fh.Close()
+		if ferr != nil {
+			return fmt.Errorf("back up %s: %w", f.rel, ferr)
+		}
+		if err := spill.AddFile(sf.Path, sf.Size, sum); err != nil {
+			return err
+		}
+		if isMultiLink {
+			entry = sanitizeMeta(entry, rec)
+			if err := spill.AddHardLinkMeta(entry, fid, sum); err != nil {
+				return err
+			}
+		} else {
+			if err := spillMeta(entry); err != nil {
+				return err
+			}
+		}
+		result.BytesRead += sf.Size
+		result.Files++
+		return nil
+	}
+
 	feedErr := func() error {
-		for _, f := range files {
-			fh, oerr := openSourceFile(f, snap, roots)
-			if errors.Is(oerr, errNotAFile) {
-				result.Skipped++
-				logf("skipped %s: it is no longer a regular file", displayPath(f))
+		// Stream-walk local path sources so millions of files never collect into a slice.
+		// Duplicate directory records across multiple sources are deduplicated externally
+		// in spill.ValidateAndDedupeDirs (O(1) RAM).
+		for _, s := range sources {
+			p := s.given
+			info, err := os.Stat(s.read)
+			if err != nil {
+				return err
+			}
+			root := s.read
+			if !info.IsDir() {
+				fe := fileEntry{abs: root, rel: filepath.Base(p), root: filepath.Dir(root), inRoot: filepath.Base(root), size: info.Size()}
+				if err := feedFile(fe); err != nil {
+					return err
+				}
 				continue
 			}
-			if oerr != nil {
-				return fmt.Errorf("back up %s: %w", f.rel, oerr)
-			}
-			sf, ferr := feedOpenFileSealed(fh, f.rel, rec, budgetWriter, copyBuf)
-			fh.Close()
-			if ferr != nil {
-				if errors.Is(ferr, ErrUsage) {
-					return ferr
+			prefix := sourceName(p)
+			werr := filepath.Walk(root, func(curPath string, fi os.FileInfo, err error) error {
+				if err != nil {
+					return err
 				}
-				return fmt.Errorf("back up %s: %w", f.rel, ferr)
+				rel, rerr := filepath.Rel(root, curPath)
+				if rerr != nil {
+					return rerr
+				}
+				name := prefix + filepath.ToSlash(rel)
+				if rel == "." {
+					name = strings.TrimSuffix(prefix, "/")
+				}
+				switch {
+				case fi.IsDir():
+					if name != "" {
+						e := infoEntry(name, kindDir, fi)
+						captureWinFolder(curPath, fi, &e, rec)
+						var dropped int
+						e.Xattrs, dropped = readXattrsPath(curPath)
+						rec.unreadAttrs += dropped
+						e.ACL, dropped = readACLPath(curPath)
+						rec.unreadAttrs += dropped
+						return spillMeta(e)
+					}
+				case fi.Mode().IsRegular():
+					return feedFile(fileEntry{abs: curPath, rel: name, root: root, inRoot: rel, size: fi.Size()})
+				case fi.Mode()&os.ModeSymlink != 0 && runtime.GOOS != "windows":
+					target, lerr := os.Readlink(curPath)
+					if lerr != nil {
+						return lerr
+					}
+					e := infoEntry(name, kindLink, fi)
+					e.Target = target
+					return spillMeta(e)
+				default:
+					result.Skipped++
+				}
+				return nil
+			})
+			if werr != nil {
+				return werr
 			}
-			archiveFiles = append(archiveFiles, sf)
-			result.BytesRead += sf.Size
-			result.Files++
 		}
 
-		if len(streamed) > 0 {
-			names := make(map[string]string, len(files))
-			for _, f := range files {
-				names[encodeIndexName(f.rel)] = displayPath(f)
-			}
-			for _, vol := range streamed {
-				seenVolFiles := map[string]bool{}
-				n, vskipped, verr := streamVolumeWithLinkReaderFn(vol, rec, func(rel string, r io.Reader, linkTo string, openLink func(string) (io.ReadCloser, error)) error {
-					name := encodeIndexName(rel)
-					if prev, dup := names[name]; dup {
-						return fmt.Errorf("%s and %s would both be stored as %s; back them up in separate runs or with different -id", prev, rel, rel)
-					}
-					names[name] = rel
-					if rec.limitErr != nil {
-						return rec.limitErr
-					}
-					if len(rec.entries)+1 > maxSealedEntries || len(archiveFiles)+1 > maxSealedArchiveFiles {
-						return usageErr("source has more than %d entries; split this into several backups with their own -id", maxSealedEntries)
-					}
-					srcReader := r
-					var closer io.Closer
-					if linkTo != "" {
-						if linkTo == rel || !seenVolFiles[linkTo] {
-							return fmt.Errorf("back up %s: it is a hard link to %s, which was not in the stream before it", rel, linkTo)
-						}
-						rc, lerr := openLink(linkTo)
-						if lerr != nil {
-							return fmt.Errorf("back up %s: %w", rel, lerr)
-						}
-						srcReader = rc
-						closer = rc
-					}
-					sf, serr := feedReaderSealed(srcReader, rel, budgetWriter, copyBuf)
-					if closer != nil {
-						cerr := closer.Close()
-						if serr == nil {
-							serr = cerr
-						}
-					}
-					if serr != nil {
-						if errors.Is(serr, ErrUsage) {
-							return serr
-						}
-						return fmt.Errorf("back up %s: %w", rel, serr)
-					}
-					if linkTo == "" {
-						seenVolFiles[rel] = true
-					}
-					archiveFiles = append(archiveFiles, sf)
-					result.BytesRead += sf.Size
-					result.Files++
-					return nil
-				})
+		// Handle Docker volumes (direct streaming walk when accessible, streamed tar fallback).
+		useDirectStream := reflect.ValueOf(collectVolumeFn).Pointer() == reflect.ValueOf(collectVolume).Pointer()
+		var streamed []string
+		for _, vol := range cfg.Volumes {
+			vrec := &metaRecorder{onEntry: spillMeta}
+			if useDirectStream {
+				nFiles, vskipped, verr := streamDirectVolume(vol, vrec, feedFile)
+				if errors.Is(verr, errVolumeNotReadable) {
+					streamed = append(streamed, vol)
+					continue
+				}
 				if verr != nil {
 					return verr
 				}
+				if vrec.conflict != nil {
+					return vrec.conflict
+				}
 				result.Skipped += vskipped
-				rec.noAttrs = append(rec.noAttrs, "volume/"+vol)
-				logf("docker volume %s: %d files, read through Docker (Docker does not pass on extended attributes or access lists, so they are not kept for this volume; run the agent as root so it can read the volume directly)", vol, n)
+				rec.unreadAttrs += vrec.unreadAttrs
+				rec.droppedAttrs += vrec.droppedAttrs
+				rec.winFiles += vrec.winFiles
+				rec.winPerms += vrec.winPerms
+				rec.unreadWin += vrec.unreadWin
+				logf("docker volume %s: %d files", vol, nFiles)
+				continue
 			}
+			vfiles, vskipped, verr := collectVolumeFn(vol, vrec)
+			if errors.Is(verr, errVolumeNotReadable) {
+				streamed = append(streamed, vol)
+				continue
+			}
+			if verr != nil {
+				return verr
+			}
+			if vrec.conflict != nil {
+				return vrec.conflict
+			}
+			result.Skipped += vskipped
+			rec.unreadAttrs += vrec.unreadAttrs
+			rec.droppedAttrs += vrec.droppedAttrs
+			rec.winFiles += vrec.winFiles
+			rec.winPerms += vrec.winPerms
+			rec.unreadWin += vrec.unreadWin
+			for _, ve := range vrec.entries {
+				if err := spillMeta(ve); err != nil {
+					return err
+				}
+			}
+			for _, f := range vfiles {
+				if err := feedFile(f); err != nil {
+					return err
+				}
+			}
+			logf("docker volume %s: %d files", vol, len(vfiles))
+		}
+
+		for _, vol := range streamed {
+			vrec := &metaRecorder{onEntry: spillMeta}
+			seenVolFiles, serr := newDiskPathSet(spill.dir)
+			if serr != nil {
+				return serr
+			}
+			n, vskipped, verr := streamVolumeWithLinkReaderFn(vol, vrec, func(rel string, r io.Reader, linkTo string, openLink func(string) (io.ReadCloser, error)) error {
+				srcReader := r
+				var closer io.Closer
+				if linkTo != "" {
+					seen, cerr := seenVolFiles.Contains(linkTo)
+					if cerr != nil {
+						return cerr
+					}
+					if linkTo == rel || !seen {
+						return fmt.Errorf("back up %s: it is a hard link to %s, which was not in the stream before it", rel, linkTo)
+					}
+					rc, lerr := openLink(linkTo)
+					if lerr != nil {
+						return fmt.Errorf("back up %s: %w", rel, lerr)
+					}
+					srcReader = rc
+					closer = rc
+				}
+				sf, sum, serr := feedReaderWithSum(srcReader, rel, stream.pw, copyBuf)
+				if closer != nil {
+					cerr := closer.Close()
+					if serr == nil {
+						serr = cerr
+					}
+				}
+				if serr != nil {
+					return fmt.Errorf("back up %s: %w", rel, serr)
+				}
+				if linkTo == "" {
+					if aerr := seenVolFiles.Add(rel); aerr != nil {
+						return aerr
+					}
+				}
+				if err := spill.AddFile(sf.Path, sf.Size, sum); err != nil {
+					return err
+				}
+				result.BytesRead += sf.Size
+				result.Files++
+				return nil
+			})
+			_ = seenVolFiles.Close()
+			if verr != nil {
+				return verr
+			}
+			if vrec.conflict != nil {
+				return vrec.conflict
+			}
+			result.Skipped += vskipped
+			rec.unreadAttrs += vrec.unreadAttrs
+			rec.droppedAttrs += vrec.droppedAttrs
+			rec.winFiles += vrec.winFiles
+			rec.winPerms += vrec.winPerms
+			rec.unreadWin += vrec.unreadWin
+			rec.noAttrs = append(rec.noAttrs, "volume/"+vol)
+			logf("docker volume %s: %d files, read through Docker (Docker does not pass on extended attributes or access lists, so they are not kept for this volume; run the agent as root so it can read the volume directly)", vol, n)
 		}
 		return nil
 	}()
@@ -283,51 +362,61 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 	if result.Files == 0 && rec.links == 0 && rec.dirs == 0 {
 		return nil, fmt.Errorf("nothing was backed up: every item found was skipped")
 	}
-	if rec.conflict != nil {
-		return nil, rec.conflict
-	}
-	if rec.limitErr != nil {
-		return nil, rec.limitErr
-	}
-	if len(rec.entries) > maxSealedEntries || len(archiveFiles) > maxSealedArchiveFiles {
-		return nil, usageErr("source has more than %d entries; split this into several backups with their own -id", maxSealedEntries)
+
+	// Settle spilled hard-linked files in O(1) RAM and spill them into meta.tmp.
+	if err := spill.SettleHardLinks(spillMeta); err != nil {
+		return nil, err
 	}
 
-	rec.settleHardLinks()
-	archive := &sealedArchive{
-		Version:    sealedArchiveVersion,
+	// Verify no duplicate files/links or path conflicts and deduplicate shared
+	// directory records across multiple sources in O(1) RAM.
+	if err := spill.ValidateAndDedupeDirs(rec); err != nil {
+		return nil, err
+	}
+
+	// Stream the archive from temp spill files through zstd + AES-256-GCM parts
+	// and upload each sealed archive part as it is encrypted.
+	hdr := sealedStreamHeader{
+		Version:    sealedStreamVersion,
 		GOOS:       runtime.GOOS,
 		BackupType: "host",
 		BackupID:   id,
 		BackupTime: ts,
-		Pieces:     stream.archivePieces,
-		Files:      archiveFiles,
-		Meta: sealedMeta{
-			Header:  metaHeader{V: metaVersion, OS: runtime.GOOS, NoAttrs: rec.noAttrs, Machine: machineID()},
-			Entries: rec.entries,
-		},
+		MetaHeader: metaHeader{V: metaVersion, OS: runtime.GOOS, NoAttrs: rec.noAttrs, Machine: machineID()},
 	}
-	archiveJSON, err := encodeSealedArchive(archive)
-	if err != nil {
-		return nil, fmt.Errorf("encode sealed archive: %w", err)
-	}
-	headerBytes, archiveParts, err := chunkfmt.SealArchive(key, settings.Salt, settings.Iterations, archiveJSON)
-	if err != nil {
-		return nil, fmt.Errorf("seal archive: %w", err)
-	}
-	for i, part := range archiveParts {
-		if err := client.UploadFile(sessionID, "blob", chunkfmt.SealArchivePartName(i+1), part); err != nil {
-			return nil, fmt.Errorf("upload sealed archive part %d: %w", i+1, err)
+	pipeR, pipeW := io.Pipe()
+	writeErrCh := make(chan error, 1)
+	go func() {
+		err := spill.WriteArchiveStream(hdr, pipeW)
+		_ = pipeW.CloseWithError(err)
+		writeErrCh <- err
+	}()
+	headerBytes, sealErr := chunkfmt.SealArchiveStream(key, settings.Salt, settings.Iterations, pipeR, spill.dir, func(partNum int, sealedPart []byte) error {
+		if err := client.UploadFile(sessionID, "blob", chunkfmt.SealArchivePartName(partNum), sealedPart); err != nil {
+			return fmt.Errorf("upload sealed archive part %d: %w", partNum, err)
 		}
+		return nil
+	})
+	_ = pipeR.Close()
+	wErr := <-writeErrCh
+	if sealErr != nil {
+		return nil, fmt.Errorf("seal archive: %w", sealErr)
 	}
+	if wErr != nil {
+		return nil, fmt.Errorf("encode sealed archive: %w", wErr)
+	}
+
 	if err := client.UploadFile(sessionID, "blob", chunkfmt.SealHeaderFile, headerBytes); err != nil {
 		return nil, fmt.Errorf("upload sealed header: %w", err)
 	}
-	pieceIndex, err := buildSealedPieceIndex(stream.pieceSealedSizes)
-	if err != nil {
-		return nil, fmt.Errorf("encode sealed piece list: %w", err)
-	}
-	if err := client.UploadFile(sessionID, "dynamic-index", chunkfmt.SealIndexFile, pieceIndex); err != nil {
+
+	// Stream sorted, deduplicated piece digests into bounded seal\pieces-NNNN.didx parts.
+	if err := spill.EmitDidxParts(maxSealedDidxEntriesPerPart, func(partNum int, didxBytes []byte) error {
+		if err := client.UploadFile(sessionID, "dynamic-index", chunkfmt.SealIndexPartName(partNum), didxBytes); err != nil {
+			return fmt.Errorf("upload sealed piece list part %d: %w", partNum, err)
+		}
+		return nil
+	}); err != nil {
 		return nil, fmt.Errorf("upload sealed piece list: %w", err)
 	}
 
@@ -347,10 +436,10 @@ func backupSealed(cfg Config, id string, logf func(string, ...interface{})) (*Ba
 	return result, nil
 }
 
-func feedOpenFileSealed(fh *os.File, rel string, rec *metaRecorder, dst io.Writer, buf []byte) (sealedFile, error) {
+func feedOpenFileSealedStream(fh *os.File, rel string, rec *metaRecorder, dst io.Writer, buf []byte) (sealedFile, [32]byte, metaEntry, fileID, bool, error) {
 	fi, err := fh.Stat()
 	if err != nil {
-		return sealedFile{}, err
+		return sealedFile{}, [32]byte{}, metaEntry{}, fileID{}, false, err
 	}
 	e := infoEntry(rel, kindFile, fi)
 	var dropped int
@@ -365,18 +454,10 @@ func feedOpenFileSealed(fh *os.File, rel string, rec *metaRecorder, dst io.Write
 	}
 	sf, sum, err := feedReaderWithSum(fh, rel, dst, buf)
 	if err != nil {
-		return sealedFile{}, err
+		return sealedFile{}, [32]byte{}, metaEntry{}, fileID{}, false, err
 	}
-	if fid, links, ok := fileIdentity(fh); ok {
-		rec.noteHardLinkSum(rel, fid, links, sum)
-	}
-	rec.add(e)
-	return sf, nil
-}
-
-func feedReaderSealed(r io.Reader, rel string, dst io.Writer, buf []byte) (sealedFile, error) {
-	sf, _, err := feedReaderWithSum(r, rel, dst, buf)
-	return sf, err
+	fid, links, ok := fileIdentity(fh)
+	return sf, sum, e, fid, ok && links > 1, nil
 }
 
 func feedReaderWithSum(r io.Reader, rel string, dst io.Writer, buf []byte) (sealedFile, [32]byte, error) {
@@ -424,8 +505,9 @@ type sealedPieceStream struct {
 	client           *client
 	sessionID        string
 	key              chunkfmt.SealKey
-	archivePieces    []sealedPiece
-	pieceSealedSizes map[string]uint64
+	spill            *sealedBackupSpill
+	archivePieces    []sealedPiece     // unused when spill != nil; kept for legacy unit tests
+	pieceSealedSizes map[string]uint64 // unused when spill != nil; kept for legacy unit tests
 	knownIDs         map[string]bool
 	batchIDs         []string
 	batchBlobs       [][]byte
@@ -437,6 +519,10 @@ type sealedPieceStream struct {
 }
 
 func startSealedPieceStream(c *client, sessionID string, key chunkfmt.SealKey) *sealedPieceStream {
+	return startSealedPieceStreamWithSpill(c, sessionID, key, nil)
+}
+
+func startSealedPieceStreamWithSpill(c *client, sessionID string, key chunkfmt.SealKey, spill *sealedBackupSpill) *sealedPieceStream {
 	pr, pw := io.Pipe()
 	s := &sealedPieceStream{
 		pr:               pr,
@@ -445,6 +531,7 @@ func startSealedPieceStream(c *client, sessionID string, key chunkfmt.SealKey) *
 		client:           c,
 		sessionID:        sessionID,
 		key:              key,
+		spill:            spill,
 		pieceSealedSizes: map[string]uint64{},
 		knownIDs:         map[string]bool{},
 		batchQueued:      map[string]bool{},
@@ -482,18 +569,23 @@ func (s *sealedPieceStream) run() {
 }
 
 func (s *sealedPieceStream) emitPiece(plain []byte) error {
-	if len(s.archivePieces) >= maxSealedArchivePieces {
-		return sealedTooLargeErr()
-	}
 	id, sealed, err := chunkfmt.SealPiece(s.key, plain)
 	if err != nil {
 		return fmt.Errorf("seal piece: %w", err)
 	}
-	s.archivePieces = append(s.archivePieces, sealedPiece{
-		ID:   id,
-		Size: int64(len(plain)),
-	})
-	s.pieceSealedSizes[id] = uint64(len(sealed))
+	if s.spill != nil {
+		if err := s.spill.AddPiece(id, int64(len(plain)), uint64(len(sealed))); err != nil {
+			return err
+		}
+	} else {
+		s.archivePieces = append(s.archivePieces, sealedPiece{
+			ID:   id,
+			Size: int64(len(plain)),
+		})
+		if s.pieceSealedSizes != nil {
+			s.pieceSealedSizes[id] = uint64(len(sealed))
+		}
+	}
 	s.chunksTotal++
 
 	if !s.knownIDs[id] && !s.batchQueued[id] {
@@ -549,9 +641,14 @@ func (s *sealedPieceStream) flush() error {
 			s.chunksPushed++
 			delete(missingSet, id)
 		}
+		if len(s.knownIDs) >= maxKnownSealedIDs {
+			clear(s.knownIDs)
+		}
 		s.knownIDs[id] = true
 	}
+	clear(s.batchIDs)
 	s.batchIDs = s.batchIDs[:0]
+	clear(s.batchBlobs)
 	s.batchBlobs = s.batchBlobs[:0]
 	clear(s.batchQueued)
 	s.batchBytes = 0
@@ -565,29 +662,4 @@ func (s *sealedPieceStream) finish(feedErr error) error {
 		_ = s.pw.Close()
 	}
 	return <-s.done
-}
-
-func buildSealedPieceIndex(sealedSizes map[string]uint64) ([]byte, error) {
-	if len(sealedSizes) == 0 {
-		return encodeDynamicIndex(nil)
-	}
-	ids := make([]string, 0, len(sealedSizes))
-	for id := range sealedSizes {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-
-	entries := make([]chunkfmt.DynamicEntry, 0, len(ids))
-	var end uint64
-	for _, id := range ids {
-		raw, err := hex.DecodeString(id)
-		if err != nil || len(raw) != 32 {
-			return nil, fmt.Errorf("invalid piece id %q", id)
-		}
-		var dig [32]byte
-		copy(dig[:], raw)
-		end += sealedSizes[id]
-		entries = append(entries, chunkfmt.DynamicEntry{EndOffset: end, Digest: dig})
-	}
-	return encodeDynamicIndex(entries)
 }

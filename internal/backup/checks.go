@@ -1,8 +1,6 @@
 package backup
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -238,22 +236,19 @@ func prepareCheck(storeRoot string, rec *CheckRecord) error {
 		return fmt.Errorf("%w: backup path escapes datastore root", ErrInvalidCheck)
 	}
 	manifestPath := filepath.Join(snapDir, "index.json")
-	manifestData, err := os.ReadFile(manifestPath)
+	actualHash, err := hashFileSHA256(manifestPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("%w: %s/%s/%s", ErrBackupNotFound, rec.BackupType, rec.BackupID, rec.BackupTime)
 		}
 		return fmt.Errorf("read backup manifest: %w", err)
 	}
-
-	sum := sha256.Sum256(manifestData)
-	actualHash := hex.EncodeToString(sum[:])
 	if strings.ToLower(strings.TrimSpace(rec.ManifestSHA256)) != actualHash {
 		return fmt.Errorf("%w", ErrManifestMismatch)
 	}
 	rec.ManifestSHA256 = actualHash
 
-	m, err := chunkfmt.ParseManifest(manifestData)
+	m, _, err := chunkfmt.StreamManifest(snapDir, nil)
 	if err != nil {
 		// The server's own failure of a backup whose manifest is damaged is
 		// kept, without paths, so the history shows it. Nothing else is.
@@ -264,7 +259,7 @@ func prepareCheck(storeRoot string, rec *CheckRecord) error {
 			return fmt.Errorf("%w: backup manifest cannot be parsed", ErrInvalidCheck)
 		}
 	}
-	if m.PathFormat == chunkfmt.PathFormatSealed && len(rec.FailedPaths) > 0 {
+	if chunkfmt.IsSealedPathFormat(m.PathFormat) && len(rec.FailedPaths) > 0 {
 		return fmt.Errorf("%w: failed_paths not allowed on sealed backups", ErrInvalidCheck)
 	}
 

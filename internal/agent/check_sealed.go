@@ -17,8 +17,6 @@ import (
 	"github.com/imogenlabs/eightly-backup-server/internal/chunkfmt"
 )
 
-const maxManifestDownloadBytes = 16 << 20 // 16 MiB cap on raw index.json
-
 // checkSealed runs ebs-agent check on an already-opened format-3 (sealed)
 // backup: restores into a scratch folder, verifies every restored file's
 // SHA-256 and metadata types, removes scratch (unless opts.Keep), and posts a
@@ -222,16 +220,34 @@ func checkSealed(client *client, restoreCfg, cfg Config, opts CheckOptions, id s
 }
 
 func fetchSealedManifestSHA256(c *client, ds, typ, id, ts string, masterKey []byte, openedManifest *chunkfmt.Manifest) (string, error) {
-	raw, err := c.GetFileCapped(ds, typ, id, ts, "index.json", maxManifestDownloadBytes)
+	rc, err := c.GetFileStream(ds, typ, id, ts, "index.json")
 	if err != nil {
 		return "", fmt.Errorf("download raw index.json: %w", err)
 	}
-	m, err := chunkfmt.ParseManifest(raw)
+	defer rc.Close()
+
+	h := sha256.New()
+	tr := io.TeeReader(rc, h)
+	var files []chunkfmt.ManifestFile
+	maxFiles := 0
+	if openedManifest != nil {
+		maxFiles = len(openedManifest.Files)
+	}
+	m, err := decodeManifestStream(tr, "index.json", func(mf chunkfmt.ManifestFile) error {
+		if len(files) >= maxFiles {
+			return fmt.Errorf("raw index.json has more files than manifest (%d)", maxFiles)
+		}
+		files = append(files, mf)
+		return nil
+	})
 	if err != nil {
 		return "", fmt.Errorf("parse raw index.json: %w", err)
 	}
-	if m.PathFormat != chunkfmt.PathFormatSealed {
-		return "", fmt.Errorf("raw index.json has path format %d, expected %d", m.PathFormat, chunkfmt.PathFormatSealed)
+	if len(files) > 0 {
+		m.Files = files
+	}
+	if !chunkfmt.IsSealedPathFormat(m.PathFormat) {
+		return "", fmt.Errorf("raw index.json has path format %d, expected sealed format", m.PathFormat)
 	}
 	if err := checkSealedManifestMatch(openedManifest, m); err != nil {
 		return "", err
@@ -243,8 +259,7 @@ func fetchSealedManifestSHA256(c *client, ds, typ, id, ts string, masterKey []by
 			return "", fmt.Errorf("raw index.json signature invalid: %w", verr)
 		}
 	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:]), nil
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // checkSealedManifestMatch verifies that the raw index.json whose SHA-256 will

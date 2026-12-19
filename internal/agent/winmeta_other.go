@@ -26,5 +26,6 @@ func clearReadOnly(*os.Root, string, os.FileInfo) (func(bool) error, error) {
 
 func captureWinFolder(string, os.FileInfo, *metaEntry, *metaRecorder)               {}
 func probeWinLists(*os.Root, *restorePlan, map[string]metaEntry, metaPolicy) error  { return nil }
+func probeWinListsOnce(*os.Root) error                                              { return nil }
 func makeWinFolder(*os.Root, string, *RestoreResult) error                          { return nil }
 func finishWinFolder(*os.Root, string, metaEntry, metaPolicy, *RestoreResult) error { return nil }
